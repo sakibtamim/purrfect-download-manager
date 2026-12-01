@@ -456,7 +456,7 @@ export const createDownloadSlice: StateCreator<DownloadState, [], [], DownloadDa
         };
 
         const handleMuxSuccess = async (muxItem: PendingMux, finalPath: string, vPath: string, aPath: string, vComplete: Aria2Download) => { // agyis: no-mutant
-          notify('Video Processing Complete', 'High-resolution video merged successfully.'); // agyis: no-mutant
+          notify('Download Complete', '1 file(s) finished downloading.'); // agyis: no-mutant
           const muxTargetDir = vComplete.dir || get().defaultDownloadDir || undefined; // agyis: no-mutant
           invoke('delete_downloaded_file', { path: vPath, customDir: muxTargetDir }).catch(console.error); // agyis: no-mutant
           invoke('delete_downloaded_file', { path: aPath, customDir: muxTargetDir }).catch(console.error); // agyis: no-mutant

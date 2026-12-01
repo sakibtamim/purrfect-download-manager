@@ -7,6 +7,7 @@ import { DownloadState, PendingMux, StagedDownload } from '../types';
 import { aria2Client, Aria2Download } from '@/lib/aria2Client';
 import { UserAttentionType } from '@tauri-apps/api/window';
 import { invoke } from '@tauri-apps/api/core';
+import { isPermissionGranted, sendNotification } from '@tauri-apps/plugin-notification';
 import { Command } from '@tauri-apps/plugin-shell';
 import { EventEmitter } from 'events';
 import fs from 'fs';
@@ -595,6 +596,8 @@ describe('deleteDownload disk hygiene, mux stream cleanup, and directory removal
     vi.clearAllMocks();
     _resetMetaStoreForTesting();
     vi.mocked(invoke).mockResolvedValue(undefined);
+    vi.mocked(isPermissionGranted).mockResolvedValue(true);
+    vi.mocked(sendNotification).mockClear();
     vi.spyOn(aria2Client, 'remove').mockResolvedValue('OK');
     vi.spyOn(aria2Client, 'removeDownloadResult').mockResolvedValue('OK');
     vi.spyOn(aria2Client, 'tellActive').mockResolvedValue([]);
@@ -920,6 +923,8 @@ describe('Persistent completed download rehydration across app restarts', () => 
     vi.clearAllMocks();
     _resetMetaStoreForTesting();
     vi.mocked(invoke).mockResolvedValue(undefined);
+    vi.mocked(isPermissionGranted).mockResolvedValue(true);
+    vi.mocked(sendNotification).mockClear();
     vi.spyOn(aria2Client, 'remove').mockResolvedValue('OK');
     vi.spyOn(aria2Client, 'removeDownloadResult').mockResolvedValue('OK');
     vi.spyOn(aria2Client, 'tellActive').mockResolvedValue([]);
@@ -1950,6 +1955,8 @@ describe('FFmpeg muxing with Unicode filenames and silenced stderr', () => {
     vi.restoreAllMocks();
     _resetMetaStoreForTesting();
     vi.mocked(invoke).mockResolvedValue(undefined);
+    vi.mocked(isPermissionGranted).mockResolvedValue(true);
+    vi.mocked(sendNotification).mockClear();
     vi.spyOn(aria2Client, 'remove').mockResolvedValue('OK');
     vi.spyOn(aria2Client, 'removeDownloadResult').mockResolvedValue('OK');
     vi.spyOn(aria2Client, 'tellActive').mockResolvedValue([]);
@@ -2079,6 +2086,13 @@ describe('FFmpeg muxing with Unicode filenames and silenced stderr', () => {
     const completed = useTestStore.getState().completed;
     expect(completed.some(c => c.gid === 'vid-utf8')).toBe(true);
     expect(completed.find(c => c.gid === 'vid-utf8')?.files[0].path).toBe('/downloads/অজ্ঞাতনামা.mp4');
+    expect(sendNotification).toHaveBeenCalledWith({
+      title: 'Download Complete',
+      body: '1 file(s) finished downloading.',
+    });
+    expect(sendNotification).not.toHaveBeenCalledWith(
+      expect.objectContaining({ title: 'Video Processing Complete' })
+    );
   });
 
   it('falls back to Command.create(system-ffmpeg) with silent args when sidecar spawn fails', async () => {

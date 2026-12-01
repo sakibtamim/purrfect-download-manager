@@ -171,6 +171,7 @@ function DownloadDetailsPanelContent({ selectedDownloadId }: { selectedDownloadI
         case "error": return "Slipped away 😿";
         case "removed": return "Lost interest 🐈";
         case "waiting": return "Waiting 🐈‍⬛";
+        case "muxing": return "Merging 🎬";
         default: return "Observing...";
       }
     } else {
@@ -181,13 +182,15 @@ function DownloadDetailsPanelContent({ selectedDownloadId }: { selectedDownloadI
         case "error": return "Failed";
         case "removed": return "Cancelled";
         case "waiting": return "Waiting";
+        case "muxing": return "Merging";
         default: return "Unknown";
       }
     }
   };
 
+  const isMuxing = (download.status as string) === 'muxing';
   const speed = parseInt(download.downloadSpeed, 10);
-  const progress = totalLength > 0 ? (completedLength / totalLength) * 100 : 0;
+  const progress = isMuxing ? (download.muxProgress ?? 0) : (totalLength > 0 ? (completedLength / totalLength) * 100 : 0);
 
   const getETA = () => {
     if (download.status !== "active" || speed === 0) return null;
@@ -240,13 +243,13 @@ function DownloadDetailsPanelContent({ selectedDownloadId }: { selectedDownloadI
               <span className={`w-1.5 h-1.5 rounded-full ${
                 download.fileMissing ? 'bg-amber-500' :
                 download.status === 'complete' ? 'bg-emerald-500' :
-                download.status === 'active' ? 'bg-blue-500 animate-pulse' :
+                download.status === 'active' || isMuxing ? 'bg-blue-500 animate-pulse' :
                 download.status === 'error' ? 'bg-red-500' : 'bg-amber-500'
               }`} />
               <span className={
                 download.fileMissing ? 'text-amber-500' :
                 download.status === 'complete' ? 'text-emerald-500' :
-                download.status === 'active' ? 'text-blue-400' :
+                download.status === 'active' || isMuxing ? 'text-blue-400' :
                 download.status === 'error' ? 'text-red-500' : 'text-amber-500'
               }>
                 {getStatusText(download.status)}
@@ -399,6 +402,8 @@ function DownloadDetailsPanelContent({ selectedDownloadId }: { selectedDownloadI
                   <span className="font-mono font-bold text-sm text-foreground">
                     {download.status === 'active' 
                       ? (speed > 0 ? formatSpeed(speed, speedUnit) : 'Connecting...') 
+                      : download.status === 'muxing'
+                      ? 'Merging...'
                       : download.status === 'complete' 
                       ? 'Finished' 
                       : download.status === 'paused' 
@@ -408,6 +413,8 @@ function DownloadDetailsPanelContent({ selectedDownloadId }: { selectedDownloadI
                   <span className="text-[10px] text-muted-foreground font-mono">
                     {download.status === 'active' && speed > 0
                       ? `• ${download.connections || 1} split connection${parseInt(download.connections || "1", 10) > 1 ? 's' : ''}`
+                      : download.status === 'muxing'
+                      ? '• Merging audio & video'
                       : download.status === 'complete'
                       ? '• Status: Done'
                       : ''}
@@ -436,6 +443,8 @@ function DownloadDetailsPanelContent({ selectedDownloadId }: { selectedDownloadI
                   <span className="font-mono font-medium text-foreground">
                     {download.status === 'complete' 
                       ? 'Completed' 
+                      : isMuxing
+                      ? 'Finalizing...'
                       : (getETA() ? `${getETA()} remaining` : '--')}
                   </span>
                 </div>
