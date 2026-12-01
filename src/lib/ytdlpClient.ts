@@ -9,6 +9,7 @@ export interface YtDlpFormat {
   audioUrl?: string;
   width?: number;
   height?: number;
+  httpHeaders?: Record<string, string>;
 }
 
 export interface YtDlpVideoInfo {
@@ -37,6 +38,7 @@ export interface RawFormat {
   language_preference?: number;
   width?: number;
   height?: number;
+  http_headers?: Record<string, string>;
 }
 
 export const isDirectHttp = (f: RawFormat): boolean => {
@@ -183,7 +185,12 @@ export const ytdlpClient = {
             const hasAudio = f.acodec !== 'none';
             // We force mp4 container for muxed results
             const finalExt = !hasAudio ? 'mp4' : (f.ext || 'mp4');
-            
+            const rawHttpHeaders = f.http_headers || data.http_headers;
+            const httpHeaders =
+              rawHttpHeaders && typeof rawHttpHeaders === 'object' && Object.keys(rawHttpHeaders).length > 0
+                ? (rawHttpHeaders as Record<string, string>)
+                : undefined;
+
             return {
               format_id: f.format_id || 'unknown',
               ext: finalExt,
@@ -192,7 +199,8 @@ export const ytdlpClient = {
               height: f.height,
               fileSize: (f.filesize || f.filesize_approx || 0) + (!hasAudio && bestAudio ? (bestAudio.filesize || bestAudio.filesize_approx || 0) : 0),
               url: f.url!,
-              audioUrl: !hasAudio && bestAudio ? bestAudio.url : undefined
+              audioUrl: !hasAudio && bestAudio ? bestAudio.url : undefined,
+              ...(httpHeaders ? { httpHeaders } : {}),
             };
           });
           

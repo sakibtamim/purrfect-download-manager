@@ -319,9 +319,41 @@ describe('Aria2Client', () => {
     };
 
     client.setSecret('native-secret');
-    await client.pause('gid-fallback');
+    const result = await client.pause('gid-fallback');
 
+    expect(result).toBe('1');
     expect(tauriFetchMock).toHaveBeenCalledTimes(1);
     expect(windowFetchMock).toHaveBeenCalledTimes(1);
+    const body = JSON.parse(windowFetchMock.mock.calls[0][1].body);
+    expect(body.method).toBe('aria2.pause');
+    expect(body.params).toEqual(['token:native-secret', 'gid-fallback']);
+  });
+
+  it('calls aria2.changeUri with gid, fileIndex, delUris, and addUris', async () => {
+    client.setSecret('test-secret');
+
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => ({ id: 'pdm-change-uri', jsonrpc: '2.0', result: [1, 1] }),
+    });
+    global.fetch = fetchMock;
+
+    const res = await client.changeUri(
+      'gid-1',
+      1,
+      ['http://127.0.0.1:9999/stream/old'],
+      ['http://127.0.0.1:54321/stream/new']
+    );
+
+    expect(res).toEqual([1, 1]);
+    const body = JSON.parse(fetchMock.mock.calls[0][1].body);
+    expect(body.method).toBe('aria2.changeUri');
+    expect(body.params).toEqual([
+      'token:test-secret',
+      'gid-1',
+      1,
+      ['http://127.0.0.1:9999/stream/old'],
+      ['http://127.0.0.1:54321/stream/new'],
+    ]);
   });
 });

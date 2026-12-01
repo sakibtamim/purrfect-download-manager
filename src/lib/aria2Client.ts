@@ -212,6 +212,10 @@ export class Aria2Client {
     return this.call<string>("addUri", [uris, options || {}]);
   }
 
+  async changeUri(gid: string, fileIndex: number, delUris: string[], addUris: string[]): Promise<number[]> {
+    return this.call<number[]>("changeUri", [gid, fileIndex, delUris, addUris]);
+  }
+
   async pause(gid: string): Promise<string> {
     return this.call<string>("pause", [gid]);
   }

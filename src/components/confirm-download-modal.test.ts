@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { formatResolutionLabel, resolveInitialDownloadSelection } from './confirm-download-modal';
+import { formatResolutionLabel, resolveInitialDownloadSelection, mergeFormatHeaders } from './confirm-download-modal';
 import { YtDlpFormat } from '@/lib/ytdlpClient';
 
 describe('formatResolutionLabel', () => {
@@ -155,5 +155,26 @@ describe('resolveInitialDownloadSelection', () => {
       fileSize: 0,
     };
     expect(resolveInitialDownloadSelection(stagedUnknown).displaySize).toBe('Unknown size');
+  });
+});
+
+describe('mergeFormatHeaders', () => {
+  it('merges format httpHeaders with case-insensitive deduplication', () => {
+    const base = ['user-agent: Custom-Browser/1.0', 'Cookie: session=abc'];
+    const merged = mergeFormatHeaders(base, {
+      'User-Agent': 'yt-dlp-ua/2.0',
+      'COOKIE': 'session=override',
+      Referer: 'https://www.youtube.com/',
+      Accept: '*/*',
+    });
+
+    expect(merged).toEqual([
+      'user-agent: Custom-Browser/1.0',
+      'Cookie: session=abc',
+      'Referer: https://www.youtube.com/',
+      'Accept: */*',
+    ]);
+    // Must not mutate base array
+    expect(base).toHaveLength(2);
   });
 });

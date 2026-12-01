@@ -265,4 +265,51 @@ describe('ytdlpClient.downloadMediaStream', () => {
     expect(passedArgs[passedArgs.indexOf('-o') + 1]).toBe('/downloads/my-video.mp4');
     expect(passedArgs).toContain('https://www.youtube.com/watch?v=stream-test');
   });
+
+  it('preserves format or top-level http_headers as httpHeaders on extracted formats', async () => {
+    const mockOutput = {
+      code: 0,
+      stdout: JSON.stringify({
+        title: 'Header Test',
+        http_headers: { 'User-Agent': 'yt-dlp-top-ua' },
+        formats: [
+          {
+            format_id: '137',
+            resolution: '1920x1080',
+            width: 1920,
+            height: 1080,
+            vcodec: 'avc1',
+            acodec: 'mp4a',
+            protocol: 'https',
+            url: 'https://rr1.googlevideo.com/videoplayback?itag=137',
+            filesize: 1024,
+            http_headers: { 'User-Agent': 'yt-dlp-format-ua', Accept: '*/*' },
+          },
+          {
+            format_id: '22',
+            resolution: '1280x720',
+            width: 1280,
+            height: 720,
+            vcodec: 'avc1',
+            acodec: 'mp4a',
+            protocol: 'https',
+            url: 'https://rr1.googlevideo.com/videoplayback?itag=22',
+            filesize: 512,
+          },
+        ],
+      }),
+      stderr: '',
+    };
+
+    (Command.sidecar as unknown as ReturnType<typeof vi.fn>).mockReturnValue({
+      execute: vi.fn().mockResolvedValue(mockOutput),
+    });
+
+    const info = await ytdlpClient.extractVideoInfo('https://www.youtube.com/watch?v=hdr');
+    const f137 = info.formats.find(f => f.format_id === '137');
+    const f22 = info.formats.find(f => f.format_id === '22');
+
+    expect(f137?.httpHeaders).toEqual({ 'User-Agent': 'yt-dlp-format-ua', Accept: '*/*' });
+    expect(f22?.httpHeaders).toEqual({ 'User-Agent': 'yt-dlp-top-ua' });
+  });
 });

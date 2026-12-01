@@ -1,6 +1,9 @@
 use serde_json::Value;
 use std::fs;
+use std::sync::Arc;
 use std::thread;
+
+mod range_proxy;
 use tauri::{
     menu::{Menu, MenuItem, CheckMenuItem, PredefinedMenuItem},
     tray::TrayIconBuilder,
@@ -898,7 +901,7 @@ where
     });
 }
 
-fn generate_ephemeral_token() -> String {
+pub(crate) fn generate_ephemeral_token() -> String {
     #[cfg(unix)]
     {
         if let Ok(mut file) = std::fs::File::open("/dev/urandom") {
@@ -1412,6 +1415,15 @@ fn raise_window(app_handle: tauri::AppHandle) {
     activate_app_window(&app_handle);
 }
 
+#[tauri::command]
+fn register_range_proxy_target(
+    state: tauri::State<Arc<range_proxy::RangeProxyState>>,
+    url: String,
+    headers: Vec<String>,
+) -> Result<String, String> {
+    state.register_target(url, headers)
+}
+
 #[cfg(target_os = "linux")]
 fn system_xdg_data_dirs() -> Vec<std::path::PathBuf> {
     let raw = std::env::var("XDG_DATA_DIRS")
@@ -1883,6 +1895,12 @@ pub fn run() {
       let error_state = Aria2ErrorState::default();
       app.manage(error_state.clone());
 
+      let range_proxy_state = range_proxy::RangeProxyState::start().map_err(|err| {
+          log::error!("Failed to start local HTTP range proxy: {}", err);
+          std::io::Error::new(std::io::ErrorKind::Other, err)
+      })?;
+      app.manage(range_proxy_state);
+
       let aria2_port_opt = find_available_port(6800, 6820);
       let aria2_port = match aria2_port_opt {
           Some(port) => port,
@@ -2154,7 +2172,8 @@ pub fn run() {
         get_aria2_secret,
         get_aria2_config,
         get_aria2_error,
-        get_system_drives
+        get_system_drives,
+        register_range_proxy_target
     ])
     .build(tauri::generate_context!())
     .expect("error while building tauri application")

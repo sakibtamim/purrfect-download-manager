@@ -56,6 +56,29 @@ export function formatResolutionLabel(format: YtDlpFormat): string {
   return `${label} • ${sizeStr} • ${format.ext.toUpperCase()}`;
 }
 
+export function mergeFormatHeaders(
+  baseHeaders: string[] = [],
+  formatHttpHeaders?: Record<string, string>
+): string[] {
+  const headers = [...baseHeaders];
+  if (!formatHttpHeaders) {
+    return headers;
+  }
+  const existingNames = new Set(
+    headers
+      .map(h => h.split(':')[0]?.trim().toLowerCase())
+      .filter(Boolean)
+  );
+  for (const [key, value] of Object.entries(formatHttpHeaders)) {
+    const normalizedKey = key?.trim().toLowerCase();
+    if (normalizedKey && value && !existingNames.has(normalizedKey)) {
+      headers.push(`${key}: ${value}`);
+      existingNames.add(normalizedKey);
+    }
+  }
+  return headers;
+}
+
 export function resolveInitialDownloadSelection(staged: {
   url: string;
   fileSize?: number;
@@ -288,7 +311,7 @@ function ConfirmDownloadDialogContent({ stagedDownload, onClose }: ConfirmDownlo
     const finalChecksum = checksumDigest ? { algorithm: checksumAlgorithm, digest: checksumDigest, source: checksumSource || "manual" } as DetectedChecksum : undefined;
 
     if (selectedFormat) {
-      const headers = stagedDownload.headers || [];
+      const headers = mergeFormatHeaders(stagedDownload.headers || [], selectedFormat.httpHeaders);
       await addDownload(urlToDownload, headers, finalDir, displayFilename, audioUrl, finalChecksum, stagedDownload.sourceUrl, selectedFormat.fileSize || stagedDownload.fileSize);
     } else {
       await addDownload(urlToDownload, stagedDownload.headers || [], finalDir, displayFilename, undefined, finalChecksum, stagedDownload.sourceUrl, stagedDownload.fileSize);

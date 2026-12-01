@@ -37,8 +37,83 @@ export const BINARY_MEDIA_EXTENSIONS = /\.(mkv|mp4|avi|mov|webm|flv|wmv|m4v|mpg|
 
 const mockMetaStore = new Map<string, unknown>();
 const activeMuxLocks = new Set<string>();
+const reboundProxyGids = new Set<string>();
 let metaStoreCache: Store | null = null;
 let isInitialFetch = true;
+
+const LOOPBACK_RANGE_PROXY_RE = /^http:\/\/127\.0\.0\.1:\d+\/stream\/[^/?#]+$/;
+
+export function isGooglevideoUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl.trim());
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return false;
+    }
+    const host = parsed.hostname.replace(/\.$/, '').toLowerCase();
+    return host === 'googlevideo.com' || host.endsWith('.googlevideo.com');
+  } catch {
+    return false;
+  }
+}
+
+async function resolveAria2DownloadUrl(rawUrl: string, headers: string[]): Promise<string> {
+  if (typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window && isGooglevideoUrl(rawUrl)) {
+    try {
+      const proxied = await invoke<string>('register_range_proxy_target', {
+        url: rawUrl,
+        headers,
+      });
+      if (typeof proxied === 'string' && LOOPBACK_RANGE_PROXY_RE.test(proxied)) {
+        return proxied;
+      }
+      console.warn('Range proxy returned unexpected URI, falling back to direct URL:', proxied);
+    } catch (err) {
+      console.warn('Failed to register range proxy target, falling back to direct URL:', err);
+    }
+  }
+  return rawUrl;
+}
+
+async function rebindStaleProxyUri(
+  gid: string,
+  dl?: Aria2Download,
+  cachedOverride?: CachedMeta | null
+): Promise<boolean> {
+  if (typeof window === 'undefined' || !('__TAURI_INTERNALS__' in window)) return true;
+  if (reboundProxyGids.has(gid)) return true;
+
+  try {
+    const metaStore = await getMetaStore();
+    const cached = cachedOverride !== undefined ? cachedOverride : await metaStore.get<CachedMeta>(gid);
+    const uris = dl?.files?.[0]?.uris || cached?.files?.[0]?.uris;
+    const staleUri = uris?.find(u => LOOPBACK_RANGE_PROXY_RE.test(u.uri))?.uri;
+
+    if (!staleUri) {
+      if (uris && uris.length > 0) {
+        reboundProxyGids.add(gid);
+      }
+      return true;
+    }
+
+    if (!cached?.downloadUrl || !isGooglevideoUrl(cached.downloadUrl)) {
+      reboundProxyGids.add(gid);
+      return true;
+    }
+
+    const freshUri = await resolveAria2DownloadUrl(cached.downloadUrl, cached.headers || []);
+    if (!LOOPBACK_RANGE_PROXY_RE.test(freshUri)) {
+      return false;
+    }
+    if (freshUri !== staleUri) {
+      await aria2Client.changeUri(gid, 1, [staleUri], [freshUri]);
+    }
+    reboundProxyGids.add(gid);
+    return true;
+  } catch (err) {
+    console.warn(`Failed to rebind stale range proxy URI for gid ${gid}:`, err);
+    return false;
+  }
+}
 
 export async function getMetaStore(): Promise<Store> {
   if (!metaStoreCache) {
@@ -61,6 +136,7 @@ export function _resetMetaStoreForTesting() {
   metaStoreCache = null;
   mockMetaStore.clear();
   activeMuxLocks.clear();
+  reboundProxyGids.clear();
   isInitialFetch = false;
 }
 
@@ -220,12 +296,16 @@ export const createDownloadSlice: StateCreator<DownloadState, [], [], DownloadDa
 
         dl.addedAt = cached.addedAt;
 
+        if (dl.status === 'paused' || dl.status === 'waiting') {
+          await rebindStaleProxyUri(dl.gid, dl, cached);
+        }
+
         if (dl.status === 'complete') {
           const resolvedDir = dl.dir || cached.dir;
           const resolvedFiles = (dl.files && dl.files.length > 0) ? dl.files : cached.files;
           const resolvedPath = cached.path || dl.files?.[0]?.path;
           const resolvedTitle = cached.title || (dl.files?.[0]?.path ? decodeFilename(dl.files[0].path.split(/[/\\]/).pop() || '') : undefined);
-          const uriFromDl = dl.files?.[0]?.uris?.find(u => u.uri && !u.uri.includes('undefined') && u.uri !== 'Unknown URL')?.uri;
+          const uriFromDl = dl.files?.[0]?.uris?.find(u => u.uri && !u.uri.includes('undefined') && u.uri !== 'Unknown URL' && !LOOPBACK_RANGE_PROXY_RE.test(u.uri))?.uri;
           const resolvedDownloadUrl = uriFromDl || cached.downloadUrl;
           const resolvedHeaders = cached.headers;
 
@@ -1097,8 +1177,11 @@ export const createDownloadSlice: StateCreator<DownloadState, [], [], DownloadDa
         finalFilename = await get().getUniqueFilename(sanitizedFilename, targetDir);
       }
 
-      const videoGid = await aria2Client.addUri([url], { ...options, out: videoFilename });
-      const audioGid = await aria2Client.addUri([audioUrl], { ...options, out: audioFilename });
+      const proxiedVideoUrl = await resolveAria2DownloadUrl(url, effectiveHeaders);
+      const proxiedAudioUrl = await resolveAria2DownloadUrl(audioUrl, effectiveHeaders);
+
+      const videoGid = await aria2Client.addUri([proxiedVideoUrl], { ...options, out: videoFilename });
+      const audioGid = await aria2Client.addUri([proxiedAudioUrl], { ...options, out: audioFilename });
 
       const metaUpdates: Record<string, { sourceUrl?: string; title?: string }> = {};
       if (sourceUrl || sanitizedFilename) { // agyis: no-mutant
@@ -1201,9 +1284,10 @@ export const createDownloadSlice: StateCreator<DownloadState, [], [], DownloadDa
         }
         options['out'] = finalFilename;
       }
-      const gid = await aria2Client.addUri([url], options);
+      const proxiedUrl = await resolveAria2DownloadUrl(url, effectiveHeaders);
+      const gid = await aria2Client.addUri([proxiedUrl], options);
 
-      if (sourceUrl || finalFilename) {
+      if (sourceUrl || finalFilename || isGooglevideoUrl(url)) {
         set(state => ({
           downloadMetadata: {
             ...state.downloadMetadata,
@@ -1215,7 +1299,7 @@ export const createDownloadSlice: StateCreator<DownloadState, [], [], DownloadDa
           await metaStore.set(gid, {
             sourceUrl,
             downloadUrl: url,
-            headers,
+            headers: effectiveHeaders,
             title: sanitizedFilename || finalFilename,
             totalLength: resolvedFileSize ? String(resolvedFileSize) : '0',
             completedLength: '0',
@@ -1252,12 +1336,15 @@ export const createDownloadSlice: StateCreator<DownloadState, [], [], DownloadDa
   resumeDownload: async (gid: string) => {
     const pendingMuxes = get().pendingMuxes || [];
     const mux = pendingMuxes.find(m => m.videoGid === gid);
+    const knownDownloads = [...(get().active || []), ...(get().failed || [])];
+    await rebindStaleProxyUri(gid, knownDownloads.find(d => d.gid === gid));
     try {
       await aria2Client.unpause(gid);
     } catch (e) {
       console.warn('Failed to unpause video download', e);
     }
     if (mux) {
+      await rebindStaleProxyUri(mux.audioGid, knownDownloads.find(d => d.gid === mux.audioGid));
       try {
         await aria2Client.unpause(mux.audioGid);
       } catch (e) {
@@ -1465,6 +1552,14 @@ export const createDownloadSlice: StateCreator<DownloadState, [], [], DownloadDa
   },
 
   resumeAllDownloads: async () => {
+    const activeDownloads = get().active || [];
+    const pendingMuxes = get().pendingMuxes || [];
+    for (const dl of activeDownloads) {
+      await rebindStaleProxyUri(dl.gid, dl);
+    }
+    for (const mux of pendingMuxes) {
+      await rebindStaleProxyUri(mux.audioGid, activeDownloads.find(d => d.gid === mux.audioGid));
+    }
     await aria2Client.unpauseAll();
     await get().fetchDownloads();
   },
@@ -1535,13 +1630,24 @@ export const createDownloadSlice: StateCreator<DownloadState, [], [], DownloadDa
     const metaStore = await getMetaStore();
     const cached = await metaStore.get<CachedMeta>(gid);
 
-    const sourceUrl = meta?.sourceUrl || cached?.sourceUrl || dl.files?.[0]?.uris?.[0]?.uri;
+    const nonProxyDlUri = dl.files?.[0]?.uris?.find(
+      u => u.uri && !u.uri.includes('undefined') && !LOOPBACK_RANGE_PROXY_RE.test(u.uri)
+    )?.uri;
+    const nonProxyCachedUri = cached?.files?.[0]?.uris?.find(
+      u => u.uri && !u.uri.includes('undefined') && !LOOPBACK_RANGE_PROXY_RE.test(u.uri)
+    )?.uri;
+    const cachedDownloadUrl =
+      cached?.downloadUrl && !LOOPBACK_RANGE_PROXY_RE.test(cached.downloadUrl)
+        ? cached.downloadUrl
+        : undefined;
+
+    const sourceUrl = meta?.sourceUrl || cached?.sourceUrl || nonProxyDlUri || nonProxyCachedUri;
     const rawPath = dl.files?.[0]?.path || cached?.path || '';
     const lastSlash = Math.max(rawPath.lastIndexOf('/'), rawPath.lastIndexOf('\\'));
     const fileName = meta?.title || cached?.title || (lastSlash !== -1 ? rawPath.substring(lastSlash + 1) : rawPath);
     const dir = dl.dir || cached?.dir || state.defaultDownloadDir || undefined;
 
-    if (!sourceUrl && !cached?.downloadUrl && !dl.files?.[0]?.uris?.[0]?.uri) {
+    if (!sourceUrl && !cachedDownloadUrl && !nonProxyDlUri && !nonProxyCachedUri) {
       console.warn('Cannot redownload: source URL not found for gid', gid);
       return;
     }
@@ -1569,7 +1675,7 @@ export const createDownloadSlice: StateCreator<DownloadState, [], [], DownloadDa
 
     // For direct downloads:
     // Look for direct file URI:
-    const directUrl = cached?.downloadUrl || dl.files?.[0]?.uris?.find(u => u.uri && !u.uri.includes('undefined'))?.uri || cached?.files?.[0]?.uris?.[0]?.uri;
+    const directUrl = cachedDownloadUrl || nonProxyDlUri || nonProxyCachedUri;
     const urlToDownload = directUrl || sourceUrl;
     if (!urlToDownload) {
       console.warn('Cannot redownload: URL to download not found for gid', gid);
