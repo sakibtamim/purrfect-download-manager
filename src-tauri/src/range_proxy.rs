@@ -1,8 +1,8 @@
 use std::collections::HashMap;
 #[cfg(test)]
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::io::{self, Read};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tauri_plugin_http::reqwest;
@@ -23,6 +23,7 @@ struct ProxyTarget {
     headers: Vec<(String, String)>,
     seq: u64,
     cached: Mutex<CachedTargetMeta>,
+    has_served_upstream_ok: AtomicBool,
 }
 
 pub struct RangeProxyState {
@@ -32,6 +33,7 @@ pub struct RangeProxyState {
     targets: Arc<Mutex<HashMap<String, Arc<ProxyTarget>>>>,
     dedup_index: Arc<Mutex<HashMap<(String, Vec<String>), String>>>,
     next_seq: Arc<AtomicU64>,
+    retry_delays: Mutex<Vec<Duration>>,
     #[cfg(test)]
     test_allowed_redirect_origins: Arc<Mutex<HashSet<String>>>,
 }
@@ -161,6 +163,10 @@ impl RangeProxyState {
             targets: Arc::new(Mutex::new(HashMap::new())),
             dedup_index: Arc::new(Mutex::new(HashMap::new())),
             next_seq: Arc::new(AtomicU64::new(1)),
+            retry_delays: Mutex::new(vec![
+                Duration::from_millis(1000),
+                Duration::from_millis(2000),
+            ]),
             #[cfg(test)]
             test_allowed_redirect_origins,
         });
@@ -195,6 +201,13 @@ impl RangeProxyState {
     pub fn allow_test_redirect_origin(&self, host_port: &str) {
         if let Ok(mut guard) = self.test_allowed_redirect_origins.lock() {
             guard.insert(host_port.to_ascii_lowercase());
+        }
+    }
+
+    #[cfg(test)]
+    pub fn set_retry_delays_for_test(&self, delays: Vec<Duration>) {
+        if let Ok(mut guard) = self.retry_delays.lock() {
+            *guard = delays;
         }
     }
 
@@ -266,6 +279,7 @@ impl RangeProxyState {
             headers: parsed_headers,
             seq,
             cached: Mutex::new(CachedTargetMeta::default()),
+            has_served_upstream_ok: AtomicBool::new(false),
         });
 
         targets.insert(token.clone(), target);
@@ -304,6 +318,49 @@ impl RangeProxyState {
         self.runtime
             .block_on(async move { req.send().await })
             .map_err(|e| format!("Upstream request failed: {}", e))
+    }
+
+    fn fetch_upstream_range_with_initial_retry(
+        &self,
+        target: &ProxyTarget,
+        start: u64,
+        end_inclusive: u64,
+    ) -> Result<reqwest::Response, String> {
+        let mut resp = self.fetch_upstream_range(target, start, end_inclusive)?;
+
+        let is_initial_retryable = |status: reqwest::StatusCode| {
+            status == reqwest::StatusCode::FORBIDDEN
+                || status == reqwest::StatusCode::SERVICE_UNAVAILABLE
+        };
+
+        if is_initial_retryable(resp.status())
+            && !target.has_served_upstream_ok.load(Ordering::Acquire)
+        {
+            let delays = self
+                .retry_delays
+                .lock()
+                .map(|g| g.clone())
+                .unwrap_or_default();
+
+            for delay in delays {
+                let already_ok = target.has_served_upstream_ok.load(Ordering::Acquire);
+                if !already_ok {
+                    std::thread::sleep(delay);
+                }
+                let ok_after_wait = target.has_served_upstream_ok.load(Ordering::Acquire);
+                resp = self.fetch_upstream_range(target, start, end_inclusive)?;
+                if !is_initial_retryable(resp.status()) || already_ok || ok_after_wait {
+                    break;
+                }
+            }
+        }
+
+        let status = resp.status();
+        if status.is_success() || status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE {
+            target.has_served_upstream_ok.store(true, Ordering::Release);
+        }
+
+        Ok(resp)
     }
 }
 
@@ -481,7 +538,7 @@ fn handle_head(state: Arc<RangeProxyState>, request: tiny_http::Request, target:
         .unwrap_or((None, None));
 
     if cached_len.is_none() {
-        let resp = match state.fetch_upstream_range(&target, 0, 0) {
+        let resp = match state.fetch_upstream_range_with_initial_retry(&target, 0, 0) {
             Ok(r) => r,
             Err(e) => {
                 respond_status(request, 502, &e);
@@ -624,7 +681,7 @@ fn handle_get(state: Arc<RangeProxyState>, request: tiny_http::Request, target: 
         let actual_end = req_end_opt.map(|e| e.min(total - 1)).unwrap_or(total - 1);
         let first_chunk_end = actual_end.min(req_start.saturating_add(RANGE_CHUNK_SIZE_BYTES - 1));
 
-        let upstream_resp = match state.fetch_upstream_range(&target, req_start, first_chunk_end) {
+        let upstream_resp = match state.fetch_upstream_range_with_initial_retry(&target, req_start, first_chunk_end) {
             Ok(r) => r,
             Err(e) => {
                 respond_status(request, 502, &e);
@@ -704,7 +761,7 @@ fn handle_get(state: Arc<RangeProxyState>, request: tiny_http::Request, target: 
         .map(|e| e.min(max_first_end))
         .unwrap_or(max_first_end);
 
-    let upstream_resp = match state.fetch_upstream_range(&target, req_start, probe_end) {
+    let upstream_resp = match state.fetch_upstream_range_with_initial_retry(&target, req_start, probe_end) {
         Ok(r) => r,
         Err(e) => {
             respond_status(request, 502, &e);
@@ -1224,7 +1281,6 @@ mod tests {
     use super::*;
     use std::io::{BufRead, BufReader, Write};
     use std::net::{Shutdown, TcpListener};
-    use std::sync::atomic::AtomicBool;
 
     fn make_deterministic_payload(size: usize) -> Vec<u8> {
         let mut data = Vec::with_capacity(size);
@@ -1238,6 +1294,7 @@ mod tests {
         base_url: String,
         recorded_ranges: Arc<Mutex<Vec<String>>>,
         recorded_user_agents: Arc<Mutex<Vec<String>>>,
+        initial_status_queue: Arc<Mutex<VecDeque<u16>>>,
         shutdown: Arc<AtomicBool>,
     }
 
@@ -1252,14 +1309,30 @@ mod tests {
         truncate_first_mid_chunk: bool,
         always_truncate_mid_chunk: bool,
     ) -> MockUpstream {
+        spawn_mock_upstream_with_statuses(
+            payload,
+            truncate_first_mid_chunk,
+            always_truncate_mid_chunk,
+            Vec::new(),
+        )
+    }
+
+    fn spawn_mock_upstream_with_statuses(
+        payload: Arc<Vec<u8>>,
+        truncate_first_mid_chunk: bool,
+        always_truncate_mid_chunk: bool,
+        initial_statuses: Vec<u16>,
+    ) -> MockUpstream {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock upstream");
         let port = listener.local_addr().unwrap().port();
         let recorded_ranges = Arc::new(Mutex::new(Vec::new()));
         let recorded_user_agents = Arc::new(Mutex::new(Vec::new()));
+        let initial_status_queue = Arc::new(Mutex::new(VecDeque::from(initial_statuses)));
         let shutdown = Arc::new(AtomicBool::new(false));
 
         let ranges_ref = Arc::clone(&recorded_ranges);
         let ua_ref = Arc::clone(&recorded_user_agents);
+        let status_queue_ref = Arc::clone(&initial_status_queue);
         let shutdown_ref = Arc::clone(&shutdown);
         let did_truncate_once = Arc::new(AtomicBool::new(false));
 
@@ -1274,6 +1347,7 @@ mod tests {
                 let payload = Arc::clone(&payload);
                 let ranges_ref = Arc::clone(&ranges_ref);
                 let ua_ref = Arc::clone(&ua_ref);
+                let status_queue_ref = Arc::clone(&status_queue_ref);
                 let did_truncate_once = Arc::clone(&did_truncate_once);
                 let shutdown_ref = Arc::clone(&shutdown_ref);
 
@@ -1315,8 +1389,33 @@ mod tests {
                             ua_ref.lock().unwrap().push(u);
                         }
 
-                        let Some(range_str) = range_hdr else {
+                        if let Some(ref r) = range_hdr {
+                            ranges_ref.lock().unwrap().push(r.clone());
+                        } else {
                             ranges_ref.lock().unwrap().push("NONE".to_string());
+                        }
+
+                        if let Some(code) = status_queue_ref.lock().unwrap().pop_front() {
+                            let reason = match code {
+                                403 => "Forbidden",
+                                503 => "Service Unavailable",
+                                _ => "Error",
+                            };
+                            let body = format!("Mock status {}", code);
+                            let hdr = format!(
+                                "HTTP/1.1 {} {}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{}",
+                                code,
+                                reason,
+                                body.len(),
+                                body
+                            );
+                            if writer.write_all(hdr.as_bytes()).is_err() || writer.flush().is_err() {
+                                break;
+                            }
+                            continue;
+                        }
+
+                        let Some(range_str) = range_hdr else {
                             let hdr = format!(
                                 "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
                                 payload.len()
@@ -1329,8 +1428,6 @@ mod tests {
                             }
                             continue;
                         };
-
-                        ranges_ref.lock().unwrap().push(range_str.clone());
 
                         let (start, end_opt) =
                             parse_range_header(&range_str).expect("valid range header");
@@ -1396,6 +1493,7 @@ mod tests {
             base_url: format!("http://127.0.0.1:{}/videoplayback?itag=137", port),
             recorded_ranges,
             recorded_user_agents,
+            initial_status_queue,
             shutdown,
         }
     }
@@ -2105,5 +2203,151 @@ mod tests {
                 "bytes=8388608-10485759".to_string(),
             ]
         );
+    }
+
+    #[test]
+    fn test_initial_403_retries_recover_transparently_on_get() {
+        let payload = Arc::new(make_deterministic_payload(512 * 1024));
+        let upstream = spawn_mock_upstream_with_statuses(
+            Arc::clone(&payload),
+            false,
+            false,
+            vec![403, 403],
+        );
+
+        let proxy = RangeProxyState::start().expect("start proxy");
+        proxy.set_retry_delays_for_test(vec![
+            Duration::from_millis(10),
+            Duration::from_millis(20),
+        ]);
+        let proxy_url = proxy
+            .register_target_for_test(upstream.base_url.clone(), vec![])
+            .expect("register target");
+
+        let (status, body) = proxy.runtime.block_on(async {
+            let client = reqwest::Client::new();
+            let resp = client.get(&proxy_url).send().await.expect("GET proxy");
+            let status = resp.status();
+            let bytes = resp.bytes().await.expect("GET bytes");
+            (status, bytes)
+        });
+
+        assert_eq!(status, reqwest::StatusCode::OK);
+        assert_eq!(body.as_ref(), payload.as_slice());
+        assert_eq!(upstream.recorded_ranges.lock().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn test_initial_503_recovers_transparently_on_head_and_get() {
+        let payload = Arc::new(make_deterministic_payload(256 * 1024));
+        let head_upstream =
+            spawn_mock_upstream_with_statuses(Arc::clone(&payload), false, false, vec![503]);
+        let get_upstream =
+            spawn_mock_upstream_with_statuses(Arc::clone(&payload), false, false, vec![503]);
+
+        let proxy = RangeProxyState::start().expect("start proxy");
+        proxy.set_retry_delays_for_test(vec![
+            Duration::from_millis(10),
+            Duration::from_millis(20),
+        ]);
+        let head_proxy_url = proxy
+            .register_target_for_test(head_upstream.base_url.clone(), vec![])
+            .expect("register head target");
+        let get_proxy_url = proxy
+            .register_target_for_test(get_upstream.base_url.clone(), vec![])
+            .expect("register get target");
+
+        let (head_status, head_len, get_status, get_body) = proxy.runtime.block_on(async {
+            let client = reqwest::Client::new();
+            let head_resp = client.head(&head_proxy_url).send().await.expect("HEAD proxy");
+            let head_status = head_resp.status();
+            let head_len = head_resp
+                .headers()
+                .get("content-length")
+                .map(|v| v.to_str().unwrap().to_string());
+
+            let get_resp = client
+                .get(&get_proxy_url)
+                .header("Range", "bytes=0-")
+                .send()
+                .await
+                .expect("GET proxy");
+            let get_status = get_resp.status();
+            let get_bytes = get_resp.bytes().await.expect("GET bytes");
+            (head_status, head_len, get_status, get_bytes)
+        });
+
+        assert_eq!(head_status, reqwest::StatusCode::OK);
+        assert_eq!(head_len.as_deref(), Some(payload.len().to_string().as_str()));
+        assert_eq!(head_upstream.recorded_ranges.lock().unwrap().len(), 2);
+
+        assert_eq!(get_status, reqwest::StatusCode::PARTIAL_CONTENT);
+        assert_eq!(get_body.as_ref(), payload.as_slice());
+        assert_eq!(get_upstream.recorded_ranges.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn test_persistent_403_and_post_success_403_do_not_exceed_retry_bounds() {
+        let payload = Arc::new(make_deterministic_payload(128 * 1024));
+        let persistent_upstream = spawn_mock_upstream_with_statuses(
+            Arc::clone(&payload),
+            false,
+            false,
+            vec![403, 403, 403],
+        );
+        let post_ok_upstream =
+            spawn_mock_upstream_with_statuses(Arc::clone(&payload), false, false, Vec::new());
+
+        let proxy = RangeProxyState::start().expect("start proxy");
+        proxy.set_retry_delays_for_test(vec![
+            Duration::from_millis(10),
+            Duration::from_millis(20),
+        ]);
+        let persistent_url = proxy
+            .register_target_for_test(persistent_upstream.base_url.clone(), vec![])
+            .expect("register persistent target");
+        let post_ok_url = proxy
+            .register_target_for_test(post_ok_upstream.base_url.clone(), vec![])
+            .expect("register post-ok target");
+
+        let (persistent_status, initial_head_status, post_ok_get_status) =
+            proxy.runtime.block_on(async {
+                let client = reqwest::Client::new();
+                let p_resp = client
+                    .get(&persistent_url)
+                    .send()
+                    .await
+                    .expect("persistent 403 GET");
+
+                // First succeed via HEAD so metadata is cached and has_served_upstream_ok == true
+                let ok_head = client
+                    .head(&post_ok_url)
+                    .send()
+                    .await
+                    .expect("initial ok HEAD");
+
+                // Subsequent 403 on cached-meta GET must fail immediately with 1 upstream attempt
+                post_ok_upstream
+                    .initial_status_queue
+                    .lock()
+                    .unwrap()
+                    .push_back(403);
+                let after_ok_get = client
+                    .get(&post_ok_url)
+                    .header("Range", "bytes=0-")
+                    .send()
+                    .await
+                    .expect("post-success 403 GET");
+
+                (p_resp.status(), ok_head.status(), after_ok_get.status())
+            });
+
+        assert_eq!(persistent_status, reqwest::StatusCode::FORBIDDEN);
+        assert_eq!(persistent_upstream.recorded_ranges.lock().unwrap().len(), 3);
+
+        assert_eq!(initial_head_status, reqwest::StatusCode::OK);
+        assert_eq!(post_ok_get_status, reqwest::StatusCode::FORBIDDEN);
+        // 1 attempt for initial HEAD + 1 attempt for post-success GET (no initial retry)
+        assert_eq!(post_ok_upstream.recorded_ranges.lock().unwrap().len(), 2);
     }
 }

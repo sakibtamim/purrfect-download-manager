@@ -1957,6 +1957,7 @@ pub fn run() {
               "--min-split-size=1M",
               "--disk-cache=64M",
               "--piece-length=1M",
+              "--stream-piece-selector=inorder",
               &stop_with_process_arg,
               &session_arg,
               &input_file_arg,
