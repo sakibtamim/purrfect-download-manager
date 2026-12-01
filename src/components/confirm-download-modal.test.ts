@@ -1,5 +1,12 @@
 import { describe, it, expect } from 'vitest';
-import { formatResolutionLabel, resolveInitialDownloadSelection, mergeFormatHeaders } from './confirm-download-modal';
+import {
+  formatResolutionLabel,
+  resolveInitialDownloadSelection,
+  mergeFormatHeaders,
+  getDefaultSelectedAudioUrls,
+  computeFormatTotalBytes,
+  reconcileSelectedAudioUrls,
+} from './confirm-download-modal';
 import { YtDlpFormat } from '@/lib/ytdlpClient';
 
 describe('formatResolutionLabel', () => {
@@ -176,5 +183,135 @@ describe('mergeFormatHeaders', () => {
     ]);
     // Must not mutate base array
     expect(base).toHaveLength(2);
+  });
+});
+
+describe('multi-audio selection helpers', () => {
+  const format1080Multi: YtDlpFormat = {
+    format_id: '137',
+    ext: 'mp4',
+    resolution: '1920x1080',
+    videoFileSize: 500 * 1024 * 1024,
+    fileSize: 545 * 1024 * 1024,
+    url: 'https://video.example.com/1080.mp4',
+    audioUrl: 'https://audio.example.com/hi.m4a',
+    audioTracks: [
+      {
+        format_id: '140-hi',
+        url: 'https://audio.example.com/hi.m4a',
+        ext: 'm4a',
+        fileSize: 25 * 1024 * 1024,
+        language: 'hi',
+        iso639_2: 'hin',
+        label: 'Hindi',
+        isDefault: true,
+      },
+      {
+        format_id: '140-en',
+        url: 'https://audio.example.com/en.m4a',
+        ext: 'm4a',
+        fileSize: 20 * 1024 * 1024,
+        language: 'en',
+        iso639_2: 'eng',
+        label: 'English',
+        isDefault: false,
+        isDubbed: true,
+      },
+    ],
+  };
+
+  const format720Multi: YtDlpFormat = {
+    format_id: '136',
+    ext: 'mp4',
+    resolution: '1280x720',
+    videoFileSize: 250 * 1024 * 1024,
+    fileSize: 295 * 1024 * 1024,
+    url: 'https://video.example.com/720.mp4',
+    audioUrl: 'https://audio.example.com/720-hi.m4a',
+    audioTracks: [
+      {
+        format_id: '140-hi-720',
+        url: 'https://audio.example.com/720-hi.m4a',
+        ext: 'm4a',
+        fileSize: 25 * 1024 * 1024,
+        language: 'hi',
+        iso639_2: 'hin',
+        label: 'Hindi',
+        isDefault: true,
+      },
+      {
+        format_id: '140-en-720',
+        url: 'https://audio.example.com/720-en.m4a',
+        ext: 'm4a',
+        fileSize: 20 * 1024 * 1024,
+        language: 'en',
+        iso639_2: 'eng',
+        label: 'English',
+        isDefault: false,
+        isDubbed: true,
+      },
+    ],
+  };
+
+  it('defaults to selecting all audio tracks for single-track and multi-track formats', () => {
+    expect(getDefaultSelectedAudioUrls(format1080Multi)).toEqual([
+      'https://audio.example.com/hi.m4a',
+      'https://audio.example.com/en.m4a',
+    ]);
+    expect(getDefaultSelectedAudioUrls(undefined)).toEqual([]);
+  });
+
+  it('computes dynamic combined byte sum from videoFileSize and selected audioTracks, with fallback for legacy mocks', () => {
+    // Both tracks selected: 500 + 25 + 20 = 545 MB
+    expect(
+      computeFormatTotalBytes(format1080Multi, [
+        'https://audio.example.com/hi.m4a',
+        'https://audio.example.com/en.m4a',
+      ])
+    ).toBe(545 * 1024 * 1024);
+
+    // Only Hindi selected: 500 + 25 = 525 MB
+    expect(
+      computeFormatTotalBytes(format1080Multi, ['https://audio.example.com/hi.m4a'])
+    ).toBe(525 * 1024 * 1024);
+
+    // Legacy format without videoFileSize falls back to format.fileSize
+    const legacyFormat: YtDlpFormat = {
+      format_id: '22',
+      ext: 'mp4',
+      resolution: '1280x720',
+      fileSize: 120 * 1024 * 1024,
+      url: 'https://video.example.com/22.mp4',
+    };
+    expect(computeFormatTotalBytes(legacyFormat, [])).toBe(120 * 1024 * 1024);
+  });
+
+  it('preserves selected audio languages when switching video resolution formats', () => {
+    const nextUrls = reconcileSelectedAudioUrls(
+      ['https://audio.example.com/hi.m4a'],
+      format1080Multi,
+      format720Multi
+    );
+    expect(nextUrls).toEqual(['https://audio.example.com/720-hi.m4a']);
+
+    // Falls back to all tracks when no matching language exists in the target format
+    const unrelatedFormat: YtDlpFormat = {
+      ...format720Multi,
+      audioTracks: [
+        {
+          format_id: '140-ja',
+          url: 'https://audio.example.com/ja.m4a',
+          ext: 'm4a',
+          fileSize: 18 * 1024 * 1024,
+          language: 'ja',
+          iso639_2: 'jpn',
+          label: 'Japanese',
+          isDefault: true,
+        },
+      ],
+    };
+    expect(
+      reconcileSelectedAudioUrls(['https://audio.example.com/hi.m4a'], format1080Multi, unrelatedFormat)
+    ).toEqual(['https://audio.example.com/ja.m4a']);
   });
 });

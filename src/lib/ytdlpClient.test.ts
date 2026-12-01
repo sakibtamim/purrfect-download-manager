@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { ytdlpClient, downloadMediaStream, isDirectHttp, RawFormat } from './ytdlpClient';
+import { ytdlpClient, downloadMediaStream, isDirectHttp, groupAudioTracksByLanguage, RawFormat } from './ytdlpClient';
 import { Command } from '@tauri-apps/plugin-shell';
 
 vi.mock('@tauri-apps/plugin-shell', () => ({
@@ -311,5 +311,155 @@ describe('ytdlpClient.downloadMediaStream', () => {
 
     expect(f137?.httpHeaders).toEqual({ 'User-Agent': 'yt-dlp-format-ua', Accept: '*/*' });
     expect(f22?.httpHeaders).toEqual({ 'User-Agent': 'yt-dlp-top-ua' });
+  });
+});
+
+describe('multi-language audio track discovery & grouping', () => {
+  beforeEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('groups best stream per language, preferring m4a/aac over opus and original over dubbed', () => {
+    const rawFormats: RawFormat[] = [
+      {
+        format_id: '251-hi',
+        ext: 'webm',
+        vcodec: 'none',
+        acodec: 'opus',
+        abr: 160,
+        language: 'hi-IN',
+        language_preference: 10,
+        format_note: 'medium, original',
+        protocol: 'https',
+        url: 'https://audio.example.com/hi.opus',
+        filesize: 20_000_000,
+      },
+      {
+        format_id: '140-hi',
+        ext: 'm4a',
+        vcodec: 'none',
+        acodec: 'mp4a.40.2',
+        abr: 128,
+        language: 'hi',
+        language_preference: 10,
+        format_note: 'medium, original',
+        protocol: 'https',
+        url: 'https://audio.example.com/hi.m4a',
+        filesize: 15_000_000,
+      },
+      {
+        format_id: '140-en-dubbed',
+        ext: 'm4a',
+        vcodec: 'none',
+        acodec: 'mp4a.40.2',
+        abr: 128,
+        language: 'en-US',
+        language_preference: -10,
+        format_note: 'medium, dubbed',
+        protocol: 'https',
+        url: 'https://audio.example.com/en-dubbed.m4a',
+        filesize: 14_000_000,
+      },
+      {
+        format_id: '251-bn',
+        ext: 'webm',
+        vcodec: 'none',
+        acodec: 'opus',
+        abr: 130,
+        language: 'bn',
+        language_preference: 0,
+        format_note: 'medium',
+        protocol: 'https',
+        url: 'https://audio.example.com/bn.opus',
+        filesize: 16_000_000,
+      },
+    ];
+
+    const tracks = groupAudioTracksByLanguage(rawFormats);
+    expect(tracks).toHaveLength(3);
+
+    // Primary track is Hindi (language_preference 10, original), picking m4a over opus
+    expect(tracks[0]).toMatchObject({
+      format_id: '140-hi',
+      url: 'https://audio.example.com/hi.m4a',
+      ext: 'm4a',
+      language: 'hi',
+      iso639_2: 'hin',
+      label: 'Hindi',
+      isDefault: true,
+    });
+
+    // Bengali (language_preference 0) comes before dubbed English (-10)
+    expect(tracks[1]).toMatchObject({
+      format_id: '251-bn',
+      language: 'bn',
+      iso639_2: 'ben',
+      label: 'Bengali',
+      isDefault: false,
+    });
+
+    // Dubbed English is last
+    expect(tracks[2]).toMatchObject({
+      format_id: '140-en-dubbed',
+      language: 'en',
+      iso639_2: 'eng',
+      label: 'English',
+      isDefault: false,
+      isDubbed: true,
+    });
+  });
+
+  it('extractVideoInfo preserves Hindi single-track metadata and multi-track total byte sizes', async () => {
+    const mockOutput = {
+      code: 0,
+      stdout: JSON.stringify({
+        title: 'The Roundup (Hindi)',
+        formats: [
+          {
+            format_id: '137',
+            resolution: '1920x1080',
+            width: 1920,
+            height: 1080,
+            vcodec: 'avc1.640028',
+            acodec: 'none',
+            protocol: 'https',
+            url: 'https://video.example.com/137.mp4',
+            filesize: 500_000_000,
+          },
+          {
+            format_id: '140-hi',
+            ext: 'm4a',
+            vcodec: 'none',
+            acodec: 'mp4a.40.2',
+            abr: 128,
+            language: 'hi',
+            language_preference: 0,
+            protocol: 'https',
+            url: 'https://audio.example.com/140-hi.m4a',
+            filesize: 50_000_000,
+          },
+        ],
+      }),
+      stderr: '',
+    };
+
+    (Command.sidecar as unknown as ReturnType<typeof vi.fn>).mockReturnValue({
+      execute: vi.fn().mockResolvedValue(mockOutput),
+    });
+
+    const info = await ytdlpClient.extractVideoInfo('https://www.youtube.com/watch?v=roundup-hi');
+    const f137 = info.formats.find((f) => f.format_id === '137');
+
+    expect(f137).toBeDefined();
+    expect(f137?.videoFileSize).toBe(500_000_000);
+    expect(f137?.fileSize).toBe(550_000_000);
+    expect(f137?.audioUrl).toBe('https://audio.example.com/140-hi.m4a');
+    expect(f137?.audioTracks).toHaveLength(1);
+    expect(f137?.audioTracks?.[0]).toMatchObject({
+      language: 'hi',
+      iso639_2: 'hin',
+      label: 'Hindi',
+      isDefault: true,
+    });
   });
 });

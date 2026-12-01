@@ -1,6 +1,16 @@
 import { describe, it, expect, vi, beforeEach, afterEach, afterAll } from 'vitest';
 import { create, StoreApi } from 'zustand';
-import { createDownloadSlice, DownloadDataSlice, getMetaStore, _resetMetaStoreForTesting, CachedMeta, isGooglevideoUrl } from './downloadSlice';
+import {
+  createDownloadSlice,
+  DownloadDataSlice,
+  getMetaStore,
+  _resetMetaStoreForTesting,
+  CachedMeta,
+  isGooglevideoUrl,
+  buildMuxFfmpegArgs,
+  getMuxAudioTracks,
+  getMuxAudioGids,
+} from './downloadSlice';
 import { createSettingsSlice, SettingsSlice } from './settingsSlice';
 import { createUISlice, UISlice } from './uiSlice';
 import { DownloadState, PendingMux, StagedDownload } from '../types';
@@ -2813,5 +2823,557 @@ describe('googlevideo range proxy integration', () => {
     expect(newMeta?.downloadUrl).toBe(realUrl);
     expect(await metaStore.get('gid-redl')).toBeNull();
     expect(useTestStore.getState().downloadMetadata['gid-redl-new']?.title).toBe('archive.tar.gz');
+  });
+});
+
+describe('multi-audio stream muxing, language metadata, and lifecycle', () => {
+  const originalWindow = globalThis.window;
+
+  beforeEach(() => {
+    vi.restoreAllMocks();
+    _resetMetaStoreForTesting();
+    vi.mocked(invoke).mockResolvedValue(undefined);
+    vi.mocked(isPermissionGranted).mockResolvedValue(true);
+    vi.mocked(sendNotification).mockClear();
+    vi.spyOn(aria2Client, 'remove').mockResolvedValue('OK');
+    vi.spyOn(aria2Client, 'removeDownloadResult').mockResolvedValue('OK');
+    vi.spyOn(aria2Client, 'tellActive').mockResolvedValue([]);
+    vi.spyOn(aria2Client, 'tellWaiting').mockResolvedValue([]);
+    vi.spyOn(aria2Client, 'tellStopped').mockResolvedValue([]);
+    vi.spyOn(aria2Client, 'getGlobalStat').mockResolvedValue({ downloadSpeed: '0', numActive: '0', numWaiting: '0', numStopped: '0' });
+  });
+
+  afterEach(() => {
+    (globalThis as unknown as { window?: unknown }).window = originalWindow;
+  });
+
+  class MockCommand extends EventEmitter {
+    stdout = new EventEmitter();
+    stderr = new EventEmitter();
+    program: string;
+    args: string[];
+
+    constructor(program: string, args: string[]) {
+      super();
+      this.program = program;
+      this.args = args;
+    }
+
+    spawn = vi.fn().mockResolvedValue({ pid: 4321 });
+  }
+
+  it('buildMuxFfmpegArgs preserves legacy args for untagged single-audio and adds ISO-639-2/T metadata for regional/multi-audio', () => {
+    // 1. Legacy untagged single-audio
+    expect(
+      buildMuxFfmpegArgs({
+        vPath: '/dl/legacy.video.mp4',
+        audioInputs: [{ path: '/dl/legacy.audio.m4a', isDefault: true }],
+        finalPath: '/dl/legacy.mp4',
+      })
+    ).toEqual([
+      '-nostdin', '-nostats', '-loglevel', 'error', '-y', '-progress', 'pipe:1',
+      '-i', '/dl/legacy.video.mp4',
+      '-i', '/dl/legacy.audio.m4a',
+      '-c:v', 'copy', '-c:a', 'copy',
+      '/dl/legacy.mp4',
+    ]);
+
+    // 2. Single-audio regional movie (Hindi) — overrides hardcoded eng mdhd atom
+    expect(
+      buildMuxFfmpegArgs({
+        vPath: '/dl/roundup.video.mp4',
+        audioInputs: [{ path: '/dl/roundup.audio.0.hin.m4a', language: 'hi', label: 'Hindi', isDefault: true }],
+        finalPath: '/dl/roundup.mp4',
+      })
+    ).toEqual([
+      '-nostdin', '-nostats', '-loglevel', 'error', '-y', '-progress', 'pipe:1',
+      '-i', '/dl/roundup.video.mp4',
+      '-i', '/dl/roundup.audio.0.hin.m4a',
+      '-map', '0:v:0',
+      '-map', '1:a:0',
+      '-c:v', 'copy', '-c:a', 'copy',
+      '-disposition:a:0', 'default',
+      '-metadata:s:a:0', 'language=hin',
+      '-metadata:s:a:0', 'title=Hindi',
+      '/dl/roundup.mp4',
+    ]);
+
+    // 3. Multi-audio (Hindi default + English dubbed + Bengali)
+    expect(
+      buildMuxFfmpegArgs({
+        vPath: '/dl/multi.video.mp4',
+        audioInputs: [
+          { path: '/dl/multi.audio.0.hin.m4a', language: 'hin', label: 'Hindi', isDefault: true },
+          { path: '/dl/multi.audio.1.eng.m4a', language: 'eng', label: 'English', isDefault: false },
+          { path: '/dl/multi.audio.2.ben.m4a', language: 'bn', label: 'Bengali', isDefault: false },
+        ],
+        finalPath: '/dl/multi.mp4',
+      })
+    ).toEqual([
+      '-nostdin', '-nostats', '-loglevel', 'error', '-y', '-progress', 'pipe:1',
+      '-i', '/dl/multi.video.mp4',
+      '-i', '/dl/multi.audio.0.hin.m4a',
+      '-i', '/dl/multi.audio.1.eng.m4a',
+      '-i', '/dl/multi.audio.2.ben.m4a',
+      '-map', '0:v:0',
+      '-map', '1:a:0',
+      '-map', '2:a:0',
+      '-map', '3:a:0',
+      '-c:v', 'copy', '-c:a', 'copy',
+      '-disposition:a:0', 'default',
+      '-metadata:s:a:0', 'language=hin',
+      '-metadata:s:a:0', 'title=Hindi',
+      '-disposition:a:1', '0',
+      '-metadata:s:a:1', 'language=eng',
+      '-metadata:s:a:1', 'title=English',
+      '-disposition:a:2', '0',
+      '-metadata:s:a:2', 'language=ben',
+      '-metadata:s:a:2', 'title=Bengali',
+      '/dl/multi.mp4',
+    ]);
+  });
+
+  it('getMuxAudioTracks and getMuxAudioGids handle both legacy and multi-track PendingMux', () => {
+    const legacyMux: PendingMux = {
+      videoGid: 'v-1',
+      audioGid: 'a-1',
+      finalFilename: 'legacy.mp4',
+      status: 'waiting',
+    };
+    expect(getMuxAudioTracks(legacyMux)).toEqual([{ gid: 'a-1', isDefault: true }]);
+    expect(getMuxAudioGids(legacyMux)).toEqual(['a-1']);
+
+    const multiMux: PendingMux = {
+      videoGid: 'v-2',
+      audioGid: 'a-2a',
+      audioTracks: [
+        { gid: 'a-2a', language: 'hin', label: 'Hindi', isDefault: true },
+        { gid: 'a-2b', language: 'eng', label: 'English', isDefault: false },
+      ],
+      finalFilename: 'multi.mp4',
+      status: 'waiting',
+    };
+    expect(getMuxAudioTracks(multiMux)).toHaveLength(2);
+    expect(getMuxAudioGids(multiMux)).toEqual(['a-2a', 'a-2b']);
+  });
+
+  it('addDownload enqueues 1..N companion audio tracks with proxy URLs, tagged temp filenames, and persisted metadata', async () => {
+    const metaStore = await getMetaStore();
+    (globalThis as unknown as { window: unknown }).window = { __TAURI_INTERNALS__: {} };
+
+    vi.mocked(invoke).mockImplementation(async (cmd: string, args?: unknown) => {
+      if (cmd === 'check_downloaded_file_exists') return false;
+      if (cmd === 'register_range_proxy_target') {
+        const payload = args as { url: string };
+        if (payload.url.includes('itag=137')) return 'http://127.0.0.1:54321/stream/v1';
+        if (payload.url.includes('lang=hi')) return 'http://127.0.0.1:54321/stream/a-hi';
+        if (payload.url.includes('lang=en')) return 'http://127.0.0.1:54321/stream/a-en';
+      }
+      return undefined;
+    });
+
+    const addUriCalls: Array<{ uris: string[]; options?: Record<string, unknown> }> = [];
+    vi.spyOn(aria2Client, 'addUri').mockImplementation(async (uris, options) => {
+      addUriCalls.push({ uris, options: options as Record<string, unknown> });
+      return `gid-${addUriCalls.length}`;
+    });
+
+    const useTestStore = create<DownloadDataSlice & { pendingMuxes: PendingMux[] }>()((set, get, api) => ({
+      ...createDownloadSlice(set, get as () => DownloadState, api as unknown as StoreApi<DownloadState>),
+      pendingMuxes: [],
+    }));
+
+    await useTestStore.getState().addDownload(
+      'https://rr1.googlevideo.com/videoplayback?itag=137',
+      [],
+      '/downloads',
+      'Dual Audio Film.mp4',
+      'https://rr1.googlevideo.com/videoplayback?lang=hi',
+      undefined,
+      'https://www.youtube.com/watch?v=dual123',
+      600_000_000,
+      [
+        { url: 'https://rr1.googlevideo.com/videoplayback?lang=hi', ext: 'm4a', language: 'hin', label: 'Hindi', isDefault: true },
+        { url: 'https://rr1.googlevideo.com/videoplayback?lang=en', ext: 'm4a', language: 'eng', label: 'English', isDefault: false },
+      ]
+    );
+
+    expect(addUriCalls).toHaveLength(3);
+    expect(addUriCalls[0].uris).toEqual(['http://127.0.0.1:54321/stream/v1']);
+    expect(addUriCalls[0].options?.out).toBe('Dual Audio Film.video.mp4');
+    expect(addUriCalls[1].uris).toEqual(['http://127.0.0.1:54321/stream/a-hi']);
+    expect(addUriCalls[1].options?.out).toBe('Dual Audio Film.audio.0.hin.m4a');
+    expect(addUriCalls[2].uris).toEqual(['http://127.0.0.1:54321/stream/a-en']);
+    expect(addUriCalls[2].options?.out).toBe('Dual Audio Film.audio.1.eng.m4a');
+
+    const pendingMux = useTestStore.getState().pendingMuxes[0];
+    expect(pendingMux).toMatchObject({
+      videoGid: 'gid-1',
+      audioGid: 'gid-2',
+      finalFilename: 'Dual Audio Film.mp4',
+      audioTracks: [
+        { gid: 'gid-2', language: 'hin', label: 'Hindi', isDefault: true },
+        { gid: 'gid-3', language: 'eng', label: 'English', isDefault: false },
+      ],
+    });
+
+    const vMeta = await metaStore.get<CachedMeta>('gid-1');
+    const a1Meta = await metaStore.get<CachedMeta>('gid-2');
+    const a2Meta = await metaStore.get<CachedMeta>('gid-3');
+    expect(vMeta?.companionAudioTracks).toHaveLength(2);
+    expect(a1Meta?.audioLanguage).toBe('hin');
+    expect(a1Meta?.audioLabel).toBe('Hindi');
+    expect(a1Meta?.isDefaultAudio).toBe(true);
+    expect(a2Meta?.audioLanguage).toBe('eng');
+    expect(a2Meta?.audioLabel).toBe('English');
+    expect(a2Meta?.isDefaultAudio).toBe(false);
+  });
+
+  it('rehydrates multi-track PendingMux regardless of aria2 task order, aggregates metrics, muxes, and cleans up all companion audio artifacts', async () => {
+    const metaStore = await getMetaStore();
+    await metaStore.set('multi-vid', {
+      status: 'complete',
+      totalLength: '4000',
+      completedLength: '4000',
+      path: '/downloads/Dual.video.mp4',
+      dir: '/downloads',
+      companionAudioGid: 'multi-aud-0',
+      companionAudioTracks: [
+        { gid: 'multi-aud-0', language: 'hin', label: 'Hindi', isDefault: true },
+        { gid: 'multi-aud-1', language: 'eng', label: 'English', isDefault: false },
+      ],
+      muxFinalFilename: 'Dual.mp4',
+      addedAt: 1000,
+    });
+    await metaStore.set('multi-aud-0', {
+      status: 'complete',
+      totalLength: '1000',
+      completedLength: '1000',
+      path: '/downloads/Dual.audio.0.hin.m4a',
+      dir: '/downloads',
+      companionVideoGid: 'multi-vid',
+      isCompanionAudio: true,
+      audioLanguage: 'hin',
+      audioLabel: 'Hindi',
+      isDefaultAudio: true,
+      muxFinalFilename: 'Dual.mp4',
+      addedAt: 1000,
+    });
+    await metaStore.set('multi-aud-1', {
+      status: 'complete',
+      totalLength: '1000',
+      completedLength: '1000',
+      path: '/downloads/Dual.audio.1.eng.m4a',
+      dir: '/downloads',
+      companionVideoGid: 'multi-vid',
+      isCompanionAudio: true,
+      audioLanguage: 'eng',
+      audioLabel: 'English',
+      isDefaultAudio: false,
+      muxFinalFilename: 'Dual.mp4',
+      addedAt: 1000,
+    });
+    await metaStore.save();
+
+    // Audio tasks appear BEFORE video task
+    vi.spyOn(aria2Client, 'tellStopped').mockResolvedValue([
+      {
+        gid: 'multi-aud-1',
+        status: 'complete',
+        totalLength: '1000',
+        completedLength: '1000',
+        downloadSpeed: '0',
+        dir: '/downloads',
+        files: [{ path: '/downloads/Dual.audio.1.eng.m4a', length: '1000', completedLength: '1000', uris: [] }],
+      },
+      {
+        gid: 'multi-aud-0',
+        status: 'complete',
+        totalLength: '1000',
+        completedLength: '1000',
+        downloadSpeed: '0',
+        dir: '/downloads',
+        files: [{ path: '/downloads/Dual.audio.0.hin.m4a', length: '1000', completedLength: '1000', uris: [] }],
+      },
+      {
+        gid: 'multi-vid',
+        status: 'complete',
+        totalLength: '4000',
+        completedLength: '4000',
+        downloadSpeed: '0',
+        dir: '/downloads',
+        files: [{ path: '/downloads/Dual.video.mp4', length: '4000', completedLength: '4000', uris: [] }],
+      },
+    ]);
+
+    let capturedCmd: MockCommand | null = null;
+    vi.spyOn(Command, 'sidecar').mockImplementation((prog, args) => {
+      capturedCmd = new MockCommand(prog, args as string[]);
+      return capturedCmd as unknown as Command<string>;
+    });
+
+    const useTestStore = create<DownloadDataSlice & { pendingMuxes: PendingMux[] }>()((set, get, api) => ({
+      ...createDownloadSlice(set, get as () => DownloadState, api as unknown as StoreApi<DownloadState>),
+      pendingMuxes: [],
+    }));
+
+    await useTestStore.getState().fetchDownloads();
+
+    expect(capturedCmd).not.toBeNull();
+    expect(capturedCmd!.args).toEqual([
+      '-nostdin', '-nostats', '-loglevel', 'error', '-y', '-progress', 'pipe:1',
+      '-i', '/downloads/Dual.video.mp4',
+      '-i', '/downloads/Dual.audio.0.hin.m4a',
+      '-i', '/downloads/Dual.audio.1.eng.m4a',
+      '-map', '0:v:0',
+      '-map', '1:a:0',
+      '-map', '2:a:0',
+      '-c:v', 'copy', '-c:a', 'copy',
+      '-disposition:a:0', 'default',
+      '-metadata:s:a:0', 'language=hin',
+      '-metadata:s:a:0', 'title=Hindi',
+      '-disposition:a:1', '0',
+      '-metadata:s:a:1', 'language=eng',
+      '-metadata:s:a:1', 'title=English',
+      '/downloads/Dual.mp4',
+    ]);
+
+    // While muxing, video is in active with combined totalLength (4000 + 1000 + 1000 = 6000) and audio tracks hidden
+    const active = useTestStore.getState().active;
+    expect(active).toHaveLength(1);
+    expect(active[0].gid).toBe('multi-vid');
+    expect(active[0].totalLength).toBe('6000');
+
+    // Complete FFmpeg mux
+    capturedCmd!.emit('close', { code: 0 });
+    await new Promise(r => setTimeout(r, 20));
+
+    expect(useTestStore.getState().pendingMuxes).toHaveLength(0);
+    expect(await metaStore.get('multi-aud-0')).toBeNull();
+    expect(await metaStore.get('multi-aud-1')).toBeNull();
+    expect(aria2Client.removeDownloadResult).toHaveBeenCalledWith('multi-aud-0');
+    expect(aria2Client.removeDownloadResult).toHaveBeenCalledWith('multi-aud-1');
+
+    const deletedPaths = vi.mocked(invoke).mock.calls
+      .filter(c => c[0] === 'delete_downloaded_file')
+      .map(c => (c[1] as { path: string }).path);
+    expect(deletedPaths).toContain('/downloads/Dual.video.mp4');
+    expect(deletedPaths).toContain('/downloads/Dual.audio.0.hin.m4a');
+    expect(deletedPaths).toContain('/downloads/Dual.audio.1.eng.m4a');
+    expect(deletedPaths).toContain('/downloads/Dual.audio.0.hin.m4a.aria2');
+    expect(deletedPaths).toContain('/downloads/Dual.audio.1.eng.m4a.aria2');
+  });
+
+  it('pauses, resumes, cancels, and deletes all companion audio GIDs and temp files for multi-audio downloads', async () => {
+    const pauseSpy = vi.spyOn(aria2Client, 'pause').mockResolvedValue('OK');
+    const unpauseSpy = vi.spyOn(aria2Client, 'unpause').mockResolvedValue('OK');
+    const removedFromAria = new Set<string>();
+    const removeSpy = vi.spyOn(aria2Client, 'remove').mockImplementation(async (gid) => {
+      removedFromAria.add(gid);
+      return 'OK';
+    });
+    const removeResultSpy = vi.spyOn(aria2Client, 'removeDownloadResult').mockResolvedValue('OK');
+
+    const metaStore = await getMetaStore();
+    await metaStore.set('v-multi', { totalLength: '3000', completedLength: '1000', muxFinalFilename: 'Film.mp4' });
+    await metaStore.set('a-multi-0', { totalLength: '500', completedLength: '200', isCompanionAudio: true, companionVideoGid: 'v-multi' });
+    await metaStore.set('a-multi-1', { totalLength: '500', completedLength: '200', isCompanionAudio: true, companionVideoGid: 'v-multi' });
+    await metaStore.save();
+
+    const multiMux: PendingMux = {
+      videoGid: 'v-multi',
+      audioGid: 'a-multi-0',
+      audioTracks: [
+        { gid: 'a-multi-0', language: 'hin', label: 'Hindi', isDefault: true },
+        { gid: 'a-multi-1', language: 'eng', label: 'English', isDefault: false },
+      ],
+      finalFilename: 'Film.mp4',
+      status: 'waiting',
+    };
+
+    const activeTasks: Aria2Download[] = [
+      {
+        gid: 'v-multi',
+        status: 'active',
+        totalLength: '3000',
+        completedLength: '1000',
+        downloadSpeed: '0',
+        dir: '/downloads',
+        files: [{ path: '/downloads/Film.video.mp4', length: '3000', completedLength: '1000', uris: [] }],
+      },
+      {
+        gid: 'a-multi-0',
+        status: 'active',
+        totalLength: '500',
+        completedLength: '200',
+        downloadSpeed: '0',
+        dir: '/downloads',
+        files: [{ path: '/downloads/Film.audio.0.hin.m4a', length: '500', completedLength: '200', uris: [] }],
+      },
+      {
+        gid: 'a-multi-1',
+        status: 'active',
+        totalLength: '500',
+        completedLength: '200',
+        downloadSpeed: '0',
+        dir: '/downloads',
+        files: [{ path: '/downloads/Film.audio.1.eng.m4a', length: '500', completedLength: '200', uris: [] }],
+      },
+    ];
+    vi.spyOn(aria2Client, 'tellActive').mockImplementation(async () =>
+      activeTasks.filter((t) => !removedFromAria.has(t.gid))
+    );
+
+    const useTestStore = create<DownloadDataSlice & { pendingMuxes: PendingMux[] }>()((set, get, api) => ({
+      ...createDownloadSlice(set, get as () => DownloadState, api as unknown as StoreApi<DownloadState>),
+      active: activeTasks,
+      pendingMuxes: [multiMux],
+    }));
+
+    await useTestStore.getState().pauseDownload('v-multi');
+    expect(pauseSpy).toHaveBeenCalledWith('v-multi');
+    expect(pauseSpy).toHaveBeenCalledWith('a-multi-0');
+    expect(pauseSpy).toHaveBeenCalledWith('a-multi-1');
+
+    await useTestStore.getState().resumeDownload('v-multi');
+    expect(unpauseSpy).toHaveBeenCalledWith('v-multi');
+    expect(unpauseSpy).toHaveBeenCalledWith('a-multi-0');
+    expect(unpauseSpy).toHaveBeenCalledWith('a-multi-1');
+
+    await useTestStore.getState().deleteDownload('v-multi', true);
+    expect(removeSpy).toHaveBeenCalledWith('v-multi');
+    expect(removeSpy).toHaveBeenCalledWith('a-multi-0');
+    expect(removeSpy).toHaveBeenCalledWith('a-multi-1');
+    expect(removeResultSpy).toHaveBeenCalledWith('a-multi-0');
+    expect(removeResultSpy).toHaveBeenCalledWith('a-multi-1');
+    expect(await metaStore.get('a-multi-0')).toBeNull();
+    expect(await metaStore.get('a-multi-1')).toBeNull();
+
+    const deletedPaths = vi.mocked(invoke).mock.calls
+      .filter(c => c[0] === 'delete_downloaded_file')
+      .map(c => (c[1] as { path: string }).path);
+    expect(deletedPaths).toContain('/downloads/Film.mp4');
+    expect(deletedPaths).toContain('/downloads/Film.video.mp4');
+    expect(deletedPaths).toContain('/downloads/Film.audio.0.hin.m4a');
+    expect(deletedPaths).toContain('/downloads/Film.audio.1.eng.m4a');
+    expect(deletedPaths).toContain('/downloads/Film.audio.1.eng.m4a.aria2');
+
+    // Also verify cancelDownload removes all companion audio GIDs, deletes partial audio artifacts,
+    // strips mux fields on videoGid, and keeps companion audio out of failed even if tellStopped returns them
+    await metaStore.set('v-cancel', {
+      totalLength: '1000',
+      completedLength: '100',
+      dir: '/downloads',
+      companionAudioGid: 'a-cancel-0',
+      companionAudioTracks: [
+        { gid: 'a-cancel-0', language: 'hin', label: 'Hindi', isDefault: true },
+        { gid: 'a-cancel-1', language: 'eng', label: 'English', isDefault: false },
+      ],
+      companionGid: 'a-cancel-0',
+      muxFinalFilename: 'Cancel.mp4',
+    });
+    await metaStore.set('a-cancel-0', {
+      isCompanionAudio: true,
+      companionVideoGid: 'v-cancel',
+      dir: '/downloads',
+      path: '/downloads/Cancel.audio.0.hin.m4a',
+    });
+    await metaStore.set('a-cancel-1', {
+      isCompanionAudio: true,
+      companionVideoGid: 'v-cancel',
+      dir: '/downloads',
+      path: '/downloads/Cancel.audio.1.eng.m4a',
+    });
+    await metaStore.save();
+
+    vi.mocked(invoke).mockClear();
+    removeResultSpy.mockClear();
+
+    const cancelActive: Aria2Download[] = [
+      {
+        gid: 'v-cancel',
+        status: 'active',
+        totalLength: '1000',
+        completedLength: '100',
+        downloadSpeed: '0',
+        dir: '/downloads',
+        files: [{ path: '/downloads/Cancel.video.mp4', length: '1000', completedLength: '100', uris: [] }],
+      },
+      {
+        gid: 'a-cancel-0',
+        status: 'active',
+        totalLength: '300',
+        completedLength: '50',
+        downloadSpeed: '0',
+        dir: '/downloads',
+        files: [{ path: '/downloads/Cancel.audio.0.hin.m4a', length: '300', completedLength: '50', uris: [] }],
+      },
+      {
+        gid: 'a-cancel-1',
+        status: 'active',
+        totalLength: '300',
+        completedLength: '50',
+        downloadSpeed: '0',
+        dir: '/downloads',
+        files: [{ path: '/downloads/Cancel.audio.1.eng.m4a', length: '300', completedLength: '50', uris: [] }],
+      },
+    ];
+
+    vi.spyOn(aria2Client, 'tellActive').mockResolvedValue([]);
+    vi.spyOn(aria2Client, 'tellStopped').mockResolvedValue([
+      { ...cancelActive[0], status: 'removed' },
+      { ...cancelActive[1], status: 'removed' },
+      { ...cancelActive[2], status: 'removed' },
+    ]);
+
+    useTestStore.setState({
+      active: cancelActive,
+      downloadMetadata: {
+        'v-cancel': { title: 'Cancel.mp4' },
+        'a-cancel-0': { title: 'Cancel.mp4' },
+        'a-cancel-1': { title: 'Cancel.mp4' },
+      },
+      pendingMuxes: [{
+        videoGid: 'v-cancel',
+        audioGid: 'a-cancel-0',
+        audioTracks: [
+          { gid: 'a-cancel-0', language: 'hin', label: 'Hindi', isDefault: true },
+          { gid: 'a-cancel-1', language: 'eng', label: 'English', isDefault: false },
+        ],
+        finalFilename: 'Cancel.mp4',
+        status: 'waiting',
+      }],
+    });
+
+    await useTestStore.getState().cancelDownload('v-cancel');
+
+    expect(removeSpy).toHaveBeenCalledWith('v-cancel');
+    expect(removeSpy).toHaveBeenCalledWith('a-cancel-0');
+    expect(removeSpy).toHaveBeenCalledWith('a-cancel-1');
+    expect(removeResultSpy).toHaveBeenCalledWith('a-cancel-0');
+    expect(removeResultSpy).toHaveBeenCalledWith('a-cancel-1');
+
+    expect(await metaStore.get('a-cancel-0')).toBeNull();
+    expect(await metaStore.get('a-cancel-1')).toBeNull();
+    expect(useTestStore.getState().downloadMetadata['a-cancel-0']).toBeUndefined();
+    expect(useTestStore.getState().downloadMetadata['a-cancel-1']).toBeUndefined();
+
+    const cancelledVidMeta = await metaStore.get<CachedMeta>('v-cancel');
+    expect(cancelledVidMeta?.status).toBe('removed');
+    expect(cancelledVidMeta?.companionAudioGid).toBeUndefined();
+    expect(cancelledVidMeta?.companionAudioTracks).toBeUndefined();
+    expect(cancelledVidMeta?.companionGid).toBeUndefined();
+    expect(cancelledVidMeta?.muxFinalFilename).toBeUndefined();
+
+    expect(useTestStore.getState().pendingMuxes).toHaveLength(0);
+    expect(useTestStore.getState().failed.map(f => f.gid)).toEqual(['v-cancel']);
+
+    const cancelDeletedPaths = vi.mocked(invoke).mock.calls
+      .filter(c => c[0] === 'delete_downloaded_file')
+      .map(c => (c[1] as { path: string }).path);
+    expect(cancelDeletedPaths).toContain('/downloads/Cancel.audio.0.hin.m4a');
+    expect(cancelDeletedPaths).toContain('/downloads/Cancel.audio.0.hin.m4a.aria2');
+    expect(cancelDeletedPaths).toContain('/downloads/Cancel.audio.1.eng.m4a');
+    expect(cancelDeletedPaths).toContain('/downloads/Cancel.audio.1.eng.m4a.aria2');
   });
 });

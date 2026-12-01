@@ -3,7 +3,7 @@
 import { useState, useEffect } from "react";
 import { useRouter, usePathname } from "next/navigation";
 import { useAppStore } from "@/store";
-import type { StagedDownload } from "@/store/types";
+import type { AudioDownloadInput, StagedDownload } from "@/store/types";
 import { open } from "@tauri-apps/plugin-dialog";
 import { fetch as tauriFetch } from "@tauri-apps/plugin-http";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, DialogFooter } from "@/components/ui/dialog";
@@ -11,7 +11,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Badge } from "@/components/ui/badge";
-import { FolderOpen, Folder, HardDrive, CheckCircle2, ChevronDown, ChevronRight, ShieldCheck, ShieldAlert, Shield } from "lucide-react";
+import { FolderOpen, Folder, HardDrive, CheckCircle2, ChevronDown, ChevronRight, ShieldCheck, ShieldAlert, Shield, Check } from "lucide-react";
 import { type ChecksumAlgorithm, type DetectedChecksum, type SystemDrive, validateChecksum, decodeFilename, parseContentDispositionFilename, formatDriveSpace, resolveSafeDriveDownloadPath, cn } from "@/lib/utils";
 import { type YtDlpFormat } from "@/lib/ytdlpClient";
 
@@ -79,6 +79,50 @@ export function mergeFormatHeaders(
   return headers;
 }
 
+export function getDefaultSelectedAudioUrls(format?: YtDlpFormat): string[] {
+  if (!format?.audioTracks || format.audioTracks.length === 0) {
+    return [];
+  }
+  return format.audioTracks.map((track) => track.url);
+}
+
+export function computeFormatTotalBytes(format?: YtDlpFormat, selectedAudioUrls?: string[]): number {
+  if (!format) {
+    return 0;
+  }
+  if (format.videoFileSize !== undefined && format.audioTracks && format.audioTracks.length > 0) {
+    const selectedSet = new Set(selectedAudioUrls ?? getDefaultSelectedAudioUrls(format));
+    const audioBytes = format.audioTracks
+      .filter((track) => selectedSet.has(track.url))
+      .reduce((sum, track) => sum + (track.fileSize || 0), 0);
+    return format.videoFileSize + audioBytes;
+  }
+  return format.fileSize || 0;
+}
+
+export function reconcileSelectedAudioUrls(
+  prevSelectedUrls: string[],
+  prevFormat?: YtDlpFormat,
+  nextFormat?: YtDlpFormat
+): string[] {
+  if (!nextFormat?.audioTracks || nextFormat.audioTracks.length === 0) {
+    return [];
+  }
+  if (!prevFormat?.audioTracks || prevFormat.audioTracks.length === 0 || prevSelectedUrls.length === 0) {
+    return getDefaultSelectedAudioUrls(nextFormat);
+  }
+  const prevUrlSet = new Set(prevSelectedUrls);
+  const selectedLanguages = new Set(
+    prevFormat.audioTracks
+      .filter((track) => prevUrlSet.has(track.url))
+      .map((track) => track.language)
+  );
+  const matchedUrls = nextFormat.audioTracks
+    .filter((track) => selectedLanguages.has(track.language))
+    .map((track) => track.url);
+  return matchedUrls.length > 0 ? matchedUrls : getDefaultSelectedAudioUrls(nextFormat);
+}
+
 export function resolveInitialDownloadSelection(staged: {
   url: string;
   fileSize?: number;
@@ -86,9 +130,12 @@ export function resolveInitialDownloadSelection(staged: {
 }): { selectedUrl: string; displaySize: string } {
   const topFormat = staged.mediaFormats && staged.mediaFormats.length > 0 ? staged.mediaFormats[0] : null;
   const selectedUrl = topFormat ? topFormat.url : staged.url;
+  const topFormatBytes = topFormat
+    ? computeFormatTotalBytes(topFormat, getDefaultSelectedAudioUrls(topFormat))
+    : 0;
   let displaySize: string;
-  if (topFormat && topFormat.fileSize > 0) {
-    displaySize = `${(topFormat.fileSize / (1024 * 1024)).toFixed(2)} MB`;
+  if (topFormat && topFormatBytes > 0) {
+    displaySize = `${(topFormatBytes / (1024 * 1024)).toFixed(2)} MB`;
   } else if (staged.fileSize && staged.fileSize > 0) {
     displaySize = `${(staged.fileSize / (1024 * 1024)).toFixed(2)} MB`;
   } else {
@@ -141,6 +188,9 @@ function ConfirmDownloadDialogContent({ stagedDownload, onClose }: ConfirmDownlo
   });
   const [threatDetails, setThreatDetails] = useState<string>('');
   const [selectedFormatUrl, setSelectedFormatUrl] = useState<string>(selectedUrl);
+  const [selectedAudioUrls, setSelectedAudioUrls] = useState<string[]>(() =>
+    getDefaultSelectedAudioUrls(stagedDownload.mediaFormats?.[0])
+  );
   const [checksumDigest, setChecksumDigest] = useState<string>(
     typeof stagedDownload.checksum === 'string'
       ? stagedDownload.checksum
@@ -251,8 +301,52 @@ function ConfirmDownloadDialogContent({ stagedDownload, onClose }: ConfirmDownlo
     return () => { active = false; };
   }, [rawFilename, saveDir, isUserEditedFilename]);
 
+  const selectedFormat = stagedDownload.mediaFormats?.find(f => f.url === selectedFormatUrl);
+  const availableAudioTracks = selectedFormat?.audioTracks || [];
+  const allAudioSelected =
+    availableAudioTracks.length > 0 &&
+    availableAudioTracks.every((track) => selectedAudioUrls.includes(track.url));
+
+  const updateAudioSelection = (nextUrls: string[], formatOverride?: YtDlpFormat) => {
+    setSelectedAudioUrls(nextUrls);
+    const activeFormat = formatOverride ?? selectedFormat;
+    if (activeFormat) {
+      const totalBytes = computeFormatTotalBytes(activeFormat, nextUrls);
+      setDisplaySize(totalBytes > 0 ? `${(totalBytes / (1024 * 1024)).toFixed(2)} MB` : "Unknown size");
+    }
+  };
+
+  const handleToggleAudioTrack = (trackUrl: string) => {
+    const isCurrentlySelected = selectedAudioUrls.includes(trackUrl);
+    if (isCurrentlySelected) {
+      if (selectedAudioUrls.length <= 1) {
+        return;
+      }
+      updateAudioSelection(selectedAudioUrls.filter((u) => u !== trackUrl));
+      return;
+    }
+    const nextSet = new Set([...selectedAudioUrls, trackUrl]);
+    const orderedUrls = availableAudioTracks
+      .filter((track) => nextSet.has(track.url))
+      .map((track) => track.url);
+    updateAudioSelection(orderedUrls);
+  };
+
+  const handleToggleAllAudioTracks = () => {
+    if (!selectedFormat || availableAudioTracks.length === 0) {
+      return;
+    }
+    if (allAudioSelected) {
+      const defaultTrack = availableAudioTracks.find((track) => track.isDefault) || availableAudioTracks[0];
+      updateAudioSelection([defaultTrack.url]);
+    } else {
+      updateAudioSelection(getDefaultSelectedAudioUrls(selectedFormat));
+    }
+  };
+
   const handleFormatChange = (e: React.ChangeEvent<HTMLSelectElement>) => {
     const url = e.target.value;
+    const prevFormat = stagedDownload.mediaFormats?.find(f => f.url === selectedFormatUrl);
     setSelectedFormatUrl(url);
     if (stagedDownload.mediaFormats) {
       const format = stagedDownload.mediaFormats.find(f => f.url === url);
@@ -263,12 +357,9 @@ function ConfirmDownloadDialogContent({ stagedDownload, onClose }: ConfirmDownlo
           baseName = baseName.substring(0, lastDot);
         }
         setRawFilename(`${baseName}.${format.ext}`);
-        
-        if (format.fileSize > 0) {
-          setDisplaySize(`${(format.fileSize / (1024 * 1024)).toFixed(2)} MB`);
-        } else {
-          setDisplaySize("Unknown size");
-        }
+
+        const nextAudioUrls = reconcileSelectedAudioUrls(selectedAudioUrls, prevFormat, format);
+        updateAudioSelection(nextAudioUrls, format);
       }
     }
   };
@@ -312,7 +403,39 @@ function ConfirmDownloadDialogContent({ stagedDownload, onClose }: ConfirmDownlo
 
     if (selectedFormat) {
       const headers = mergeFormatHeaders(stagedDownload.headers || [], selectedFormat.httpHeaders);
-      await addDownload(urlToDownload, headers, finalDir, displayFilename, audioUrl, finalChecksum, stagedDownload.sourceUrl, selectedFormat.fileSize || stagedDownload.fileSize);
+      const selectedSet = new Set(selectedAudioUrls);
+      const selectedTracks = selectedFormat.audioTracks?.length
+        ? selectedFormat.audioTracks.filter((track) => selectedSet.has(track.url))
+        : [];
+      const effectiveTracks = selectedTracks.length > 0
+        ? selectedTracks
+        : selectedFormat.audioTracks?.length
+          ? [selectedFormat.audioTracks[0]]
+          : [];
+      const audioInputs: AudioDownloadInput[] | undefined = effectiveTracks.length > 0
+        ? effectiveTracks.map((track, idx) => ({
+            url: track.url,
+            ext: track.ext,
+            language: track.iso639_2,
+            label: track.label,
+            isDefault: effectiveTracks.length === 1
+              ? true
+              : track.isDefault || (idx === 0 && !effectiveTracks.some((t) => t.isDefault)),
+          }))
+        : undefined;
+      const effectiveAudioUrl = effectiveTracks[0]?.url ?? audioUrl;
+      const computedBytes = computeFormatTotalBytes(selectedFormat, effectiveTracks.map((t) => t.url));
+      await addDownload(
+        urlToDownload,
+        headers,
+        finalDir,
+        displayFilename,
+        effectiveAudioUrl,
+        finalChecksum,
+        stagedDownload.sourceUrl,
+        computedBytes || selectedFormat.fileSize || stagedDownload.fileSize,
+        audioInputs
+      );
     } else {
       await addDownload(urlToDownload, stagedDownload.headers || [], finalDir, displayFilename, undefined, finalChecksum, stagedDownload.sourceUrl, stagedDownload.fileSize);
     }
@@ -378,9 +501,16 @@ function ConfirmDownloadDialogContent({ stagedDownload, onClose }: ConfirmDownlo
           {/* Quality / Resolution (for video/audio streams) */}
           {stagedDownload.mediaFormats && stagedDownload.mediaFormats.length > 0 && (
             <div className="space-y-1">
-              <Label htmlFor="staged-quality" className="text-muted-foreground text-xs font-medium uppercase tracking-wide">
-                Quality / Resolution
-              </Label>
+              <div className="flex items-center justify-between gap-2">
+                <Label htmlFor="staged-quality" className="text-muted-foreground text-xs font-medium uppercase tracking-wide">
+                  Quality / Resolution
+                </Label>
+                {availableAudioTracks.length === 1 && availableAudioTracks[0].language !== 'und' && (
+                  <Badge variant="outline" className="text-[10px] py-0 px-1.5 font-normal text-muted-foreground">
+                    Audio: {availableAudioTracks[0].label}
+                  </Badge>
+                )}
+              </div>
               <div className="relative">
                 <select 
                   id="staged-quality"
@@ -396,6 +526,80 @@ function ConfirmDownloadDialogContent({ stagedDownload, onClose }: ConfirmDownlo
                   ))}
                 </select>
                 <ChevronDown className="w-4 h-4 text-muted-foreground absolute right-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+              </div>
+            </div>
+          )}
+
+          {/* Audio Tracks (when multiple languages are available) */}
+          {availableAudioTracks.length >= 2 && (
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5">
+                  <Label className="text-muted-foreground text-xs font-medium uppercase tracking-wide">
+                    Audio Tracks
+                  </Label>
+                  <Badge variant="secondary" className="text-[10px] py-0 px-1.5 font-normal">
+                    {selectedAudioUrls.length} of {availableAudioTracks.length} selected
+                  </Badge>
+                </div>
+                <button
+                  type="button"
+                  onClick={handleToggleAllAudioTracks}
+                  className="text-[11px] font-medium text-primary hover:underline cursor-pointer"
+                >
+                  {allAudioSelected ? "Default Only" : "All Languages"}
+                </button>
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5">
+                {availableAudioTracks.map((track) => {
+                  const isSelected = selectedAudioUrls.includes(track.url);
+                  const isLastSelected = isSelected && selectedAudioUrls.length <= 1;
+                  const sizeLabel = track.fileSize > 0 ? `${(track.fileSize / (1024 * 1024)).toFixed(1)} MB` : null;
+                  return (
+                    <button
+                      key={track.format_id || track.url}
+                      type="button"
+                      onClick={() => handleToggleAudioTrack(track.url)}
+                      aria-pressed={isSelected}
+                      aria-disabled={isLastSelected || undefined}
+                      title={isLastSelected ? "At least one audio track is required" : `${track.label} (${track.iso639_2})`}
+                      className={cn(
+                        "inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[11px] font-medium border transition-colors",
+                        isLastSelected ? "cursor-not-allowed" : "cursor-pointer",
+                        isSelected
+                          ? "bg-primary/15 border-primary/40 text-primary font-semibold"
+                          : "bg-muted/50 hover:bg-muted border-border/60 text-muted-foreground hover:text-foreground"
+                      )}
+                    >
+                      <span
+                        className={cn(
+                          "inline-flex items-center justify-center w-3.5 h-3.5 rounded-sm border",
+                          isSelected
+                            ? "bg-primary border-primary text-primary-foreground"
+                            : "border-muted-foreground/40"
+                        )}
+                      >
+                        {isSelected && <Check className="w-2.5 h-2.5" />}
+                      </span>
+                      <span>{track.label}</span>
+                      {track.isDefault && !track.isDubbed && (
+                        <span className="text-[9px] uppercase tracking-wider px-1 py-0 rounded bg-primary/15 text-primary font-semibold">
+                          Original
+                        </span>
+                      )}
+                      {track.isDubbed && (
+                        <span className="text-[9px] uppercase tracking-wider px-1 py-0 rounded bg-muted text-muted-foreground font-medium">
+                          Dubbed
+                        </span>
+                      )}
+                      {sizeLabel && (
+                        <span className="text-[10px] opacity-75 font-normal">
+                          • {sizeLabel}
+                        </span>
+                      )}
+                    </button>
+                  );
+                })}
               </div>
             </div>
           )}

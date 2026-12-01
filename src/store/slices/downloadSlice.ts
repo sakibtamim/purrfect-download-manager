@@ -9,7 +9,8 @@ import { join } from '@tauri-apps/api/path';
 import { fetch as tauriFetch } from '@tauri-apps/plugin-http';
 import { formatChecksum, decodeFilename, parseContentDispositionFilename, type DetectedChecksum } from '@/lib/utils';
 import { calculateOptimalSplit } from '@/lib/networkOptimizer';
-import { DownloadState, StagedDownload, PendingMux } from '../types';
+import { toIso639_2 } from '@/lib/audioLanguages';
+import { AudioDownloadInput, DownloadState, MuxAudioTrackMeta, PendingMux, StagedDownload } from '../types';
 
 export interface CachedMeta {
   totalLength: string;
@@ -27,10 +28,137 @@ export interface CachedMeta {
   fileMissing?: boolean;
   companionGid?: string;
   companionAudioGid?: string;
+  companionAudioTracks?: MuxAudioTrackMeta[];
   companionVideoGid?: string;
   isCompanionAudio?: boolean;
+  audioLanguage?: string;
+  audioLabel?: string;
+  isDefaultAudio?: boolean;
   muxFinalFilename?: string;
   files?: { path: string; length: string; completedLength: string; uris: { status: string; uri: string }[] }[];
+}
+
+export interface MuxFfmpegAudioInput {
+  path: string;
+  language?: string;
+  label?: string;
+  isDefault?: boolean;
+}
+
+/**
+ * Returns the ordered audio track metadata list for a pending mux, falling back to legacy single audioGid.
+ */
+export function getMuxAudioTracks(mux: PendingMux): MuxAudioTrackMeta[] {
+  if (mux.audioTracks && mux.audioTracks.length > 0) {
+    return mux.audioTracks;
+  }
+  return mux.audioGid ? [{ gid: mux.audioGid, isDefault: true }] : [];
+}
+
+/**
+ * Returns deduplicated ordered companion audio GIDs for a pending mux.
+ */
+export function getMuxAudioGids(mux: PendingMux): string[] {
+  const seen = new Set<string>();
+  const gids: string[] = [];
+  for (const track of getMuxAudioTracks(mux)) {
+    if (track.gid && !seen.has(track.gid)) {
+      seen.add(track.gid);
+      gids.push(track.gid);
+    }
+  }
+  if (mux.audioGid && !seen.has(mux.audioGid)) {
+    seen.add(mux.audioGid);
+    gids.push(mux.audioGid);
+  }
+  return gids;
+}
+
+/**
+ * Builds FFmpeg arguments for lossless stream-copy muxing with optional ISO-639-2/T language
+ * tags, titles, and default track dispositions across 1..N companion audio streams.
+ */
+export function buildMuxFfmpegArgs(params: {
+  vPath: string;
+  audioInputs: MuxFfmpegAudioInput[];
+  finalPath: string;
+}): string[] {
+  const { vPath, audioInputs, finalPath } = params;
+  const args = [
+    '-nostdin',
+    '-nostats',
+    '-loglevel', 'error',
+    '-y',
+    '-progress', 'pipe:1',
+    '-i', vPath,
+  ];
+
+  for (const input of audioInputs) {
+    args.push('-i', input.path);
+  }
+
+  const hasExplicitMeta =
+    audioInputs.length > 1 ||
+    audioInputs.some((a) => {
+      const iso = a.language ? toIso639_2(a.language) : 'und';
+      return iso !== 'und' || Boolean(a.label?.trim());
+    });
+
+  if (!hasExplicitMeta) {
+    args.push('-c:v', 'copy', '-c:a', 'copy', finalPath);
+    return args;
+  }
+
+  args.push('-map', '0:v:0');
+  for (let idx = 0; idx < audioInputs.length; idx++) {
+    args.push('-map', `${idx + 1}:a:0`);
+  }
+
+  args.push('-c:v', 'copy', '-c:a', 'copy');
+
+  const foundDefaultIdx = audioInputs.findIndex((a) => a.isDefault);
+  const defaultIdx = foundDefaultIdx >= 0 ? foundDefaultIdx : 0;
+
+  for (let idx = 0; idx < audioInputs.length; idx++) {
+    const input = audioInputs[idx];
+    args.push(`-disposition:a:${idx}`, idx === defaultIdx ? 'default' : '0');
+    const iso = toIso639_2(input.language);
+    if (iso !== 'und') {
+      args.push(`-metadata:s:a:${idx}`, `language=${iso}`);
+    }
+    const trimmedLabel = input.label?.trim();
+    if (trimmedLabel) {
+      args.push(`-metadata:s:a:${idx}`, `title=${trimmedLabel}`);
+    }
+  }
+
+  args.push(finalPath);
+  return args;
+}
+
+function stripMuxMetaFields(cached: CachedMeta): CachedMeta {
+  const next: CachedMeta = { ...cached };
+  delete next.companionAudioGid;
+  delete next.companionAudioTracks;
+  delete next.companionVideoGid;
+  delete next.isCompanionAudio;
+  delete next.companionGid;
+  delete next.muxFinalFilename;
+  delete next.audioLanguage;
+  delete next.audioLabel;
+  delete next.isDefaultAudio;
+  return next;
+}
+
+function deleteMuxArtifactPaths(paths: string[], customDir: string | undefined, onErrorLog?: string): void {
+  for (const p of paths) {
+    invoke('delete_downloaded_file', { path: p, customDir }).catch(
+      onErrorLog ? (err) => console.warn(onErrorLog, err) : console.error // agyis: no-mutant
+    );
+    invoke('delete_downloaded_file', { path: `${p}.aria2`, customDir }).catch(
+      onErrorLog ? (err) => console.warn(onErrorLog, err) : () => {} // agyis: no-mutant
+    );
+  }
 }
 
 export const BINARY_MEDIA_EXTENSIONS = /\.(mkv|mp4|avi|mov|webm|flv|wmv|m4v|mpg|mpeg|zip|rar|7z|tar|gz|bz2|xz|exe|iso|dmg|bin|apk|msi)$/i;
@@ -38,8 +166,23 @@ export const BINARY_MEDIA_EXTENSIONS = /\.(mkv|mp4|avi|mov|webm|flv|wmv|m4v|mpg|
 const mockMetaStore = new Map<string, unknown>();
 const activeMuxLocks = new Set<string>();
 const reboundProxyGids = new Set<string>();
+const cancelledCompanionAudioGids = new Set<string>();
+const MAX_CANCELLED_COMPANION_GIDS = 500;
 let metaStoreCache: Store | null = null;
 let isInitialFetch = true;
+
+function markCancelledCompanionAudioGids(gids: string[]): void {
+  for (const gid of gids) {
+    if (!gid) continue;
+    if (cancelledCompanionAudioGids.size >= MAX_CANCELLED_COMPANION_GIDS) {
+      const oldest = cancelledCompanionAudioGids.values().next().value;
+      if (oldest !== undefined) {
+        cancelledCompanionAudioGids.delete(oldest);
+      }
+    }
+    cancelledCompanionAudioGids.add(gid);
+  }
+}
 
 const LOOPBACK_RANGE_PROXY_RE = /^http:\/\/127\.0\.0\.1:\d+\/stream\/[^/?#]+$/;
 
@@ -137,6 +280,7 @@ export function _resetMetaStoreForTesting() {
   mockMetaStore.clear();
   activeMuxLocks.clear();
   reboundProxyGids.clear();
+  cancelledCompanionAudioGids.clear();
   isInitialFetch = false;
 }
 
@@ -156,7 +300,17 @@ export interface DownloadDataSlice {
   stageDownload: (download: StagedDownload) => Promise<void>;
   clearStagedDownload: () => void | Promise<void>;
   fetchDownloads: () => Promise<void>;
-  addDownload: (url: string, headers?: string[], dir?: string, filename?: string, audioUrl?: string, checksum?: DetectedChecksum | string, sourceUrl?: string, fileSize?: number) => Promise<void>;
+  addDownload: (
+    url: string,
+    headers?: string[],
+    dir?: string,
+    filename?: string,
+    audioUrl?: string,
+    checksum?: DetectedChecksum | string,
+    sourceUrl?: string,
+    fileSize?: number,
+    audioTracks?: AudioDownloadInput[]
+  ) => Promise<void>;
   pauseDownload: (gid: string) => Promise<void>;
   resumeDownload: (gid: string) => Promise<void>;
   cancelDownload: (gid: string) => Promise<void>;
@@ -272,6 +426,9 @@ export const createDownloadSlice: StateCreator<DownloadState, [], [], DownloadDa
       const metadataUpdates: Record<string, { sourceUrl?: string; title?: string; downloadUrl?: string }> = { ...get().downloadMetadata };
 
       for (const dl of allDownloads) {
+        if (cancelledCompanionAudioGids.has(dl.gid)) {
+          continue;
+        }
         const total = parseInt(dl.totalLength, 10);
         const done = parseInt(dl.completedLength, 10);
 
@@ -411,19 +568,63 @@ export const createDownloadSlice: StateCreator<DownloadState, [], [], DownloadDa
       const companionAudioGids = new Set<string>();
 
       for (const dl of allDownloads) {
+        if (cancelledCompanionAudioGids.has(dl.gid)) {
+          companionAudioGids.add(dl.gid);
+          continue;
+        }
         const cached = await metaStore.get<CachedMeta>(dl.gid);
         if (cached?.isCompanionAudio || cached?.companionVideoGid) { // agyis: no-mutant
           companionAudioGids.add(dl.gid);
         }
+        if (cached?.companionAudioTracks) {
+          for (const track of cached.companionAudioTracks) {
+            if (track.gid) companionAudioGids.add(track.gid);
+          }
+        }
 
         let videoGid: string | undefined;
         let audioGid: string | undefined;
+        let audioTracks: MuxAudioTrackMeta[] | undefined;
         let finalFilename: string | undefined;
 
-        if (cached?.companionAudioGid && cached?.muxFinalFilename) {
+        if (cached?.companionAudioTracks && cached.companionAudioTracks.length > 0 && cached.muxFinalFilename) {
+          videoGid = dl.gid;
+          audioTracks = cached.companionAudioTracks;
+          audioGid = cached.companionAudioTracks[0].gid;
+          finalFilename = cached.muxFinalFilename;
+        } else if ((cached?.isCompanionAudio || cached?.companionVideoGid) && cached?.companionVideoGid) {
+          const vCached = await metaStore.get<CachedMeta>(cached.companionVideoGid);
+          if (vCached?.companionAudioTracks && vCached.companionAudioTracks.length > 0 && (vCached.muxFinalFilename || cached.muxFinalFilename)) {
+            videoGid = cached.companionVideoGid;
+            audioTracks = vCached.companionAudioTracks;
+            audioGid = vCached.companionAudioTracks[0].gid;
+            finalFilename = vCached.muxFinalFilename || cached.muxFinalFilename;
+          } else if (cached.muxFinalFilename) {
+            videoGid = cached.companionVideoGid;
+            audioGid = vCached?.companionAudioGid || dl.gid;
+            if (cached.audioLanguage || cached.audioLabel || cached.isDefaultAudio !== undefined) {
+              audioTracks = [{
+                gid: audioGid,
+                language: cached.audioLanguage,
+                label: cached.audioLabel,
+                isDefault: cached.isDefaultAudio ?? true,
+              }];
+            }
+            finalFilename = vCached?.muxFinalFilename || cached.muxFinalFilename;
+          }
+        } else if (cached?.companionAudioGid && cached?.muxFinalFilename) {
           videoGid = dl.gid;
           audioGid = cached.companionAudioGid;
           finalFilename = cached.muxFinalFilename;
+          const aCached = await metaStore.get<CachedMeta>(audioGid);
+          if (aCached && (aCached.audioLanguage || aCached.audioLabel || aCached.isDefaultAudio !== undefined)) {
+            audioTracks = [{
+              gid: audioGid,
+              language: aCached.audioLanguage,
+              label: aCached.audioLabel,
+              isDefault: aCached.isDefaultAudio ?? true,
+            }];
+          }
         } else if (cached?.companionGid && cached?.muxFinalFilename) { // agyis: no-mutant
           const isAudio = Boolean( // agyis: no-mutant
             cached.isCompanionAudio || // agyis: no-mutant
@@ -444,13 +645,14 @@ export const createDownloadSlice: StateCreator<DownloadState, [], [], DownloadDa
 
         if (videoGid && audioGid && finalFilename) { // agyis: no-mutant
           const alreadyTracked = currentPendingMuxes.some( // agyis: no-mutant
-            m => (m.videoGid === videoGid && m.audioGid === audioGid) || // agyis: no-mutant
+            m => m.videoGid === videoGid || // agyis: no-mutant
                  (m.videoGid === audioGid && m.audioGid === videoGid) // agyis: no-mutant
           );
           if (!alreadyTracked) {
             const newMux: PendingMux = {
               videoGid,
               audioGid,
+              ...(audioTracks && audioTracks.length > 0 ? { audioTracks } : {}),
               finalFilename,
               status: 'waiting',
             };
@@ -465,10 +667,11 @@ export const createDownloadSlice: StateCreator<DownloadState, [], [], DownloadDa
         for (const m of newlyDiscoveredMuxes) {
           if (activeMuxLocks.has(m.videoGid)) continue;
           const vCached = await metaStore.get<CachedMeta>(m.videoGid);
-          const aCached = await metaStore.get<CachedMeta>(m.audioGid);
+          const trackGids = getMuxAudioGids(m);
+          const aCachedList = await Promise.all(trackGids.map(g => metaStore.get<CachedMeta>(g)));
           const hasCompanionMeta = Boolean(
-            ((vCached?.companionAudioGid || vCached?.companionGid) && vCached?.muxFinalFilename) ||
-            ((aCached?.companionVideoGid || aCached?.companionGid) && aCached?.muxFinalFilename)
+            ((vCached?.companionAudioTracks?.length || vCached?.companionAudioGid || vCached?.companionGid) && vCached?.muxFinalFilename) ||
+            aCachedList.some(aCached => (aCached?.companionVideoGid || aCached?.companionGid) && aCached?.muxFinalFilename)
           );
           if (hasCompanionMeta) {
             verifiedNewMuxes.push(m);
@@ -479,7 +682,7 @@ export const createDownloadSlice: StateCreator<DownloadState, [], [], DownloadDa
             const existing = state.pendingMuxes || [];
             const toAdd = verifiedNewMuxes.filter(
               nm => !existing.some(
-                em => (em.videoGid === nm.videoGid && em.audioGid === nm.audioGid) ||
+                em => em.videoGid === nm.videoGid ||
                       (em.videoGid === nm.audioGid && em.audioGid === nm.videoGid)
               )
             );
@@ -490,13 +693,15 @@ export const createDownloadSlice: StateCreator<DownloadState, [], [], DownloadDa
 
       const pendingMuxes = (get().pendingMuxes || []).map(m => ({ ...m }));
       const audioGidSet = new Set([
-        ...pendingMuxes.map(m => m.audioGid),
+        ...pendingMuxes.flatMap(m => getMuxAudioGids(m)),
         ...companionAudioGids,
       ]);
       const videoMuxMap = new Map(pendingMuxes.map(m => [m.videoGid, m]));
 
       if (newCompleted.length > 0 && prevCompleted.length > 0) {
-        const nonMuxCompleted = newCompleted.filter(c => !pendingMuxes.some(m => m.videoGid === c.gid || m.audioGid === c.gid));
+        const nonMuxCompleted = newCompleted.filter(
+          c => !pendingMuxes.some(m => m.videoGid === c.gid || getMuxAudioGids(m).includes(c.gid))
+        );
         if (nonMuxCompleted.length > 0) {
           notify('Download Complete', `${nonMuxCompleted.length} file(s) finished downloading.`);
         }
@@ -544,14 +749,14 @@ export const createDownloadSlice: StateCreator<DownloadState, [], [], DownloadDa
           return undefined;
         };
 
-        const handleMuxSuccess = async (muxItem: PendingMux, finalPath: string, vPath: string, aPath: string, vComplete: Aria2Download) => { // agyis: no-mutant
+        const handleMuxSuccess = async (muxItem: PendingMux, finalPath: string, vPath: string, aPaths: string[], vComplete: Aria2Download) => { // agyis: no-mutant
           notify('Download Complete', '1 file(s) finished downloading.'); // agyis: no-mutant
           const muxTargetDir = vComplete.dir || get().defaultDownloadDir || undefined; // agyis: no-mutant
-          invoke('delete_downloaded_file', { path: vPath, customDir: muxTargetDir }).catch(console.error); // agyis: no-mutant
-          invoke('delete_downloaded_file', { path: aPath, customDir: muxTargetDir }).catch(console.error); // agyis: no-mutant
-          invoke('delete_downloaded_file', { path: `${vPath}.aria2`, customDir: muxTargetDir }).catch(() => {}); // agyis: no-mutant
-          invoke('delete_downloaded_file', { path: `${aPath}.aria2`, customDir: muxTargetDir }).catch(() => {}); // agyis: no-mutant
-          aria2Client.removeDownloadResult(muxItem.audioGid).catch(console.warn); // agyis: no-mutant
+          deleteMuxArtifactPaths([vPath, ...aPaths], muxTargetDir); // agyis: no-mutant
+          const muxAudioGids = getMuxAudioGids(muxItem); // agyis: no-mutant
+          for (const aGid of muxAudioGids) { // agyis: no-mutant
+            aria2Client.removeDownloadResult(aGid).catch(console.warn); // agyis: no-mutant
+          }
 
           try {
             const metaStore = await getMetaStore();
@@ -564,26 +769,24 @@ export const createDownloadSlice: StateCreator<DownloadState, [], [], DownloadDa
                   completedLength: cached.completedLength || '0', // agyis: no-mutant
                   uris: cached.sourceUrl ? [{ status: 'used', uri: cached.sourceUrl }] : [] // agyis: no-mutant
                 }];
-            const cachedUpdates: CachedMeta = {
+            const cachedUpdates: CachedMeta = stripMuxMetaFields({
               ...cached,
               status: 'complete',
               path: finalPath,
               title: muxItem.finalFilename,
               files: updatedFiles,
-            };
-            delete cachedUpdates.companionAudioGid; // agyis: no-mutant
-            delete cachedUpdates.companionVideoGid; // agyis: no-mutant
-            delete cachedUpdates.isCompanionAudio; // agyis: no-mutant
-            delete cachedUpdates.companionGid; // agyis: no-mutant
-            delete cachedUpdates.muxFinalFilename; // agyis: no-mutant
+            });
             await metaStore.set(muxItem.videoGid, cachedUpdates); // agyis: no-mutant
-            await metaStore.delete(muxItem.audioGid); // agyis: no-mutant
+            for (const aGid of muxAudioGids) { // agyis: no-mutant
+              await metaStore.delete(aGid); // agyis: no-mutant
+            }
             await metaStore.save(); // agyis: no-mutant
           } catch (err) { // agyis: no-mutant
             console.warn('Failed to update metaStore after mux:', err); // agyis: no-mutant
           }
 
           set(state => { // agyis: no-mutant
+            const audioGidsToRemove = new Set(muxAudioGids); // agyis: no-mutant
             const videoItem = state.active.find(a => a.gid === muxItem.videoGid) || state.completed.find(c => c.gid === muxItem.videoGid); // agyis: no-mutant
             const updatedVideo: Aria2Download | null = videoItem ? { // agyis: no-mutant
               ...videoItem,
@@ -593,9 +796,9 @@ export const createDownloadSlice: StateCreator<DownloadState, [], [], DownloadDa
 
             return { // agyis: no-mutant
               pendingMuxes: state.pendingMuxes.filter(m => m.videoGid !== muxItem.videoGid), // agyis: no-mutant
-              active: state.active.filter(a => a.gid !== muxItem.videoGid && a.gid !== muxItem.audioGid), // agyis: no-mutant
+              active: state.active.filter(a => a.gid !== muxItem.videoGid && !audioGidsToRemove.has(a.gid)), // agyis: no-mutant
               completed: [ // agyis: no-mutant
-                ...state.completed.filter(c => c.gid !== muxItem.audioGid && c.gid !== muxItem.videoGid), // agyis: no-mutant
+                ...state.completed.filter(c => !audioGidsToRemove.has(c.gid) && c.gid !== muxItem.videoGid), // agyis: no-mutant
                 ...(updatedVideo ? [updatedVideo] : []) // agyis: no-mutant
               ] // agyis: no-mutant
             }; // agyis: no-mutant
@@ -610,15 +813,10 @@ export const createDownloadSlice: StateCreator<DownloadState, [], [], DownloadDa
 
           try {
             const metaStore = await getMetaStore();
-            for (const gid of [muxItem.videoGid, muxItem.audioGid]) { // agyis: no-mutant
+            for (const gid of [muxItem.videoGid, ...getMuxAudioGids(muxItem)]) { // agyis: no-mutant
               const cached = await metaStore.get<CachedMeta>(gid); // agyis: no-mutant
               if (cached) { // agyis: no-mutant
-                delete cached.companionAudioGid; // agyis: no-mutant
-                delete cached.companionVideoGid; // agyis: no-mutant
-                delete cached.isCompanionAudio; // agyis: no-mutant
-                delete cached.companionGid; // agyis: no-mutant
-                delete cached.muxFinalFilename; // agyis: no-mutant
-                await metaStore.set(gid, cached); // agyis: no-mutant
+                await metaStore.set(gid, stripMuxMetaFields(cached)); // agyis: no-mutant
               }
             }
             await metaStore.save(); // agyis: no-mutant
@@ -641,14 +839,15 @@ export const createDownloadSlice: StateCreator<DownloadState, [], [], DownloadDa
             let launchedMux = false;
 
             try {
+              const tracks = getMuxAudioTracks(mux);
               const vComplete = await resolveCompleted(mux.videoGid);
-              const aComplete = await resolveCompleted(mux.audioGid);
+              const aCompletes = await Promise.all(tracks.map(t => resolveCompleted(t.gid)));
 
-              if (vComplete && aComplete) {
+              if (vComplete && tracks.length > 0 && aCompletes.every((a): a is Aria2Download => Boolean(a))) {
                 const vPath = vComplete.files[0]?.path;
-                const aPath = aComplete.files[0]?.path;
+                const aPaths = aCompletes.map(a => a.files[0]?.path);
 
-                if (vPath && aPath) {
+                if (vPath && aPaths.every((p): p is string => Boolean(p))) {
                   const targetDir = (vComplete.dir || get().defaultDownloadDir || '').replace(/\\/g, '/').replace(/\/+$/, '');
                   const finalPath = targetDir && mux.finalFilename ? `${targetDir}/${mux.finalFilename}` : (vPath.replace(/\.video\.[^.]+$/, '') + '.mp4');
 
@@ -665,7 +864,7 @@ export const createDownloadSlice: StateCreator<DownloadState, [], [], DownloadDa
                     if (vComplete.files && vComplete.files.length > 0) { // agyis: no-mutant
                       vComplete.files[0] = { ...vComplete.files[0], path: finalPath }; // agyis: no-mutant
                     }
-                    await handleMuxSuccess(mux, finalPath, vPath, aPath, vComplete); // agyis: no-mutant
+                    await handleMuxSuccess(mux, finalPath, vPath, aPaths, vComplete); // agyis: no-mutant
                     continue; // agyis: no-mutant
                   }
 
@@ -677,21 +876,19 @@ export const createDownloadSlice: StateCreator<DownloadState, [], [], DownloadDa
                   }));
 
                   const vTotal = parseInt(vComplete.totalLength || '0', 10);
-                  const aTotal = parseInt(aComplete.totalLength || '0', 10);
+                  const aTotal = aCompletes.reduce((sum, a) => sum + parseInt(a.totalLength || '0', 10), 0);
                   const totalBytesToMux = (vTotal + aTotal) || 1;
 
-                  const ffmpegArgs = [
-                    '-nostdin',
-                    '-nostats',
-                    '-loglevel', 'error',
-                    '-y',
-                    '-progress', 'pipe:1',
-                    '-i', vPath,
-                    '-i', aPath,
-                    '-c:v', 'copy',
-                    '-c:a', 'copy',
-                    finalPath
-                  ];
+                  const ffmpegArgs = buildMuxFfmpegArgs({
+                    vPath,
+                    audioInputs: tracks.map((track, idx) => ({
+                      path: aPaths[idx],
+                      language: track.language,
+                      label: track.label,
+                      isDefault: track.isDefault,
+                    })),
+                    finalPath,
+                  });
 
                   const runFfmpeg = async (): Promise<{ code: number }> => {
                     return new Promise((resolve) => {
@@ -771,15 +968,11 @@ export const createDownloadSlice: StateCreator<DownloadState, [], [], DownloadDa
                       const muxTargetDir = vComplete.dir || get().defaultDownloadDir || undefined; // agyis: no-mutant
 
                       if (!isStillPending) { // agyis: no-mutant
-                        invoke('delete_downloaded_file', { path: finalPath, customDir: muxTargetDir }).catch(err => console.warn('Failed to clean up orphaned mux artifact:', err)); // agyis: no-mutant
-                        invoke('delete_downloaded_file', { path: vPath, customDir: muxTargetDir }).catch(err => console.warn('Failed to clean up orphaned mux artifact:', err)); // agyis: no-mutant
-                        invoke('delete_downloaded_file', { path: aPath, customDir: muxTargetDir }).catch(err => console.warn('Failed to clean up orphaned mux artifact:', err)); // agyis: no-mutant
-                        invoke('delete_downloaded_file', { path: `${vPath}.aria2`, customDir: muxTargetDir }).catch(err => console.warn('Failed to clean up orphaned mux artifact:', err)); // agyis: no-mutant
-                        invoke('delete_downloaded_file', { path: `${aPath}.aria2`, customDir: muxTargetDir }).catch(err => console.warn('Failed to clean up orphaned mux artifact:', err)); // agyis: no-mutant
+                        deleteMuxArtifactPaths([finalPath, vPath, ...aPaths], muxTargetDir, 'Failed to clean up orphaned mux artifact:'); // agyis: no-mutant
                         return; // agyis: no-mutant
                       }
 
-                      await handleMuxSuccess(mux, finalPath, vPath, aPath, vComplete);
+                      await handleMuxSuccess(mux, finalPath, vPath, aPaths, vComplete);
                     } else {
                       await handleMuxFailure(mux);
                     }
@@ -808,14 +1001,16 @@ export const createDownloadSlice: StateCreator<DownloadState, [], [], DownloadDa
       const processMuxedVideo = (dl: Aria2Download) => {
         if (!videoMuxMap.has(dl.gid)) return;
         const mux = videoMuxMap.get(dl.gid)!;
-        const companionAudio = allDownloads.find(d => d.gid === mux.audioGid);
+        const companionAudioList = getMuxAudioGids(mux)
+          .map(aGid => allDownloads.find(d => d.gid === aGid))
+          .filter((d): d is Aria2Download => Boolean(d));
 
         const vTotal = parseInt(dl.totalLength || '0', 10);
-        const aTotal = companionAudio ? parseInt(companionAudio.totalLength || '0', 10) : 0;
+        const aTotal = companionAudioList.reduce((sum, d) => sum + parseInt(d.totalLength || '0', 10), 0);
         const vDone = parseInt(dl.completedLength || '0', 10);
-        const aDone = companionAudio ? parseInt(companionAudio.completedLength || '0', 10) : 0;
+        const aDone = companionAudioList.reduce((sum, d) => sum + parseInt(d.completedLength || '0', 10), 0);
         const vSpeed = parseInt(dl.downloadSpeed || '0', 10);
-        const aSpeed = companionAudio ? parseInt(companionAudio.downloadSpeed || '0', 10) : 0;
+        const aSpeed = companionAudioList.reduce((sum, d) => sum + parseInt(d.downloadSpeed || '0', 10), 0);
 
         dl.totalLength = String(vTotal + aTotal);
         dl.completedLength = String(vDone + aDone);
@@ -858,7 +1053,7 @@ export const createDownloadSlice: StateCreator<DownloadState, [], [], DownloadDa
         const allStoreKeys = await metaStore.keys();
         const liveGids = new Set(allDownloads.map(d => d.gid));
         const livePendingMuxes = get().pendingMuxes || [];
-        const pendingMuxGids = new Set(livePendingMuxes.flatMap(m => [m.videoGid, m.audioGid]));
+        const pendingMuxGids = new Set(livePendingMuxes.flatMap(m => [m.videoGid, ...getMuxAudioGids(m)]));
         const isTauriEnv = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
         let storeMutated = false;
 
@@ -1120,7 +1315,17 @@ export const createDownloadSlice: StateCreator<DownloadState, [], [], DownloadDa
     }
   },
 
-  addDownload: async (url: string, headers: string[] = [], dir?: string, filename?: string, audioUrl?: string, checksum?: DetectedChecksum | string, sourceUrl?: string, fileSize?: number) => {
+  addDownload: async (
+    url: string,
+    headers: string[] = [],
+    dir?: string,
+    filename?: string,
+    audioUrl?: string,
+    checksum?: DetectedChecksum | string,
+    sourceUrl?: string,
+    fileSize?: number,
+    audioTracks?: AudioDownloadInput[]
+  ) => {
     if (url.includes('.m3u8') || url.includes('/hls_playlist/')) {
       console.warn('Attempted to download HLS manifest directly with aria2:', url);
     }
@@ -1177,50 +1382,92 @@ export const createDownloadSlice: StateCreator<DownloadState, [], [], DownloadDa
     }
 
     const sanitizedFilename = filename ? decodeFilename(filename) : undefined;
+    const normalizedAudioInputs: AudioDownloadInput[] =
+      audioTracks && audioTracks.length > 0
+        ? audioTracks
+        : audioUrl
+          ? [{ url: audioUrl, ext: 'm4a', isDefault: true }]
+          : [];
 
-    if (audioUrl && sanitizedFilename) { // agyis: no-mutant
+    if (normalizedAudioInputs.length > 0 && sanitizedFilename) { // agyis: no-mutant
       const lastDotIndex = sanitizedFilename.lastIndexOf('.');
       const hasExt = lastDotIndex !== -1;
       const base = hasExt ? sanitizedFilename.substring(0, lastDotIndex) : sanitizedFilename;
       const ext = hasExt ? sanitizedFilename.substring(lastDotIndex + 1) : 'mp4'; // agyis: no-mutant
 
       let videoFilename = `${base}.video.${ext}`;
-      let audioFilename = `${base}.audio.m4a`;
       let finalFilename = sanitizedFilename;
 
-      if (typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window) {
+      const isTauriEnv = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
+      if (isTauriEnv) {
         videoFilename = await get().getUniqueFilename(videoFilename, targetDir);
-        audioFilename = await get().getUniqueFilename(audioFilename, targetDir);
         finalFilename = await get().getUniqueFilename(sanitizedFilename, targetDir);
       }
 
+      const audioFilenames: string[] = [];
+      for (let idx = 0; idx < normalizedAudioInputs.length; idx++) {
+        const track = normalizedAudioInputs[idx];
+        const trackExt = (track.ext || 'm4a').replace(/[^a-zA-Z0-9]/g, '') || 'm4a';
+        const isoLang = track.language ? toIso639_2(track.language) : 'und';
+        const hasExplicitLang = isoLang !== 'und';
+        let trackFilename =
+          normalizedAudioInputs.length === 1 && !hasExplicitLang
+            ? `${base}.audio.${trackExt}`
+            : `${base}.audio.${idx}.${isoLang}.${trackExt}`;
+        if (isTauriEnv) {
+          trackFilename = await get().getUniqueFilename(trackFilename, targetDir);
+        }
+        audioFilenames.push(trackFilename);
+      }
+
       const proxiedVideoUrl = await resolveAria2DownloadUrl(url, effectiveHeaders);
-      const proxiedAudioUrl = await resolveAria2DownloadUrl(audioUrl, effectiveHeaders);
+      const proxiedAudioUrls = await Promise.all(
+        normalizedAudioInputs.map((track) => resolveAria2DownloadUrl(track.url, effectiveHeaders))
+      );
 
       const videoGid = await aria2Client.addUri([proxiedVideoUrl], { ...options, out: videoFilename });
-      const audioGid = await aria2Client.addUri([proxiedAudioUrl], { ...options, out: audioFilename });
+      const audioGids: string[] = [];
+      for (let idx = 0; idx < proxiedAudioUrls.length; idx++) {
+        const aGid = await aria2Client.addUri([proxiedAudioUrls[idx]], { ...options, out: audioFilenames[idx] });
+        audioGids.push(aGid);
+      }
+
+      const audioTracksMeta: MuxAudioTrackMeta[] = normalizedAudioInputs.map((track, idx) => {
+        const iso = track.language ? toIso639_2(track.language) : 'und';
+        return {
+          gid: audioGids[idx],
+          ...(iso !== 'und' ? { language: iso } : {}),
+          ...(track.label ? { label: track.label } : {}),
+          isDefault: track.isDefault ?? idx === 0,
+        };
+      });
+      const primaryAudioGid = audioTracksMeta[0].gid;
 
       const metaUpdates: Record<string, { sourceUrl?: string; title?: string; downloadUrl?: string }> = {};
       const safeVideoDownloadUrl = url && !LOOPBACK_RANGE_PROXY_RE.test(url) ? url : undefined;
-      const safeAudioDownloadUrl = audioUrl && !LOOPBACK_RANGE_PROXY_RE.test(audioUrl) ? audioUrl : undefined;
       if (sourceUrl || sanitizedFilename) { // agyis: no-mutant
         metaUpdates[videoGid] = {
           sourceUrl,
           title: sanitizedFilename,
           ...(safeVideoDownloadUrl ? { downloadUrl: safeVideoDownloadUrl } : {}),
         };
-        metaUpdates[audioGid] = {
-          sourceUrl,
-          title: sanitizedFilename,
-          ...(safeAudioDownloadUrl ? { downloadUrl: safeAudioDownloadUrl } : {}),
-        };
+        for (let idx = 0; idx < audioGids.length; idx++) {
+          const trackUrl = normalizedAudioInputs[idx].url;
+          const safeTrackUrl = trackUrl && !LOOPBACK_RANGE_PROXY_RE.test(trackUrl) ? trackUrl : undefined;
+          metaUpdates[audioGids[idx]] = {
+            sourceUrl,
+            title: sanitizedFilename,
+            ...(safeTrackUrl ? { downloadUrl: safeTrackUrl } : {}),
+          };
+        }
       }
 
       set(state => ({
         downloadMetadata: { ...state.downloadMetadata, ...metaUpdates },
         pendingMuxes: [...(state.pendingMuxes || []), {
           videoGid,
-          audioGid,
+          audioGid: primaryAudioGid,
+          audioTracks: audioTracksMeta,
           finalFilename: finalFilename,
           status: 'waiting'
         }]
@@ -1229,31 +1476,39 @@ export const createDownloadSlice: StateCreator<DownloadState, [], [], DownloadDa
       if (sourceUrl || sanitizedFilename) { // agyis: no-mutant
         try {
           const metaStore = await getMetaStore();
+          const now = Date.now();
           await metaStore.set(videoGid, {
             sourceUrl,
             downloadUrl: url,
             headers: effectiveHeaders,
             title: sanitizedFilename,
-            companionAudioGid: audioGid,
-            companionGid: audioGid,
+            companionAudioGid: primaryAudioGid,
+            companionAudioTracks: audioTracksMeta,
+            companionGid: primaryAudioGid,
             muxFinalFilename: finalFilename,
             totalLength: '0',
             completedLength: '0',
-            addedAt: Date.now()
+            addedAt: now
           }); // agyis: no-mutant
-          await metaStore.set(audioGid, {
-            sourceUrl,
-            downloadUrl: audioUrl,
-            headers: effectiveHeaders,
-            title: sanitizedFilename,
-            companionVideoGid: videoGid,
-            isCompanionAudio: true,
-            companionGid: videoGid,
-            muxFinalFilename: finalFilename,
-            totalLength: '0',
-            completedLength: '0',
-            addedAt: Date.now()
-          }); // agyis: no-mutant
+          for (let idx = 0; idx < audioGids.length; idx++) {
+            const trackMeta = audioTracksMeta[idx];
+            await metaStore.set(audioGids[idx], {
+              sourceUrl,
+              downloadUrl: normalizedAudioInputs[idx].url,
+              headers: effectiveHeaders,
+              title: sanitizedFilename,
+              companionVideoGid: videoGid,
+              isCompanionAudio: true,
+              companionGid: videoGid,
+              ...(trackMeta.language ? { audioLanguage: trackMeta.language } : {}),
+              ...(trackMeta.label ? { audioLabel: trackMeta.label } : {}),
+              isDefaultAudio: trackMeta.isDefault,
+              muxFinalFilename: finalFilename,
+              totalLength: '0',
+              completedLength: '0',
+              addedAt: now
+            }); // agyis: no-mutant
+          }
           await metaStore.save();
         } catch (e) {
           console.warn('Failed to save download meta to store', e);
@@ -1349,17 +1604,20 @@ export const createDownloadSlice: StateCreator<DownloadState, [], [], DownloadDa
 
   pauseDownload: async (gid: string) => {
     const pendingMuxes = get().pendingMuxes || [];
-    const mux = pendingMuxes.find(m => m.videoGid === gid);
+    const mux = pendingMuxes.find(m => m.videoGid === gid || getMuxAudioGids(m).includes(gid));
     try {
       await aria2Client.pause(gid);
     } catch (e) {
       console.warn('Failed to pause video download', e);
     }
     if (mux) {
-      try {
-        await aria2Client.pause(mux.audioGid);
-      } catch (e) {
-        console.warn('Failed to pause companion audio download', e);
+      for (const aGid of getMuxAudioGids(mux)) {
+        if (aGid === gid) continue;
+        try {
+          await aria2Client.pause(aGid);
+        } catch (e) {
+          console.warn('Failed to pause companion audio download', e);
+        }
       }
     }
     await get().fetchDownloads();
@@ -1367,7 +1625,7 @@ export const createDownloadSlice: StateCreator<DownloadState, [], [], DownloadDa
 
   resumeDownload: async (gid: string) => {
     const pendingMuxes = get().pendingMuxes || [];
-    const mux = pendingMuxes.find(m => m.videoGid === gid);
+    const mux = pendingMuxes.find(m => m.videoGid === gid || getMuxAudioGids(m).includes(gid));
     const knownDownloads = [...(get().active || []), ...(get().failed || [])];
     await rebindStaleProxyUri(gid, knownDownloads.find(d => d.gid === gid));
     try {
@@ -1376,42 +1634,114 @@ export const createDownloadSlice: StateCreator<DownloadState, [], [], DownloadDa
       console.warn('Failed to unpause video download', e);
     }
     if (mux) {
-      await rebindStaleProxyUri(mux.audioGid, knownDownloads.find(d => d.gid === mux.audioGid));
-      try {
-        await aria2Client.unpause(mux.audioGid);
-      } catch (e) {
-        console.warn('Failed to unpause companion audio download', e);
+      for (const aGid of getMuxAudioGids(mux)) {
+        if (aGid === gid) continue;
+        await rebindStaleProxyUri(aGid, knownDownloads.find(d => d.gid === aGid));
+        try {
+          await aria2Client.unpause(aGid);
+        } catch (e) {
+          console.warn('Failed to unpause companion audio download', e);
+        }
       }
     }
     await get().fetchDownloads();
   },
 
   cancelDownload: async (gid: string) => {
-    const pendingMuxes = get().pendingMuxes || [];
-    const mux = pendingMuxes.find(m => m.videoGid === gid);
+    const state = get();
+    const pendingMuxes = state.pendingMuxes || [];
+    const mux = pendingMuxes.find(m => m.videoGid === gid || getMuxAudioGids(m).includes(gid));
     try {
       await aria2Client.remove(gid);
     } catch (e) {
       console.warn('Failed to remove video download', e);
     }
+    const companionAudioGids = mux ? getMuxAudioGids(mux).filter(aGid => aGid !== gid) : [];
+    if (companionAudioGids.length > 0) {
+      markCancelledCompanionAudioGids(companionAudioGids);
+    }
+    const metaStore = await getMetaStore();
+    const cached = await metaStore.get<CachedMeta>(gid);
+
     if (mux) {
-      try {
-        await aria2Client.remove(mux.audioGid);
-      } catch (e) {
-        console.warn('Failed to remove companion audio download', e);
+      const allDownloads = [...state.active, ...state.completed, ...state.failed];
+      const videoDl = allDownloads.find(d => d.gid === gid);
+      const companionAudioPaths = new Set<string>();
+      let companionDir: string | undefined;
+
+      for (const aGid of companionAudioGids) {
+        try {
+          await aria2Client.remove(aGid);
+        } catch (e) {
+          console.warn('Failed to remove companion audio download', e);
+        }
+        try {
+          await aria2Client.removeDownloadResult(aGid);
+        } catch (e) {
+          console.warn('Failed to remove companion audio download result', e);
+        }
+
+        const aDl = allDownloads.find(d => d.gid === aGid);
+        if (!companionDir && aDl?.dir) {
+          companionDir = aDl.dir;
+        }
+        for (const f of aDl?.files || []) {
+          if (f.path) companionAudioPaths.add(f.path);
+        }
+
+        const aCached = await metaStore.get<CachedMeta>(aGid);
+        if (!companionDir && aCached?.dir) {
+          companionDir = aCached.dir;
+        }
+        if (aCached?.path) {
+          companionAudioPaths.add(aCached.path);
+        }
+        for (const f of aCached?.files || []) {
+          if (f.path) companionAudioPaths.add(f.path);
+        }
       }
-      set(state => ({
-        pendingMuxes: state.pendingMuxes.filter(m => m !== mux)
-      }));
+
+      const taskDir = videoDl?.dir || companionDir || cached?.dir || get().defaultDownloadDir || undefined;
+      if (mux.finalFilename && taskDir) {
+        const normBaseDir = taskDir.replace(/\\/g, '/').replace(/\/+$/, '');
+        const lastDot = mux.finalFilename.lastIndexOf('.');
+        const baseName = lastDot !== -1 ? mux.finalFilename.substring(0, lastDot) : mux.finalFilename;
+        companionAudioPaths.add(`${normBaseDir}/${baseName}.audio.m4a`);
+        companionAudioPaths.add(`${normBaseDir}/${baseName}.audio.webm`);
+        const muxTracks = getMuxAudioTracks(mux);
+        for (let idx = 0; idx < muxTracks.length; idx++) {
+          const isoLang = muxTracks[idx].language ? toIso639_2(muxTracks[idx].language) : 'und';
+          companionAudioPaths.add(`${normBaseDir}/${baseName}.audio.${idx}.${isoLang}.m4a`);
+          companionAudioPaths.add(`${normBaseDir}/${baseName}.audio.${idx}.${isoLang}.webm`);
+        }
+      }
+
+      if (companionAudioPaths.size > 0) {
+        deleteMuxArtifactPaths(Array.from(companionAudioPaths), taskDir);
+      }
+
+      set(s => {
+        const nextMeta = { ...s.downloadMetadata };
+        for (const aGid of companionAudioGids) {
+          delete nextMeta[aGid];
+        }
+        return {
+          pendingMuxes: s.pendingMuxes.filter(m => m !== mux),
+          downloadMetadata: nextMeta,
+        };
+      });
     }
 
     try {
-      const metaStore = await getMetaStore();
-      const cached = await metaStore.get<CachedMeta>(gid);
       if (cached) {
-        await metaStore.set(gid, { ...cached, status: 'removed' });
-        if (mux) {
-          await metaStore.delete(mux.audioGid);
+        await metaStore.set(gid, stripMuxMetaFields({ ...cached, status: 'removed' }));
+        for (const aGid of companionAudioGids) {
+          await metaStore.delete(aGid);
+        }
+        await metaStore.save();
+      } else if (companionAudioGids.length > 0) {
+        for (const aGid of companionAudioGids) {
+          await metaStore.delete(aGid);
         }
         await metaStore.save();
       }
@@ -1425,15 +1755,24 @@ export const createDownloadSlice: StateCreator<DownloadState, [], [], DownloadDa
   deleteDownload: async (gid: string, removeLocalFile: boolean) => {
     const state = get();
     const pendingMuxes = state.pendingMuxes || [];
-    const mux = pendingMuxes.find(m => m.videoGid === gid || m.audioGid === gid);
-    const companionGid = mux ? (mux.videoGid === gid ? mux.audioGid : mux.videoGid) : null;
+    const mux = pendingMuxes.find(m => m.videoGid === gid || getMuxAudioGids(m).includes(gid));
+    const companionGids = mux
+      ? [mux.videoGid, ...getMuxAudioGids(mux)].filter((id, idx, arr) => id !== gid && arr.indexOf(id) === idx)
+      : [];
 
     const allDownloads = [...state.active, ...state.completed, ...state.failed];
     const dl = allDownloads.find(d => d.gid === gid);
-    const companionDl = companionGid ? allDownloads.find(d => d.gid === companionGid) : null;
+    const companionDls = companionGids
+      .map(cGid => ({ gid: cGid, dl: allDownloads.find(d => d.gid === cGid) }))
+      .filter((entry): entry is { gid: string; dl: Aria2Download | undefined } => Boolean(entry.gid));
 
-    const removeAriaTask = async (taskGid: string, taskStatus?: string) => {
-      if (taskStatus === 'active' || taskStatus === 'waiting' || taskStatus === 'paused') {
+    const removeAriaTask = async (taskGid: string, taskStatus?: string, forceRemoveIfUnknown = false) => {
+      if (
+        taskStatus === 'active' ||
+        taskStatus === 'waiting' ||
+        taskStatus === 'paused' ||
+        (!taskStatus && forceRemoveIfUnknown)
+      ) {
         try { await aria2Client.remove(taskGid); } catch {}
       }
       try { await aria2Client.removeDownloadResult(taskGid); } catch {}
@@ -1442,20 +1781,27 @@ export const createDownloadSlice: StateCreator<DownloadState, [], [], DownloadDa
     if (dl) {
       await removeAriaTask(gid, dl.status);
     }
-    if (companionGid) {
-      await removeAriaTask(companionGid, companionDl?.status);
+    const muxMayHaveLiveCompanion = Boolean(
+      mux && (mux.status === 'waiting' || dl?.status === 'active' || dl?.status === 'waiting' || dl?.status === 'paused')
+    );
+    for (const entry of companionDls) {
+      await removeAriaTask(entry.gid, entry.dl?.status, muxMayHaveLiveCompanion);
     }
 
     const metaStore = await getMetaStore();
     const cachedMeta = await metaStore.get<CachedMeta>(gid);
-    const companionCachedMeta = companionGid ? await metaStore.get<CachedMeta>(companionGid) : null;
+    const companionCachedMetas = await Promise.all(companionGids.map(cGid => metaStore.get<CachedMeta>(cGid)));
 
     if (removeLocalFile) {
-      const taskDir = dl?.dir || companionDl?.dir || get().defaultDownloadDir || undefined;
+      const firstCompanionDir = companionDls.find(e => e.dl?.dir)?.dl?.dir;
+      const taskDir = dl?.dir || firstCompanionDir || get().defaultDownloadDir || undefined;
       const pathsToDelete = new Set<string>();
 
       // 1. Collect files from active/completed download objects
-      const allTargetFiles = [...(dl?.files || []), ...(companionDl?.files || [])];
+      const allTargetFiles = [
+        ...(dl?.files || []),
+        ...companionDls.flatMap(e => e.dl?.files || []),
+      ];
       for (const f of allTargetFiles) {
         if (f.path) {
           pathsToDelete.add(f.path);
@@ -1466,8 +1812,10 @@ export const createDownloadSlice: StateCreator<DownloadState, [], [], DownloadDa
       if (cachedMeta?.path) {
         pathsToDelete.add(cachedMeta.path);
       }
-      if (companionCachedMeta?.path) {
-        pathsToDelete.add(companionCachedMeta.path);
+      for (const cMeta of companionCachedMetas) {
+        if (cMeta?.path) {
+          pathsToDelete.add(cMeta.path);
+        }
       }
 
       // 3. Address path desync for muxed streams (both pending and completed)
@@ -1485,6 +1833,13 @@ export const createDownloadSlice: StateCreator<DownloadState, [], [], DownloadDa
           pathsToDelete.add(`${normBaseDir}/${baseName}.video.webm`);
           pathsToDelete.add(`${normBaseDir}/${baseName}.video.mkv`);
           pathsToDelete.add(`${normBaseDir}/${baseName}.audio.m4a`);
+          pathsToDelete.add(`${normBaseDir}/${baseName}.audio.webm`);
+          const muxTracks = getMuxAudioTracks(mux);
+          for (let idx = 0; idx < muxTracks.length; idx++) {
+            const isoLang = muxTracks[idx].language ? toIso639_2(muxTracks[idx].language) : 'und';
+            pathsToDelete.add(`${normBaseDir}/${baseName}.audio.${idx}.${isoLang}.m4a`);
+            pathsToDelete.add(`${normBaseDir}/${baseName}.audio.${idx}.${isoLang}.webm`);
+          }
         }
       }
 
@@ -1493,15 +1848,18 @@ export const createDownloadSlice: StateCreator<DownloadState, [], [], DownloadDa
         if (/\.video\.[^.]+$/.test(p)) {
           pathsToDelete.add(p.replace(/\.video\.[^.]+$/, '') + '.mp4');
           pathsToDelete.add(p.replace(/\.video\.[^.]+$/, '') + '.audio.m4a');
-        } else if (/\.audio\.[^.]+$/.test(p)) {
-          pathsToDelete.add(p.replace(/\.audio\.[^.]+$/, '') + '.mp4');
-          pathsToDelete.add(p.replace(/\.audio\.[^.]+$/, '') + '.video.mp4');
+          pathsToDelete.add(p.replace(/\.video\.[^.]+$/, '') + '.audio.webm');
+        } else if (/\.audio(?:\.\d+\.[a-z0-9_-]+)?\.[^.]+$/i.test(p)) {
+          const base = p.replace(/\.audio(?:\.\d+\.[a-z0-9_-]+)?\.[^.]+$/i, '');
+          pathsToDelete.add(`${base}.mp4`);
+          pathsToDelete.add(`${base}.video.mp4`);
         } else if (/\.(mp4|mkv|webm)$/i.test(p)) {
           const base = p.replace(/\.[^.]+$/, '');
           pathsToDelete.add(`${base}.video.mp4`);
           pathsToDelete.add(`${base}.video.webm`);
           pathsToDelete.add(`${base}.video.mkv`);
           pathsToDelete.add(`${base}.audio.m4a`);
+          pathsToDelete.add(`${base}.audio.webm`);
         }
       }
 
@@ -1552,14 +1910,14 @@ export const createDownloadSlice: StateCreator<DownloadState, [], [], DownloadDa
 
     const nextMeta = { ...get().downloadMetadata };
     delete nextMeta[gid];
-    if (companionGid) {
-      delete nextMeta[companionGid];
+    for (const cGid of companionGids) {
+      delete nextMeta[cGid];
     }
 
     try {
       await metaStore.delete(gid);
-      if (companionGid) {
-        await metaStore.delete(companionGid);
+      for (const cGid of companionGids) {
+        await metaStore.delete(cGid);
       }
       await metaStore.save();
     } catch (e) {
@@ -1590,7 +1948,9 @@ export const createDownloadSlice: StateCreator<DownloadState, [], [], DownloadDa
       await rebindStaleProxyUri(dl.gid, dl);
     }
     for (const mux of pendingMuxes) {
-      await rebindStaleProxyUri(mux.audioGid, activeDownloads.find(d => d.gid === mux.audioGid));
+      for (const aGid of getMuxAudioGids(mux)) {
+        await rebindStaleProxyUri(aGid, activeDownloads.find(d => d.gid === aGid));
+      }
     }
     await aria2Client.unpauseAll();
     await get().fetchDownloads();
@@ -1599,7 +1959,7 @@ export const createDownloadSlice: StateCreator<DownloadState, [], [], DownloadDa
   clearCompletedDownloads: async () => {
     const completedList = get().completed || [];
     const pendingMuxes = get().pendingMuxes || [];
-    const pendingMuxGids = new Set(pendingMuxes.flatMap(m => [m.videoGid, m.audioGid]));
+    const pendingMuxGids = new Set(pendingMuxes.flatMap(m => [m.videoGid, ...getMuxAudioGids(m)]));
 
     // Identify completed downloads that are not currently part of an active mux merge
     const gidsToDelete = new Set<string>();

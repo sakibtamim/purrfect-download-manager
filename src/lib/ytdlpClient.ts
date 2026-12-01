@@ -1,12 +1,31 @@
 import { Command } from '@tauri-apps/plugin-shell';
+import { getLanguageLabel, normalizeLanguageBase, toIso639_2 } from './audioLanguages';
+
+export interface YtDlpAudioTrack {
+  format_id: string;
+  url: string;
+  ext: string;
+  acodec?: string;
+  abr?: number;
+  fileSize: number;
+  language: string;           // Normalized base code (e.g., 'hi', 'en', 'und')
+  iso639_2: string;           // 3-letter ISO-639-2/T code (e.g., 'hin', 'eng', 'und')
+  label: string;              // Human-readable name (e.g., 'Hindi', 'English')
+  isDefault: boolean;         // Winning primary/original track
+  isDubbed?: boolean;
+  formatNote?: string;
+  languagePreference?: number;
+}
 
 export interface YtDlpFormat {
   format_id: string;
   ext: string;
   resolution: string;
   fileSize: number;
+  videoFileSize?: number;     // Video-only byte size for dynamic track-toggle math
   url: string;
-  audioUrl?: string;
+  audioUrl?: string;          // Backward-compatible primary audio URL
+  audioTracks?: YtDlpAudioTrack[];
   width?: number;
   height?: number;
   httpHeaders?: Record<string, string>;
@@ -46,6 +65,117 @@ export const isDirectHttp = (f: RawFormat): boolean => {
   const u = f.url || '';
   return !proto.includes('m3u8') && !u.includes('.m3u8') && !u.includes('/hls_playlist/');
 };
+
+const isDubbedAudioFormat = (f: RawFormat): boolean => {
+  const note = f.format_note?.toLowerCase() || '';
+  const id = f.format_id?.toLowerCase() || '';
+  return note.includes('dubbed') || id.includes('dubbed');
+};
+
+const isMp4CompatibleAudio = (f: RawFormat): boolean =>
+  f.ext?.toLowerCase() === 'm4a' || Boolean(f.acodec?.toLowerCase().startsWith('mp4a'));
+
+const isExplicitOriginalOrDefault = (f: RawFormat): boolean => {
+  const note = f.format_note?.toLowerCase() || '';
+  const id = f.format_id?.toLowerCase() || '';
+  return note.includes('original') || note.includes('default') || id.includes('original') || id.includes('default');
+};
+
+const getRawFormatSize = (f: RawFormat): number => f.filesize || f.filesize_approx || 0;
+
+/**
+ * Discovers audio-only direct HTTP streams, selects the best candidate per normalized language,
+ * and orders tracks with the primary/original track at index 0 (`isDefault: true`).
+ */
+export function groupAudioTracksByLanguage(formats: RawFormat[]): YtDlpAudioTrack[] {
+  const audioCandidates = formats.filter(
+    (f) => f.acodec !== 'none' && f.vcodec === 'none' && Boolean(f.url) && isDirectHttp(f)
+  );
+
+  if (audioCandidates.length === 0) {
+    return [];
+  }
+
+  const buckets = new Map<string, RawFormat[]>();
+  for (const candidate of audioCandidates) {
+    const langKey = normalizeLanguageBase(candidate.language);
+    const list = buckets.get(langKey);
+    if (list) {
+      list.push(candidate);
+    } else {
+      buckets.set(langKey, [candidate]);
+    }
+  }
+
+  const winners: RawFormat[] = [];
+  for (const candidates of buckets.values()) {
+    candidates.sort((a, b) => {
+      // 1. Prefer MP4-compatible container/codec (m4a / mp4a) over opus/webm
+      const mp4Diff = (isMp4CompatibleAudio(b) ? 1 : 0) - (isMp4CompatibleAudio(a) ? 1 : 0);
+      if (mp4Diff !== 0) return mp4Diff;
+
+      // 2. Prefer non-negative language preference (original over auto-dubbed)
+      const prefA = (a.language_preference ?? 0) >= 0 ? 1 : 0;
+      const prefB = (b.language_preference ?? 0) >= 0 ? 1 : 0;
+      if (prefB !== prefA) return prefB - prefA;
+
+      // 3. Avoid dubbed tracks when non-dubbed exists
+      const dubbedDiff = (isDubbedAudioFormat(a) ? 1 : 0) - (isDubbedAudioFormat(b) ? 1 : 0);
+      if (dubbedDiff !== 0) return dubbedDiff;
+
+      // 4. Highest audio bitrate, then largest file size
+      const abrDiff = (b.abr || 0) - (a.abr || 0);
+      if (abrDiff !== 0) return abrDiff;
+
+      return getRawFormatSize(b) - getRawFormatSize(a);
+    });
+    winners.push(candidates[0]);
+  }
+
+  winners.sort((a, b) => {
+    const prefNonNegA = (a.language_preference ?? 0) >= 0 ? 1 : 0;
+    const prefNonNegB = (b.language_preference ?? 0) >= 0 ? 1 : 0;
+    if (prefNonNegB !== prefNonNegA) return prefNonNegB - prefNonNegA;
+
+    const prefDiff = (b.language_preference ?? 0) - (a.language_preference ?? 0);
+    if (prefDiff !== 0) return prefDiff;
+
+    const dubbedDiff = (isDubbedAudioFormat(a) ? 1 : 0) - (isDubbedAudioFormat(b) ? 1 : 0);
+    if (dubbedDiff !== 0) return dubbedDiff;
+
+    const origDiff = (isExplicitOriginalOrDefault(b) ? 1 : 0) - (isExplicitOriginalOrDefault(a) ? 1 : 0);
+    if (origDiff !== 0) return origDiff;
+
+    const abrDiff = (b.abr || 0) - (a.abr || 0);
+    if (abrDiff !== 0) return abrDiff;
+
+    return (a.format_id || '').localeCompare(b.format_id || '');
+  });
+
+  return winners.map((f, index) => {
+    const language = normalizeLanguageBase(f.language);
+    const iso639_2 = toIso639_2(f.language);
+    const label = getLanguageLabel(f.language, f.format_note);
+    const isDubbed = isDubbedAudioFormat(f);
+    const ext = f.ext || (f.acodec?.toLowerCase().startsWith('mp4a') ? 'm4a' : 'webm');
+
+    return {
+      format_id: f.format_id || 'unknown',
+      url: f.url!,
+      ext,
+      ...(f.acodec ? { acodec: f.acodec } : {}),
+      ...(f.abr !== undefined ? { abr: f.abr } : {}),
+      fileSize: getRawFormatSize(f),
+      language,
+      iso639_2,
+      label,
+      isDefault: index === 0,
+      ...(isDubbed ? { isDubbed: true } : {}),
+      ...(f.format_note ? { formatNote: f.format_note } : {}),
+      ...(f.language_preference !== undefined ? { languagePreference: f.language_preference } : {}),
+    };
+  });
+}
 
 export function isNodeAvailable(): boolean {
   if (typeof process !== 'undefined' && process.versions?.node) {
@@ -161,23 +291,9 @@ export const ytdlpClient = {
 
       let availableFormats: YtDlpFormat[] = [];
       if (data.formats && Array.isArray(data.formats)) {
-        // Find best audio that is direct HTTP, prioritizing original / non-dubbed tracks
-        const bestAudio = data.formats
-          .filter((f: RawFormat) => f.acodec !== 'none' && f.vcodec === 'none' && isDirectHttp(f))
-          .sort((a: RawFormat, b: RawFormat) => {
-            // 1. Prefer original / default language track (language_preference >= 0)
-            const prefA = (a.language_preference ?? 0) >= 0 ? 1 : 0;
-            const prefB = (b.language_preference ?? 0) >= 0 ? 1 : 0;
-            if (prefB !== prefA) return prefB - prefA;
-
-            // 2. Avoid auto-dubbed tracks if non-dubbed is present
-            const isDubbedA = (a.format_note?.toLowerCase().includes('dubbed') || a.format_id?.toLowerCase().includes('dubbed')) ? 1 : 0;
-            const isDubbedB = (b.format_note?.toLowerCase().includes('dubbed') || b.format_id?.toLowerCase().includes('dubbed')) ? 1 : 0;
-            if (isDubbedA !== isDubbedB) return isDubbedA - isDubbedB;
-
-            // 3. Fall back to highest bitrate among matching candidates
-            return (b.abr || 0) - (a.abr || 0);
-          })[0];
+        const groupedAudioTracks = groupAudioTracksByLanguage(data.formats as RawFormat[]);
+        const primaryAudioTrack = groupedAudioTracks[0];
+        const totalAudioFileSize = groupedAudioTracks.reduce((sum, t) => sum + (t.fileSize || 0), 0);
 
         availableFormats = data.formats
           .filter((f: RawFormat) => f.vcodec !== 'none' && f.url && isDirectHttp(f))
@@ -190,6 +306,8 @@ export const ytdlpClient = {
               rawHttpHeaders && typeof rawHttpHeaders === 'object' && Object.keys(rawHttpHeaders).length > 0
                 ? (rawHttpHeaders as Record<string, string>)
                 : undefined;
+            const videoFileSize = getRawFormatSize(f);
+            const combinedFileSize = videoFileSize + (!hasAudio ? totalAudioFileSize : 0);
 
             return {
               format_id: f.format_id || 'unknown',
@@ -197,9 +315,11 @@ export const ytdlpClient = {
               resolution: f.resolution || f.format_note || (f.width ? `${f.width}x${f.height}` : 'Unknown'),
               width: f.width,
               height: f.height,
-              fileSize: (f.filesize || f.filesize_approx || 0) + (!hasAudio && bestAudio ? (bestAudio.filesize || bestAudio.filesize_approx || 0) : 0),
+              fileSize: combinedFileSize,
+              ...(!hasAudio ? { videoFileSize } : {}),
               url: f.url!,
-              audioUrl: !hasAudio && bestAudio ? bestAudio.url : undefined,
+              audioUrl: !hasAudio && primaryAudioTrack ? primaryAudioTrack.url : undefined,
+              ...(!hasAudio && groupedAudioTracks.length > 0 ? { audioTracks: groupedAudioTracks } : {}),
               ...(httpHeaders ? { httpHeaders } : {}),
             };
           });
