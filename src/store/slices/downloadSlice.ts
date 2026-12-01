@@ -184,6 +184,27 @@ function markCancelledCompanionAudioGids(gids: string[]): void {
   }
 }
 
+const BENIGN_ARIA2_TRANSITION_RE =
+  /cannot be (?:paused|unpaused) now|is not (?:active|paused)|not found|download result .* not found|active download .* not found/i;
+
+function isBenignAria2TransitionError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return BENIGN_ARIA2_TRANSITION_RE.test(msg);
+}
+
+async function isCompanionAudioAlreadyFinished(
+  aGid: string,
+  completedDownloads: Aria2Download[],
+  metaStore: Store
+): Promise<boolean> {
+  const completedEntry = completedDownloads.find(d => d.gid === aGid);
+  if (completedEntry && (!completedEntry.status || completedEntry.status === 'complete' || completedEntry.status === 'removed')) {
+    return true;
+  }
+  const cached = await metaStore.get<CachedMeta>(aGid);
+  return cached?.status === 'complete' || cached?.status === 'removed';
+}
+
 const LOOPBACK_RANGE_PROXY_RE = /^http:\/\/127\.0\.0\.1:\d+\/stream\/[^/?#]+$/;
 
 export function isGooglevideoUrl(rawUrl: string): boolean {
@@ -399,10 +420,7 @@ export const createDownloadSlice: StateCreator<DownloadState, [], [], DownloadDa
   fetchDownloads: async () => {
     try {
       const keys = ['gid', 'status', 'totalLength', 'completedLength', 'downloadSpeed', 'dir', 'files', 'errorMessage', 'bitfield', 'numPieces', 'connections', 'pieceLength'];
-      const active = await aria2Client.tellActive(keys);
-      const waiting = await aria2Client.tellWaiting(0, 100, keys);
-      const stopped = await aria2Client.tellStopped(0, 100, keys);
-      const stats = await aria2Client.getGlobalStat();
+      const { active, waiting, stopped, stats } = await aria2Client.fetchStatusSnapshot(keys);
 
       if (isInitialFetch) {
         isInitialFetch = false;
@@ -1016,6 +1034,13 @@ export const createDownloadSlice: StateCreator<DownloadState, [], [], DownloadDa
         dl.completedLength = String(vDone + aDone);
         dl.downloadSpeed = String(vSpeed + aSpeed);
 
+        const hasConnData = dl.connections !== undefined || companionAudioList.some(d => d.connections !== undefined);
+        if (hasConnData) {
+          const vConn = parseInt(dl.connections || '0', 10) || 0;
+          const aConn = companionAudioList.reduce((sum, d) => sum + (parseInt(d.connections || '0', 10) || 0), 0);
+          dl.connections = String(vConn + aConn);
+        }
+
         if (mux.finalFilename && dl.files && dl.files.length > 0) {
           const currentPath = dl.files[0].path;
           const lastSlash = Math.max(currentPath.lastIndexOf('/'), currentPath.lastIndexOf('\\'));
@@ -1356,7 +1381,8 @@ export const createDownloadSlice: StateCreator<DownloadState, [], [], DownloadDa
       'check-certificate': 'true',
       'split': String(split),
       'max-connection-per-server': String(maxConnectionPerServer),
-      'min-split-size': minSplitSize
+      'min-split-size': minSplitSize,
+      'stream-piece-selector': 'inorder',
     };
     if (effectiveHeaders.length > 0) {
       options['header'] = effectiveHeaders;
@@ -1608,15 +1634,26 @@ export const createDownloadSlice: StateCreator<DownloadState, [], [], DownloadDa
     try {
       await aria2Client.pause(gid);
     } catch (e) {
-      console.warn('Failed to pause video download', e);
+      if (!isBenignAria2TransitionError(e)) {
+        console.warn('Failed to pause video download', e);
+      }
     }
     if (mux) {
-      for (const aGid of getMuxAudioGids(mux)) {
-        if (aGid === gid) continue;
-        try {
-          await aria2Client.pause(aGid);
-        } catch (e) {
-          console.warn('Failed to pause companion audio download', e);
+      const companionAudioGids = getMuxAudioGids(mux).filter(aGid => aGid !== gid);
+      if (companionAudioGids.length > 0) {
+        const metaStore = await getMetaStore();
+        const completedDownloads = get().completed || [];
+        for (const aGid of companionAudioGids) {
+          if (await isCompanionAudioAlreadyFinished(aGid, completedDownloads, metaStore)) {
+            continue;
+          }
+          try {
+            await aria2Client.pause(aGid);
+          } catch (e) {
+            if (!isBenignAria2TransitionError(e)) {
+              console.warn('Failed to pause companion audio download', e);
+            }
+          }
         }
       }
     }
@@ -1631,16 +1668,27 @@ export const createDownloadSlice: StateCreator<DownloadState, [], [], DownloadDa
     try {
       await aria2Client.unpause(gid);
     } catch (e) {
-      console.warn('Failed to unpause video download', e);
+      if (!isBenignAria2TransitionError(e)) {
+        console.warn('Failed to unpause video download', e);
+      }
     }
     if (mux) {
-      for (const aGid of getMuxAudioGids(mux)) {
-        if (aGid === gid) continue;
-        await rebindStaleProxyUri(aGid, knownDownloads.find(d => d.gid === aGid));
-        try {
-          await aria2Client.unpause(aGid);
-        } catch (e) {
-          console.warn('Failed to unpause companion audio download', e);
+      const companionAudioGids = getMuxAudioGids(mux).filter(aGid => aGid !== gid);
+      if (companionAudioGids.length > 0) {
+        const metaStore = await getMetaStore();
+        const completedDownloads = get().completed || [];
+        for (const aGid of companionAudioGids) {
+          if (await isCompanionAudioAlreadyFinished(aGid, completedDownloads, metaStore)) {
+            continue;
+          }
+          await rebindStaleProxyUri(aGid, knownDownloads.find(d => d.gid === aGid));
+          try {
+            await aria2Client.unpause(aGid);
+          } catch (e) {
+            if (!isBenignAria2TransitionError(e)) {
+              console.warn('Failed to unpause companion audio download', e);
+            }
+          }
         }
       }
     }
@@ -1654,7 +1702,9 @@ export const createDownloadSlice: StateCreator<DownloadState, [], [], DownloadDa
     try {
       await aria2Client.remove(gid);
     } catch (e) {
-      console.warn('Failed to remove video download', e);
+      if (!isBenignAria2TransitionError(e)) {
+        console.warn('Failed to remove video download', e);
+      }
     }
     const companionAudioGids = mux ? getMuxAudioGids(mux).filter(aGid => aGid !== gid) : [];
     if (companionAudioGids.length > 0) {
@@ -1673,12 +1723,16 @@ export const createDownloadSlice: StateCreator<DownloadState, [], [], DownloadDa
         try {
           await aria2Client.remove(aGid);
         } catch (e) {
-          console.warn('Failed to remove companion audio download', e);
+          if (!isBenignAria2TransitionError(e)) {
+            console.warn('Failed to remove companion audio download', e);
+          }
         }
         try {
           await aria2Client.removeDownloadResult(aGid);
         } catch (e) {
-          console.warn('Failed to remove companion audio download result', e);
+          if (!isBenignAria2TransitionError(e)) {
+            console.warn('Failed to remove companion audio download result', e);
+          }
         }
 
         const aDl = allDownloads.find(d => d.gid === aGid);

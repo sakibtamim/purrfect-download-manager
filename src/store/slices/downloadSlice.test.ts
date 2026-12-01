@@ -171,6 +171,7 @@ describe('downloadSlice metadata tracking', () => {
     expect(capturedOptions?.['split']).toBe('32');
     expect(capturedOptions?.['max-connection-per-server']).toBe('16');
     expect(capturedOptions?.['min-split-size']).toBe('1M');
+    expect(capturedOptions?.['stream-piece-selector']).toBe('inorder');
   });
 
   it('dynamically allocates 32 splits for YouTube streams', async () => {
@@ -199,6 +200,7 @@ describe('downloadSlice metadata tracking', () => {
     expect(capturedOptions?.['split']).toBe('32');
     expect(capturedOptions?.['max-connection-per-server']).toBe('16');
     expect(capturedOptions?.['min-split-size']).toBe('1M');
+    expect(capturedOptions?.['stream-piece-selector']).toBe('inorder');
     expect((capturedOptions?.['header'] as string[])?.some(h => h.startsWith('User-Agent:'))).toBe(true);
   });
 
@@ -228,6 +230,7 @@ describe('downloadSlice metadata tracking', () => {
     );
     expect(capturedOptions?.['split']).toBe('32');
     expect(capturedOptions?.['max-connection-per-server']).toBe('16');
+    expect(capturedOptions?.['stream-piece-selector']).toBe('inorder');
 
     // Huge file (> 500MB) -> 32 connections
     await useTestStore.getState().addDownload(
@@ -242,6 +245,7 @@ describe('downloadSlice metadata tracking', () => {
     );
     expect(capturedOptions?.['split']).toBe('32');
     expect(capturedOptions?.['max-connection-per-server']).toBe('16');
+    expect(capturedOptions?.['stream-piece-selector']).toBe('inorder');
   });
 
   it('logs warning when attempting to add HLS manifest (.m3u8)', async () => {
@@ -3375,5 +3379,220 @@ describe('multi-audio stream muxing, language metadata, and lifecycle', () => {
     expect(cancelDeletedPaths).toContain('/downloads/Cancel.audio.0.hin.m4a.aria2');
     expect(cancelDeletedPaths).toContain('/downloads/Cancel.audio.1.eng.m4a');
     expect(cancelDeletedPaths).toContain('/downloads/Cancel.audio.1.eng.m4a.aria2');
+  });
+
+  it('fetchDownloads uses fetchStatusSnapshot and aggregates connections across muxed video and companion audio GIDs', async () => {
+    const metaStore = await getMetaStore();
+    await metaStore.set('v-mux-conn', {
+      totalLength: '1000',
+      completedLength: '250',
+      dir: '/downloads',
+      companionAudioGid: 'a-mux-conn-0',
+      companionAudioTracks: [
+        { gid: 'a-mux-conn-0', language: 'hin', label: 'Hindi', isDefault: true },
+        { gid: 'a-mux-conn-1', language: 'eng', label: 'English', isDefault: false },
+      ],
+      companionGid: 'a-mux-conn-0',
+      muxFinalFilename: 'Movie.mp4',
+    });
+    await metaStore.set('a-mux-conn-0', {
+      isCompanionAudio: true,
+      companionVideoGid: 'v-mux-conn',
+      dir: '/downloads',
+    });
+    await metaStore.set('a-mux-conn-1', {
+      isCompanionAudio: true,
+      companionVideoGid: 'v-mux-conn',
+      dir: '/downloads',
+    });
+    await metaStore.save();
+
+    const useTestStore = create<DownloadDataSlice & { pendingMuxes: PendingMux[] }>()((set, get, api) => ({
+      ...createDownloadSlice(set, get as () => DownloadState, api as unknown as StoreApi<DownloadState>),
+      pendingMuxes: [],
+    }));
+
+    const snapshotSpy = vi.spyOn(aria2Client, 'fetchStatusSnapshot').mockResolvedValue({
+      active: [
+        {
+          gid: 'v-mux-conn',
+          status: 'active',
+          totalLength: '1000',
+          completedLength: '250',
+          downloadSpeed: '5000',
+          connections: '8',
+          dir: '/downloads',
+          files: [{ path: '/downloads/Movie.video.mp4', length: '1000', completedLength: '250', uris: [] }],
+        },
+        {
+          gid: 'a-mux-conn-0',
+          status: 'active',
+          totalLength: '200',
+          completedLength: '100',
+          downloadSpeed: '1200',
+          connections: '4',
+          dir: '/downloads',
+          files: [{ path: '/downloads/Movie.audio.0.hin.m4a', length: '200', completedLength: '100', uris: [] }],
+        },
+        {
+          gid: 'a-mux-conn-1',
+          status: 'active',
+          totalLength: '300',
+          completedLength: '150',
+          downloadSpeed: '800',
+          connections: '2',
+          dir: '/downloads',
+          files: [{ path: '/downloads/Movie.audio.1.eng.m4a', length: '300', completedLength: '150', uris: [] }],
+        },
+      ],
+      waiting: [],
+      stopped: [],
+      stats: { downloadSpeed: '7000', numActive: '3', numWaiting: '0', numStopped: '0' },
+    });
+
+    await useTestStore.getState().fetchDownloads();
+
+    expect(snapshotSpy).toHaveBeenCalledTimes(1);
+    const activeList = useTestStore.getState().active;
+    expect(activeList).toHaveLength(1);
+    expect(activeList[0].gid).toBe('v-mux-conn');
+    expect(activeList[0].totalLength).toBe('1500');
+    expect(activeList[0].completedLength).toBe('500');
+    expect(activeList[0].downloadSpeed).toBe('7000');
+    expect(activeList[0].connections).toBe('14');
+    expect(useTestStore.getState().globalSpeed).toBe('7000');
+  });
+
+  it('skips pause/unpause on already-finished companion audio and suppresses benign transition warnings', async () => {
+    const metaStore = await getMetaStore();
+    await metaStore.set('vid-active', {
+      totalLength: '1000',
+      completedLength: '200',
+      dir: '/downloads',
+      companionAudioGid: 'aud-done',
+      muxFinalFilename: 'Movie.mp4',
+    });
+    await metaStore.set('aud-done', {
+      isCompanionAudio: true,
+      companionVideoGid: 'vid-active',
+      status: 'complete',
+      totalLength: '300',
+      completedLength: '300',
+      dir: '/downloads',
+    });
+    await metaStore.save();
+
+    let vidStatus: 'active' | 'paused' = 'active';
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const pauseSpy = vi.spyOn(aria2Client, 'pause').mockImplementation(async (g: string) => {
+      if (g === 'vid-active') vidStatus = 'paused';
+      return 'ok';
+    });
+    const unpauseSpy = vi.spyOn(aria2Client, 'unpause').mockImplementation(async (g: string) => {
+      if (g === 'vid-active') vidStatus = 'active';
+      return 'ok';
+    });
+    const changeUriSpy = vi.spyOn(aria2Client, 'changeUri').mockResolvedValue([1, 1]);
+    vi.spyOn(aria2Client, 'fetchStatusSnapshot').mockImplementation(async () => ({
+      active: vidStatus === 'active' ? [{
+        gid: 'vid-active',
+        status: 'active',
+        totalLength: '1000',
+        completedLength: '200',
+        downloadSpeed: '500',
+        dir: '/downloads',
+        files: [{ path: '/downloads/Movie.video.mp4', length: '1000', completedLength: '200', uris: [] }],
+      }] : [],
+      waiting: vidStatus === 'paused' ? [{
+        gid: 'vid-active',
+        status: 'paused',
+        totalLength: '1000',
+        completedLength: '200',
+        downloadSpeed: '0',
+        dir: '/downloads',
+        files: [{ path: '/downloads/Movie.video.mp4', length: '1000', completedLength: '200', uris: [] }],
+      }] : [],
+      stopped: [{
+        gid: 'aud-done',
+        status: 'complete',
+        totalLength: '300',
+        completedLength: '300',
+        downloadSpeed: '0',
+        dir: '/downloads',
+        files: [{ path: '/downloads/Movie.audio.m4a', length: '300', completedLength: '300', uris: [] }],
+      }],
+      stats: { downloadSpeed: vidStatus === 'active' ? '500' : '0', numActive: vidStatus === 'active' ? '1' : '0', numWaiting: vidStatus === 'paused' ? '1' : '0', numStopped: '1' },
+    }));
+
+    const useTestStore = create<DownloadDataSlice & { pendingMuxes: PendingMux[] }>()((set, get, api) => ({
+      ...createDownloadSlice(set, get as () => DownloadState, api as unknown as StoreApi<DownloadState>),
+      pendingMuxes: [
+        {
+          videoGid: 'vid-active',
+          audioGid: 'aud-done',
+          finalFilename: 'Movie.mp4',
+          status: 'waiting',
+        },
+      ],
+    }));
+
+    // 1. Companion audio is complete in metaStore -> pauseDownload pauses video, skips audioGid, and updates store state
+    await useTestStore.getState().pauseDownload('vid-active');
+    expect(useTestStore.getState().active.map(d => ({ gid: d.gid, status: d.status }))).toEqual([
+      { gid: 'vid-active', status: 'paused' },
+    ]);
+    expect(useTestStore.getState().completed).toHaveLength(0);
+    expect((await metaStore.get<CachedMeta>('aud-done'))?.status).toBe('complete');
+    expect(pauseSpy).toHaveBeenCalledTimes(1);
+    expect(pauseSpy).toHaveBeenCalledWith('vid-active');
+    expect(warnSpy).not.toHaveBeenCalled();
+
+    // 2. Companion audio is complete in metaStore -> resumeDownload unpauses video, skips unpause(audioGid) & rebindStaleProxyUri
+    await useTestStore.getState().resumeDownload('vid-active');
+    expect(useTestStore.getState().active.map(d => ({ gid: d.gid, status: d.status }))).toEqual([
+      { gid: 'vid-active', status: 'active' },
+    ]);
+    expect(useTestStore.getState().pendingMuxes[0]?.videoGid).toBe('vid-active');
+    expect(unpauseSpy).toHaveBeenCalledTimes(1);
+    expect(unpauseSpy).toHaveBeenCalledWith('vid-active');
+    expect(changeUriSpy).not.toHaveBeenCalled();
+    expect(warnSpy).not.toHaveBeenCalled();
+
+    // 3. Sub-second race where companion audio is not yet marked complete in metaStore,
+    //    and aria2Client.pause(aud-race) rejects with benign transition error -> no console.warn
+    useTestStore.setState({
+      pendingMuxes: [
+        {
+          videoGid: 'vid-race',
+          audioGid: 'aud-race',
+          finalFilename: 'Race.mp4',
+          status: 'waiting',
+        },
+      ],
+    });
+    pauseSpy.mockClear();
+    pauseSpy.mockImplementation(async (g: string) => {
+      if (g === 'aud-race') {
+        throw new Error('Aria2 RPC Error: GID#aud-race cannot be paused now');
+      }
+      return g;
+    });
+
+    await useTestStore.getState().pauseDownload('vid-race');
+    expect(useTestStore.getState().pendingMuxes[0]?.videoGid).toBe('vid-race');
+    expect(pauseSpy).toHaveBeenCalledWith('vid-race');
+    expect(pauseSpy).toHaveBeenCalledWith('aud-race');
+    expect(warnSpy).not.toHaveBeenCalled();
+
+    // 4. Unexpected errors (e.g. ECONNREFUSED) still log console.warn
+    pauseSpy.mockImplementation(async (g: string) => {
+      if (g === 'aud-race') {
+        throw new Error('ECONNREFUSED');
+      }
+      return g;
+    });
+
+    await useTestStore.getState().pauseDownload('vid-race');
+    expect(warnSpy).toHaveBeenCalledWith('Failed to pause companion audio download', expect.any(Error));
   });
 });

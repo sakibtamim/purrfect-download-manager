@@ -24,7 +24,6 @@ export function DownloadTable({ downloads }: DownloadTableProps) {
   const pauseDownload = useAppStore((state) => state.pauseDownload);
   const resumeDownload = useAppStore((state) => state.resumeDownload);
   const cancelDownload = useAppStore((state) => state.cancelDownload);
-  const addDownload = useAppStore((state) => state.addDownload);
   const deleteDownload = useAppStore((state) => state.deleteDownload);
   const redownload = useAppStore((state) => state.redownload);
 
@@ -351,11 +350,7 @@ export function DownloadTable({ downloads }: DownloadTableProps) {
                           title="Retry"
                           aria-label="Retry download"
                           onClick={() => {
-                            const uri = download.files[0]?.uris[0]?.uri;
-                            if (uri) {
-                              addDownload(uri);
-                              cancelDownload(download.gid);
-                            }
+                            void redownload(download.gid);
                           }}
                         >
                           <RefreshCw className="h-3 w-3" />

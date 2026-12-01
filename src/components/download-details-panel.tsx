@@ -24,9 +24,37 @@ import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, DialogFooter } from "@/components/ui/dialog";
 import { invoke } from "@tauri-apps/api/core";
-import { formatSpeed, decodeFilename } from "@/lib/utils";
+import { formatSpeed, decodeFilename, type SpeedUnit } from "@/lib/utils";
 
 const RANGE_PROXY_URI_RE = /^http:\/\/127\.0\.0\.1:\d+\/stream\//;
+
+export function resolveActiveTransferDisplay(
+  speed: number,
+  completedLength: number,
+  connections: number,
+  speedUnit: SpeedUnit
+): { primary: string; secondary: string } {
+  if (speed > 0) {
+    const activeConn = connections || 1;
+    return {
+      primary: formatSpeed(speed, speedUnit),
+      secondary: `• ${activeConn} split connection${activeConn > 1 ? 's' : ''}`,
+    };
+  }
+  if (completedLength > 0) {
+    return {
+      primary: 'Buffering / Flushing disk...',
+      secondary:
+        connections > 0
+          ? `• ${connections} active socket${connections > 1 ? 's' : ''} • Waiting on I/O`
+          : '• Waiting on disk/network I/O',
+    };
+  }
+  return {
+    primary: 'Connecting...',
+    secondary: connections > 0 ? '• Negotiating stream...' : '',
+  };
+}
 
 export function resolveConnectionEndpoint(
   uri: string,
@@ -232,7 +260,14 @@ function DownloadDetailsPanelContent({ selectedDownloadId }: { selectedDownloadI
   };
 
   const isMuxing = (download.status as string) === 'muxing';
-  const speed = parseInt(download.downloadSpeed, 10);
+  const speed = parseInt(download.downloadSpeed, 10) || 0;
+  const connectionsCount = parseInt(download.connections || "0", 10) || 0;
+  const activeTransferDisplay = resolveActiveTransferDisplay(
+    speed,
+    completedLength,
+    connectionsCount,
+    speedUnit
+  );
   const progress = isMuxing ? (download.muxProgress ?? 0) : (totalLength > 0 ? (completedLength / totalLength) * 100 : 0);
 
   const getETA = () => {
@@ -377,7 +412,7 @@ function DownloadDetailsPanelContent({ selectedDownloadId }: { selectedDownloadI
                   : 'font-medium text-muted-foreground hover:text-foreground'
               }`}
             >
-              Sockets & Streams ({download.connections || "1"})
+              Sockets & Streams ({download.connections || "0"})
             </button>
           )}
         </div>
@@ -443,19 +478,19 @@ function DownloadDetailsPanelContent({ selectedDownloadId }: { selectedDownloadI
               <div className="flex items-center justify-between text-xs">
                 <div className="flex items-center gap-2">
                   <span className="font-mono font-bold text-sm text-foreground">
-                    {download.status === 'active' 
-                      ? (speed > 0 ? formatSpeed(speed, speedUnit) : 'Connecting...') 
+                    {download.status === 'active'
+                      ? activeTransferDisplay.primary
                       : download.status === 'muxing'
                       ? 'Merging...'
-                      : download.status === 'complete' 
-                      ? 'Finished' 
-                      : download.status === 'paused' 
-                      ? 'Paused' 
+                      : download.status === 'complete'
+                      ? 'Finished'
+                      : download.status === 'paused'
+                      ? 'Paused'
                       : 'Stopped'}
                   </span>
                   <span className="text-[10px] text-muted-foreground font-mono">
-                    {download.status === 'active' && speed > 0
-                      ? `• ${download.connections || 1} split connection${parseInt(download.connections || "1", 10) > 1 ? 's' : ''}`
+                    {download.status === 'active'
+                      ? activeTransferDisplay.secondary
                       : download.status === 'muxing'
                       ? '• Merging audio & video'
                       : download.status === 'complete'
@@ -658,7 +693,7 @@ function DownloadDetailsPanelContent({ selectedDownloadId }: { selectedDownloadI
                 <div className="bg-background border border-border rounded-lg px-3 py-1.5 flex items-center gap-2">
                   <span className="text-xs text-muted-foreground uppercase font-semibold">Connections:</span>
                   <Badge variant="secondary" className="font-mono text-xs">
-                    {numConn > 1 ? `${connCount} Parallel Streams (Split)` : `${connCount} Active Stream`}
+                    {numConn > 1 ? `${connCount} Parallel Streams (Split)` : numConn === 1 ? '1 Active Stream' : '0 Active Streams'}
                   </Badge>
                 </div>
                 <div className="bg-background border border-border rounded-lg px-3 py-1.5 flex items-center gap-2">

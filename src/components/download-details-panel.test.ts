@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { resolveConnectionEndpoint } from './download-details-panel';
+import { resolveConnectionEndpoint, resolveActiveTransferDisplay } from './download-details-panel';
 
 describe('resolveConnectionEndpoint', () => {
   it('maps local range proxy URI to upstream CDN host from downloadUrl', () => {
@@ -65,6 +65,54 @@ describe('resolveConnectionEndpoint', () => {
       protocol: 'HTTP',
       port: 'Unknown',
       viaProxy: false,
+    });
+  });
+});
+
+describe('resolveActiveTransferDisplay', () => {
+  it('formats live speed and singular/plural split connection count when speed > 0', () => {
+    expect(resolveActiveTransferDisplay(1024 * 1024 * 5, 1024, 8, 'MBps')).toEqual({
+      primary: '5 MB/s',
+      secondary: '• 8 split connections',
+    });
+
+    expect(resolveActiveTransferDisplay(125_000, 500, 1, 'Mbps')).toEqual({
+      primary: '1 Mbps',
+      secondary: '• 1 split connection',
+    });
+
+    expect(resolveActiveTransferDisplay(1024, 0, 0, 'MBps')).toEqual({
+      primary: '1 KB/s',
+      secondary: '• 1 split connection',
+    });
+  });
+
+  it('shows Buffering / Flushing disk... when speed === 0 and completedLength > 0', () => {
+    expect(resolveActiveTransferDisplay(0, 1024 * 1024, 16, 'MBps')).toEqual({
+      primary: 'Buffering / Flushing disk...',
+      secondary: '• 16 active sockets • Waiting on I/O',
+    });
+
+    expect(resolveActiveTransferDisplay(0, 512, 1, 'MBps')).toEqual({
+      primary: 'Buffering / Flushing disk...',
+      secondary: '• 1 active socket • Waiting on I/O',
+    });
+
+    expect(resolveActiveTransferDisplay(0, 512, 0, 'MBps')).toEqual({
+      primary: 'Buffering / Flushing disk...',
+      secondary: '• Waiting on disk/network I/O',
+    });
+  });
+
+  it('shows Connecting... only when speed === 0 and completedLength === 0', () => {
+    expect(resolveActiveTransferDisplay(0, 0, 4, 'MBps')).toEqual({
+      primary: 'Connecting...',
+      secondary: '• Negotiating stream...',
+    });
+
+    expect(resolveActiveTransferDisplay(0, 0, 0, 'MBps')).toEqual({
+      primary: 'Connecting...',
+      secondary: '',
     });
   });
 });

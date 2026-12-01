@@ -21,7 +21,6 @@ export function DownloadCard({ download }: { download: Aria2Download }) {
   const pauseDownload = useAppStore((state) => state.pauseDownload);
   const resumeDownload = useAppStore((state) => state.resumeDownload);
   const cancelDownload = useAppStore((state) => state.cancelDownload);
-  const addDownload = useAppStore((state) => state.addDownload);
   const deleteDownload = useAppStore((state) => state.deleteDownload);
   const redownload = useAppStore((state) => state.redownload);
 
@@ -262,11 +261,7 @@ export function DownloadCard({ download }: { download: Aria2Download }) {
                   aria-label="Retry download"
                   onClick={(e) => {
                     e.stopPropagation();
-                    const uri = download.files[0]?.uris[0]?.uri;
-                    if (uri) {
-                      addDownload(uri);
-                      cancelDownload(download.gid); // Removes the failed record
-                    }
+                    void redownload(download.gid);
                   }}
                 >
                   <RefreshCw className="h-3.5 w-3.5" />

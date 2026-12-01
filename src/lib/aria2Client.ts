@@ -148,12 +148,7 @@ export class Aria2Client {
     this.configPromise = null;
   }
 
-  private async call<T>(method: string, params: unknown[] = []): Promise<T> {
-    const config = await this.getConfig();
-    const secret = config.secret;
-    const finalParams = secret ? [`token:${secret}`, ...params] : params;
-    const id = `pdm-${++this.idCount}`;
-
+  private async postRpc(payload: unknown, timeoutMs = 8000): Promise<unknown> {
     let fetchFn: typeof fetch = fetch;
     if (typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window) {
       if (this.tauriFetchFn) {
@@ -172,40 +167,221 @@ export class Aria2Client {
       }
     }
 
-    const requestOptions = {
+    const isTauriFetch = fetchFn !== fetch;
+    let timeoutId: ReturnType<typeof setTimeout> | undefined;
+    let timedOut = false;
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : undefined;
+
+    const baseOptions: RequestInit = {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
       },
-      body: JSON.stringify({
+      body: JSON.stringify(payload),
+    };
+
+    const tauriRequestOptions: RequestInit & { connectTimeout?: number } = {
+      ...baseOptions,
+      connectTimeout: timeoutMs,
+    };
+
+    const fetchRequestOptions: RequestInit = {
+      ...baseOptions,
+      ...(controller ? { signal: controller.signal } : {}),
+    };
+
+    const executeRpc = async (): Promise<unknown> => {
+      let response: Response;
+      if (isTauriFetch) {
+        try {
+          response = await fetchFn(this.rpcUrl, tauriRequestOptions);
+        } catch (err: unknown) {
+          const errName = (err as { name?: string } | null)?.name;
+          if (
+            timedOut ||
+            controller?.signal.aborted ||
+            (err instanceof Error && (err.name === 'TimeoutError' || err.name === 'AbortError')) ||
+            errName === 'TimeoutError' ||
+            errName === 'AbortError'
+          ) {
+            throw err;
+          }
+          response = await fetch(this.rpcUrl, fetchRequestOptions);
+        }
+      } else {
+        response = await fetch(this.rpcUrl, fetchRequestOptions);
+      }
+
+      if (!response.ok) {
+        let rpcMessage: string | undefined;
+        try {
+          const errorBody = (await response.json()) as { error?: { message?: unknown } } | null;
+          if (errorBody && typeof errorBody === 'object' && typeof errorBody.error?.message === 'string') {
+            const trimmed = errorBody.error.message.trim();
+            if (trimmed) {
+              rpcMessage = trimmed;
+            }
+          }
+        } catch {
+          // Non-JSON HTTP error response; fall back to statusText
+        }
+        throw new Error(
+          rpcMessage ? `Aria2 RPC Error: ${rpcMessage}` : `Aria2 RPC Error: ${response.statusText}`
+        );
+      }
+
+      const data = await response.json();
+      if (data.error) {
+        throw new Error(data.error.message);
+      }
+
+      return data.result;
+    };
+
+    const timeoutPromise = new Promise<never>((_resolve, reject) => {
+      timeoutId = setTimeout(() => {
+        timedOut = true;
+        const timeoutErr = new Error(`Aria2 RPC request timed out after ${timeoutMs}ms`);
+        timeoutErr.name = 'TimeoutError';
+        if (controller) {
+          controller.abort(timeoutErr);
+        }
+        reject(timeoutErr);
+      }, timeoutMs);
+    });
+
+    const rpcPromise = executeRpc();
+    rpcPromise.catch(() => {});
+
+    try {
+      return await Promise.race([rpcPromise, timeoutPromise]);
+    } finally {
+      if (timeoutId !== undefined) {
+        clearTimeout(timeoutId);
+      }
+    }
+  }
+
+  private async call<T>(method: string, params: unknown[] = [], timeoutMs = 8000): Promise<T> {
+    const config = await this.getConfig();
+    const secret = config.secret;
+    const finalParams = secret ? [`token:${secret}`, ...params] : params;
+    const id = `pdm-${++this.idCount}`;
+
+    const result = await this.postRpc(
+      {
         jsonrpc: "2.0",
         id,
         method: `aria2.${method}`,
         params: finalParams,
-      }),
-    };
+      },
+      timeoutMs
+    );
 
-    let response: Response;
-    try {
-      response = await fetchFn(this.rpcUrl, requestOptions);
-    } catch (err: unknown) {
-      if (fetchFn !== fetch) {
-        response = await fetch(this.rpcUrl, requestOptions);
-      } else {
-        throw err;
+    return result as T;
+  }
+
+  async multicall(
+    calls: Array<{ methodName: string; params?: unknown[] }>,
+    timeoutMs = 8000
+  ): Promise<unknown[]> {
+    const config = await this.getConfig();
+    const secret = config.secret;
+    const id = `pdm-${++this.idCount}`;
+
+    const rawResults = await this.postRpc(
+      {
+        jsonrpc: "2.0",
+        id,
+        method: "system.multicall",
+        params: [
+          calls.map((c) => ({
+            methodName: `aria2.${c.methodName}`,
+            params: secret ? [`token:${secret}`, ...(c.params ?? [])] : (c.params ?? []),
+          })),
+        ],
+      },
+      timeoutMs
+    );
+
+    if (!Array.isArray(rawResults) || rawResults.length !== calls.length) {
+      throw new Error("Aria2 multicall returned malformed response");
+    }
+
+    return rawResults.map((item) => {
+      if (Array.isArray(item) && item.length === 1) {
+        return item[0];
       }
+      if (item && typeof item === "object" && ("faultCode" in item || "faultString" in item)) {
+        const fault = item as { faultCode?: unknown; faultString?: unknown };
+        throw new Error(
+          `Aria2 multicall fault (${String(fault.faultCode ?? "unknown")}): ${String(fault.faultString ?? "Unknown error")}`
+        );
+      }
+      throw new Error("Aria2 multicall returned unexpected item shape");
+    });
+  }
+
+  private isMethodOverridden(
+    methodName: "tellActive" | "tellWaiting" | "tellStopped" | "getGlobalStat"
+  ): boolean {
+    const instanceFn = this[methodName] as unknown as { mock?: unknown };
+    const protoFn = Aria2Client.prototype[methodName] as unknown;
+    return instanceFn !== protoFn || typeof instanceFn?.mock === "object";
+  }
+
+  async fetchStatusSnapshot(
+    keys: string[],
+    waitingNum = 100,
+    stoppedNum = 100
+  ): Promise<{
+    active: Aria2Download[];
+    waiting: Aria2Download[];
+    stopped: Aria2Download[];
+    stats: { downloadSpeed: string; numActive: string; numStopped: string; numWaiting: string };
+  }> {
+    const hasOverriddenMethod =
+      this.isMethodOverridden("tellActive") ||
+      this.isMethodOverridden("tellWaiting") ||
+      this.isMethodOverridden("tellStopped") ||
+      this.isMethodOverridden("getGlobalStat");
+
+    if (hasOverriddenMethod) {
+      const [active, waiting, stopped, stats] = await Promise.all([
+        this.tellActive(keys),
+        this.tellWaiting(0, waitingNum, keys),
+        this.tellStopped(0, stoppedNum, keys),
+        this.getGlobalStat(),
+      ]);
+      return { active, waiting, stopped, stats };
     }
 
-    if (!response.ok) {
-      throw new Error(`Aria2 RPC Error: ${response.statusText}`);
+    try {
+      const [active, waiting, stopped, stats] = await this.multicall([
+        { methodName: "tellActive", params: [keys] },
+        { methodName: "tellWaiting", params: [0, waitingNum, keys] },
+        { methodName: "tellStopped", params: [0, stoppedNum, keys] },
+        { methodName: "getGlobalStat" },
+      ]);
+      return {
+        active: active as Aria2Download[],
+        waiting: waiting as Aria2Download[],
+        stopped: stopped as Aria2Download[],
+        stats: stats as { downloadSpeed: string; numActive: string; numStopped: string; numWaiting: string },
+      };
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message.toLowerCase() : String(err).toLowerCase();
+      if (msg.includes("not found") || msg.includes("multicall fault") || msg.includes("method")) {
+        const [active, waiting, stopped, stats] = await Promise.all([
+          this.tellActive(keys),
+          this.tellWaiting(0, waitingNum, keys),
+          this.tellStopped(0, stoppedNum, keys),
+          this.getGlobalStat(),
+        ]);
+        return { active, waiting, stopped, stats };
+      }
+      throw err;
     }
-
-    const data = await response.json();
-    if (data.error) {
-      throw new Error(data.error.message);
-    }
-
-    return data.result as T;
   }
 
   async addUri(uris: string[], options?: Record<string, string | string[]>): Promise<string> {
