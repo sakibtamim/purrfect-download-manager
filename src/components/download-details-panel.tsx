@@ -26,6 +26,48 @@ import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, Di
 import { invoke } from "@tauri-apps/api/core";
 import { formatSpeed, decodeFilename } from "@/lib/utils";
 
+const RANGE_PROXY_URI_RE = /^http:\/\/127\.0\.0\.1:\d+\/stream\//;
+
+export function resolveConnectionEndpoint(
+  uri: string,
+  metadata?: { sourceUrl?: string; downloadUrl?: string }
+): { host: string; protocol: string; port: string; viaProxy: boolean } {
+  if (RANGE_PROXY_URI_RE.test(uri)) {
+    const candidates = [metadata?.downloadUrl, metadata?.sourceUrl];
+    for (const candidate of candidates) {
+      if (!candidate || RANGE_PROXY_URI_RE.test(candidate)) continue;
+      try {
+        const parsed = new URL(candidate);
+        if (parsed.hostname) {
+          return {
+            host: parsed.hostname,
+            protocol: parsed.protocol.replace(':', '').toUpperCase(),
+            port: parsed.port || (parsed.protocol === 'https:' ? '443' : '80'),
+            viaProxy: true,
+          };
+        }
+      } catch {}
+    }
+    return {
+      host: 'Local Range Proxy',
+      protocol: 'HTTPS',
+      port: '443',
+      viaProxy: true,
+    };
+  }
+
+  let host = "Unknown";
+  let port = "Unknown";
+  let protocol = "HTTP";
+  try {
+    const parsedUrl = new URL(uri);
+    host = parsedUrl.hostname;
+    protocol = parsedUrl.protocol.replace(':', '').toUpperCase();
+    port = parsedUrl.port || (parsedUrl.protocol === 'https:' ? '443' : '80');
+  } catch {}
+  return { host, protocol, port, viaProxy: false };
+}
+
 export function DownloadDetailsPanel() {
   const selectedDownloadId = useAppStore((state) => state.selectedDownloadId);
   if (!selectedDownloadId) return null;
@@ -112,7 +154,8 @@ function DownloadDetailsPanelContent({ selectedDownloadId }: { selectedDownloadI
   const metadata = downloadMetadata[download.gid];
   const sourceUrl = metadata?.sourceUrl;
   const rawUrl = download.files[0]?.uris[0]?.uri || "Unknown URL";
-  const displayUrl = sourceUrl || rawUrl;
+  const safeRawUrl = RANGE_PROXY_URI_RE.test(rawUrl) ? undefined : rawUrl;
+  const displayUrl = sourceUrl || metadata?.downloadUrl || safeRawUrl || "Unknown URL";
 
   const handleCopyUrl = () => {
     if (displayUrl) {
@@ -638,23 +681,24 @@ function DownloadDetailsPanelContent({ selectedDownloadId }: { selectedDownloadI
                   </thead>
                   <tbody className="divide-y divide-border">
                     {numConn > 0 && uris.length > 0 ? (() => {
-                      const hostMap = new Map<string, { host: string; port: string; protocol: string; count: number }>();
+                      const hostMap = new Map<string, { host: string; port: string; protocol: string; viaProxy: boolean; count: number }>();
                       uris.forEach(u => {
-                        let host = "Unknown";
-                        let port = "Unknown";
-                        let protocol = "HTTP";
-                        try {
-                          const parsedUrl = new URL(u.uri);
-                          host = parsedUrl.hostname;
-                          protocol = parsedUrl.protocol.replace(':', '').toUpperCase();
-                          port = parsedUrl.port || (parsedUrl.protocol === 'https:' ? '443' : '80');
-                        } catch {}
-                        const key = `${host}:${port}`;
+                        const ep = resolveConnectionEndpoint(u.uri, metadata);
+                        const key = `${ep.host}:${ep.port}`;
                         const existing = hostMap.get(key);
                         if (existing) {
                           existing.count++;
+                          if (ep.viaProxy) {
+                            existing.viaProxy = true;
+                          }
                         } else {
-                          hostMap.set(key, { host, port, protocol, count: 1 });
+                          hostMap.set(key, {
+                            host: ep.host,
+                            port: ep.port,
+                            protocol: ep.protocol,
+                            viaProxy: ep.viaProxy,
+                            count: 1,
+                          });
                         }
                       });
                       const uniqueHosts = Array.from(hostMap.values());
@@ -664,8 +708,18 @@ function DownloadDetailsPanelContent({ selectedDownloadId }: { selectedDownloadI
                           : Math.max(1, Math.round((h.count / uris.length) * numConn));
                         return (
                           <tr key={i} className="hover:bg-muted/30 transition-colors">
-                            <td className="px-4 py-2 text-foreground font-mono text-xs truncate max-w-[240px]" title={h.host}>
-                              {h.host}
+                            <td className="px-4 py-2 text-foreground font-mono text-xs max-w-[280px]" title={h.host}>
+                              <div className="flex items-center gap-1.5 min-w-0">
+                                <span className="truncate">{h.host}</span>
+                                {h.viaProxy && (
+                                  <Badge
+                                    variant="outline"
+                                    className="shrink-0 bg-blue-500/10 text-blue-500 border-blue-500/20 text-[10px] py-0 font-sans font-normal"
+                                  >
+                                    Range Turbo
+                                  </Badge>
+                                )}
+                              </div>
                             </td>
                             <td className="px-4 py-2 text-foreground text-xs font-mono">
                               {h.protocol} / {h.port}

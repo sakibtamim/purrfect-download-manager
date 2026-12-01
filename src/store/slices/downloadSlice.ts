@@ -148,7 +148,7 @@ export interface DownloadDataSlice {
   failed: Aria2Download[];
   globalSpeed: string;
   stagedDownload: StagedDownload | null;
-  downloadMetadata: Record<string, { sourceUrl?: string; title?: string }>;
+  downloadMetadata: Record<string, { sourceUrl?: string; title?: string; downloadUrl?: string }>;
   engineStatus: EngineStatus;
   engineError: string | null;
 
@@ -269,7 +269,7 @@ export const createDownloadSlice: StateCreator<DownloadState, [], [], DownloadDa
       const metaStore = await getMetaStore();
       const allDownloads = [...combinedActive, ...completed, ...failed];
       let hasChanges = false;
-      const metadataUpdates: Record<string, { sourceUrl?: string; title?: string }> = { ...get().downloadMetadata };
+      const metadataUpdates: Record<string, { sourceUrl?: string; title?: string; downloadUrl?: string }> = { ...get().downloadMetadata };
 
       for (const dl of allDownloads) {
         const total = parseInt(dl.totalLength, 10);
@@ -356,11 +356,20 @@ export const createDownloadSlice: StateCreator<DownloadState, [], [], DownloadDa
           dl.files = dl.files.map(f => ({ ...f, path: targetPath }));
         }
 
-        if (cached.sourceUrl || cached.title) {
+        const safeDownloadUrl = cached.downloadUrl && !LOOPBACK_RANGE_PROXY_RE.test(cached.downloadUrl)
+          ? cached.downloadUrl
+          : undefined;
+        if (cached.sourceUrl || cached.title || safeDownloadUrl) {
           if (!metadataUpdates[dl.gid]) {
             metadataUpdates[dl.gid] = {
               sourceUrl: cached.sourceUrl,
-              title: cached.title
+              title: cached.title,
+              ...(safeDownloadUrl ? { downloadUrl: safeDownloadUrl } : {}),
+            };
+          } else if (safeDownloadUrl && !metadataUpdates[dl.gid].downloadUrl) {
+            metadataUpdates[dl.gid] = {
+              ...metadataUpdates[dl.gid],
+              downloadUrl: safeDownloadUrl,
             };
           }
         }
@@ -967,9 +976,13 @@ export const createDownloadSlice: StateCreator<DownloadState, [], [], DownloadDa
                   filteredCompleted.push(rehydratedDl);
                 }
 
+                const safeCompletedDownloadUrl = cached.downloadUrl && !LOOPBACK_RANGE_PROXY_RE.test(cached.downloadUrl)
+                  ? cached.downloadUrl
+                  : undefined;
                 metadataUpdates[key] = {
                   sourceUrl: cached.sourceUrl,
                   title: cached.title,
+                  ...(safeCompletedDownloadUrl ? { downloadUrl: safeCompletedDownloadUrl } : {}),
                 };
               } else if (cached.status === 'removed' || cached.status === 'error') {
                 // Decision 2 - Option A: Retain cancelled & failed downloads in the Failed tab across restarts
@@ -996,10 +1009,14 @@ export const createDownloadSlice: StateCreator<DownloadState, [], [], DownloadDa
                   filteredFailed.push(rehydratedFailed);
                 }
 
-                if (cached.sourceUrl || cached.title) {
+                const safeFailedDownloadUrl = cached.downloadUrl && !LOOPBACK_RANGE_PROXY_RE.test(cached.downloadUrl)
+                  ? cached.downloadUrl
+                  : undefined;
+                if (cached.sourceUrl || cached.title || safeFailedDownloadUrl) {
                   metadataUpdates[key] = {
                     sourceUrl: cached.sourceUrl,
                     title: cached.title,
+                    ...(safeFailedDownloadUrl ? { downloadUrl: safeFailedDownloadUrl } : {}),
                   };
                 }
               }
@@ -1183,10 +1200,20 @@ export const createDownloadSlice: StateCreator<DownloadState, [], [], DownloadDa
       const videoGid = await aria2Client.addUri([proxiedVideoUrl], { ...options, out: videoFilename });
       const audioGid = await aria2Client.addUri([proxiedAudioUrl], { ...options, out: audioFilename });
 
-      const metaUpdates: Record<string, { sourceUrl?: string; title?: string }> = {};
+      const metaUpdates: Record<string, { sourceUrl?: string; title?: string; downloadUrl?: string }> = {};
+      const safeVideoDownloadUrl = url && !LOOPBACK_RANGE_PROXY_RE.test(url) ? url : undefined;
+      const safeAudioDownloadUrl = audioUrl && !LOOPBACK_RANGE_PROXY_RE.test(audioUrl) ? audioUrl : undefined;
       if (sourceUrl || sanitizedFilename) { // agyis: no-mutant
-        metaUpdates[videoGid] = { sourceUrl, title: sanitizedFilename };
-        metaUpdates[audioGid] = { sourceUrl, title: sanitizedFilename };
+        metaUpdates[videoGid] = {
+          sourceUrl,
+          title: sanitizedFilename,
+          ...(safeVideoDownloadUrl ? { downloadUrl: safeVideoDownloadUrl } : {}),
+        };
+        metaUpdates[audioGid] = {
+          sourceUrl,
+          title: sanitizedFilename,
+          ...(safeAudioDownloadUrl ? { downloadUrl: safeAudioDownloadUrl } : {}),
+        };
       }
 
       set(state => ({
@@ -1287,11 +1314,16 @@ export const createDownloadSlice: StateCreator<DownloadState, [], [], DownloadDa
       const proxiedUrl = await resolveAria2DownloadUrl(url, effectiveHeaders);
       const gid = await aria2Client.addUri([proxiedUrl], options);
 
+      const safeSingleDownloadUrl = url && !LOOPBACK_RANGE_PROXY_RE.test(url) ? url : undefined;
       if (sourceUrl || finalFilename || isGooglevideoUrl(url)) {
         set(state => ({
           downloadMetadata: {
             ...state.downloadMetadata,
-            [gid]: { sourceUrl, title: finalFilename }
+            [gid]: {
+              sourceUrl,
+              title: finalFilename,
+              ...(safeSingleDownloadUrl ? { downloadUrl: safeSingleDownloadUrl } : {}),
+            }
           }
         }));
         try {
