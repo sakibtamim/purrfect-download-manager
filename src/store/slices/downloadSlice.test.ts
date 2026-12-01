@@ -9,6 +9,8 @@ import { UserAttentionType } from '@tauri-apps/api/window';
 import { invoke } from '@tauri-apps/api/core';
 import { Command } from '@tauri-apps/plugin-shell';
 import { EventEmitter } from 'events';
+import fs from 'fs';
+import path from 'path';
 
 vi.mock('@tauri-apps/api/core', () => ({
   invoke: vi.fn().mockResolvedValue(undefined),
@@ -2233,5 +2235,182 @@ describe('FFmpeg muxing with Unicode filenames and silenced stderr', () => {
     expect(useTestStore.getState().pendingMuxes).toHaveLength(0);
     const vidMeta = await metaStore.get<CachedMeta>('vid-fail-code');
     expect(vidMeta?.muxFinalFilename).toBeUndefined();
+  });
+
+  it('prevents duplicate FFmpeg spawns when concurrent fetchDownloads() calls run for the same pending mux', async () => {
+    const videoTask: Aria2Download = {
+      gid: 'vid-concurrent',
+      status: 'complete',
+      totalLength: '4000',
+      completedLength: '4000',
+      downloadSpeed: '0',
+      dir: '/downloads',
+      files: [{ path: '/downloads/concurrent.video.mp4', length: '4000', completedLength: '4000', uris: [] }],
+    };
+    const audioTask: Aria2Download = {
+      gid: 'aud-concurrent',
+      status: 'complete',
+      totalLength: '1000',
+      completedLength: '1000',
+      downloadSpeed: '0',
+      dir: '/downloads',
+      files: [{ path: '/downloads/concurrent.audio.m4a', length: '1000', completedLength: '1000', uris: [] }],
+    };
+
+    vi.spyOn(aria2Client, 'tellStopped').mockResolvedValue([videoTask, audioTask]);
+
+    const metaStore = await getMetaStore();
+    await metaStore.set('vid-concurrent', {
+      status: 'complete',
+      totalLength: '4000',
+      completedLength: '4000',
+      path: '/downloads/concurrent.video.mp4',
+      dir: '/downloads',
+      companionAudioGid: 'aud-concurrent',
+      muxFinalFilename: 'concurrent.mp4',
+      addedAt: Date.now(),
+    });
+    await metaStore.set('aud-concurrent', {
+      status: 'complete',
+      totalLength: '1000',
+      completedLength: '1000',
+      path: '/downloads/concurrent.audio.m4a',
+      dir: '/downloads',
+      companionVideoGid: 'vid-concurrent',
+      isCompanionAudio: true,
+      muxFinalFilename: 'concurrent.mp4',
+      addedAt: Date.now(),
+    });
+    await metaStore.save();
+
+    const capturedCommands: MockCommand[] = [];
+    const sidecarSpy = vi.spyOn(Command, 'sidecar').mockImplementation((prog, args) => {
+      const cmd = new MockCommand(prog, args as string[]);
+      capturedCommands.push(cmd);
+      return cmd as unknown as Command<string>;
+    });
+
+    const useTestStore = create<DownloadDataSlice & { pendingMuxes: PendingMux[] }>()((set, get, api) => ({
+      ...createDownloadSlice(set, get as () => DownloadState, api as unknown as StoreApi<DownloadState>),
+      pendingMuxes: [],
+    }));
+
+    await Promise.all([
+      useTestStore.getState().fetchDownloads(),
+      useTestStore.getState().fetchDownloads(),
+    ]);
+
+    expect(sidecarSpy).toHaveBeenCalledTimes(1);
+    expect(capturedCommands).toHaveLength(1);
+    expect(capturedCommands[0].spawn).toHaveBeenCalledTimes(1);
+    expect(useTestStore.getState().pendingMuxes[0]?.status).toBe('muxing');
+    expect(useTestStore.getState().active.some(a => a.gid === 'vid-concurrent' && a.status === 'muxing')).toBe(true);
+    expect(useTestStore.getState().completed.some(c => c.gid === 'vid-concurrent')).toBe(false);
+
+    capturedCommands[0].emit('close', { code: 0 });
+    await new Promise(r => setTimeout(r, 20));
+
+    expect(useTestStore.getState().pendingMuxes).toHaveLength(0);
+    const completed = useTestStore.getState().completed;
+    expect(completed.some(c => c.gid === 'vid-concurrent')).toBe(true);
+    expect(completed.find(c => c.gid === 'vid-concurrent')?.files[0].path).toBe('/downloads/concurrent.mp4');
+  });
+
+  it('falls back once to system-ffmpeg when Command.sidecar throws synchronously and does not retry twice on fallback failure', async () => {
+    const videoTask: Aria2Download = {
+      gid: 'vid-sync-throw',
+      status: 'complete',
+      totalLength: '4000',
+      completedLength: '4000',
+      downloadSpeed: '0',
+      dir: '/downloads',
+      files: [{ path: '/downloads/sync-throw.video.mp4', length: '4000', completedLength: '4000', uris: [] }],
+    };
+    const audioTask: Aria2Download = {
+      gid: 'aud-sync-throw',
+      status: 'complete',
+      totalLength: '1000',
+      completedLength: '1000',
+      downloadSpeed: '0',
+      dir: '/downloads',
+      files: [{ path: '/downloads/sync-throw.audio.m4a', length: '1000', completedLength: '1000', uris: [] }],
+    };
+
+    vi.spyOn(aria2Client, 'tellStopped').mockResolvedValue([videoTask, audioTask]);
+
+    const metaStore = await getMetaStore();
+    await metaStore.set('vid-sync-throw', {
+      status: 'complete',
+      totalLength: '4000',
+      completedLength: '4000',
+      path: '/downloads/sync-throw.video.mp4',
+      dir: '/downloads',
+      companionAudioGid: 'aud-sync-throw',
+      muxFinalFilename: 'sync-throw.mp4',
+      addedAt: Date.now(),
+    });
+    await metaStore.set('aud-sync-throw', {
+      status: 'complete',
+      totalLength: '1000',
+      completedLength: '1000',
+      path: '/downloads/sync-throw.audio.m4a',
+      dir: '/downloads',
+      companionVideoGid: 'vid-sync-throw',
+      isCompanionAudio: true,
+      muxFinalFilename: 'sync-throw.mp4',
+      addedAt: Date.now(),
+    });
+    await metaStore.save();
+
+    vi.spyOn(Command, 'sidecar').mockImplementation(() => {
+      throw new Error('sidecar not configured');
+    });
+
+    const createSpy = vi.spyOn(Command, 'create').mockImplementation((prog, args) => {
+      const cmd = new MockCommand(prog, args as string[]);
+      cmd.spawn = vi.fn().mockRejectedValue(new Error('system ffmpeg missing'));
+      return cmd as unknown as Command<string>;
+    });
+
+    const useTestStore = create<DownloadDataSlice & { pendingMuxes: PendingMux[] }>()((set, get, api) => ({
+      ...createDownloadSlice(set, get as () => DownloadState, api as unknown as StoreApi<DownloadState>),
+      pendingMuxes: [],
+    }));
+
+    await useTestStore.getState().fetchDownloads();
+    await new Promise(r => setTimeout(r, 20));
+
+    expect(createSpy).toHaveBeenCalledTimes(1);
+    expect(createSpy).toHaveBeenCalledWith('system-ffmpeg', expect.any(Array));
+    expect(useTestStore.getState().pendingMuxes).toHaveLength(0);
+  });
+
+  it('grants shell:allow-spawn capability for bin/pdm-ffmpeg and system-ffmpeg in Tauri capabilities', () => {
+    const capPath = path.resolve(process.cwd(), 'src-tauri/capabilities/default.json');
+    const raw = fs.readFileSync(capPath, 'utf-8');
+    const capabilities = JSON.parse(raw) as {
+      permissions: Array<string | { identifier: string; allow?: Array<Record<string, unknown>> }>;
+    };
+
+    const spawnPerm = capabilities.permissions.find(
+      (p): p is { identifier: string; allow?: Array<Record<string, unknown>> } =>
+        typeof p === 'object' && p !== null && p.identifier === 'shell:allow-spawn'
+    );
+
+    expect(spawnPerm).toBeDefined();
+    expect(spawnPerm?.allow).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          name: 'bin/pdm-ffmpeg',
+          sidecar: true,
+          args: true,
+        }),
+        expect.objectContaining({
+          name: 'system-ffmpeg',
+          cmd: 'ffmpeg',
+          args: true,
+        }),
+      ])
+    );
   });
 });

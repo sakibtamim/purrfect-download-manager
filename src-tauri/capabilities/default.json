@@ -74,6 +74,41 @@
         }
       ]
     },
+    {
+      "identifier": "shell:allow-spawn",
+      "allow": [
+        {
+          "name": "bin/pdm-yt-dlp",
+          "sidecar": true,
+          "args": true
+        },
+        {
+          "name": "bin/pdm-ffmpeg",
+          "sidecar": true,
+          "args": true
+        },
+        {
+          "name": "bin/pdm-aria2c",
+          "sidecar": true,
+          "args": true
+        },
+        {
+          "name": "system-ytdlp",
+          "cmd": "yt-dlp",
+          "args": true
+        },
+        {
+          "name": "system-ffmpeg",
+          "cmd": "ffmpeg",
+          "args": true
+        },
+        {
+          "name": "system-aria2c",
+          "cmd": "aria2c",
+          "args": true
+        }
+      ]
+    },
 
     "shell:allow-open",
     "notification:default",

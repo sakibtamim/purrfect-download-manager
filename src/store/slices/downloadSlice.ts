@@ -36,6 +36,7 @@ export interface CachedMeta {
 export const BINARY_MEDIA_EXTENSIONS = /\.(mkv|mp4|avi|mov|webm|flv|wmv|m4v|mpg|mpeg|zip|rar|7z|tar|gz|bz2|xz|exe|iso|dmg|bin|apk|msi)$/i;
 
 const mockMetaStore = new Map<string, unknown>();
+const activeMuxLocks = new Set<string>();
 let metaStoreCache: Store | null = null;
 let isInitialFetch = true;
 
@@ -59,6 +60,7 @@ export async function getMetaStore(): Promise<Store> {
 export function _resetMetaStoreForTesting() {
   metaStoreCache = null;
   mockMetaStore.clear();
+  activeMuxLocks.clear();
   isInitialFetch = false;
 }
 
@@ -314,7 +316,9 @@ export const createDownloadSlice: StateCreator<DownloadState, [], [], DownloadDa
         }
       };
 
-      const currentPendingMuxes = [...(get().pendingMuxes || [])];
+      const existingPendingMuxes = get().pendingMuxes || [];
+      const currentPendingMuxes = existingPendingMuxes.map(m => ({ ...m }));
+      const newlyDiscoveredMuxes: PendingMux[] = [];
       const companionAudioGids = new Set<string>();
 
       for (const dl of allDownloads) {
@@ -355,16 +359,47 @@ export const createDownloadSlice: StateCreator<DownloadState, [], [], DownloadDa
                  (m.videoGid === audioGid && m.audioGid === videoGid) // agyis: no-mutant
           );
           if (!alreadyTracked) {
-            currentPendingMuxes.push({
+            const newMux: PendingMux = {
               videoGid,
               audioGid,
               finalFilename,
               status: 'waiting',
-            });
+            };
+            currentPendingMuxes.push(newMux);
+            newlyDiscoveredMuxes.push(newMux);
           }
         }
       }
-      const pendingMuxes = currentPendingMuxes;
+
+      if (newlyDiscoveredMuxes.length > 0) {
+        const verifiedNewMuxes: PendingMux[] = [];
+        for (const m of newlyDiscoveredMuxes) {
+          if (activeMuxLocks.has(m.videoGid)) continue;
+          const vCached = await metaStore.get<CachedMeta>(m.videoGid);
+          const aCached = await metaStore.get<CachedMeta>(m.audioGid);
+          const hasCompanionMeta = Boolean(
+            ((vCached?.companionAudioGid || vCached?.companionGid) && vCached?.muxFinalFilename) ||
+            ((aCached?.companionVideoGid || aCached?.companionGid) && aCached?.muxFinalFilename)
+          );
+          if (hasCompanionMeta) {
+            verifiedNewMuxes.push(m);
+          }
+        }
+        if (verifiedNewMuxes.length > 0) {
+          set(state => {
+            const existing = state.pendingMuxes || [];
+            const toAdd = verifiedNewMuxes.filter(
+              nm => !existing.some(
+                em => (em.videoGid === nm.videoGid && em.audioGid === nm.audioGid) ||
+                      (em.videoGid === nm.audioGid && em.audioGid === nm.videoGid)
+              )
+            );
+            return toAdd.length > 0 ? { pendingMuxes: [...existing, ...toAdd] } : state;
+          });
+        }
+      }
+
+      const pendingMuxes = (get().pendingMuxes || []).map(m => ({ ...m }));
       const audioGidSet = new Set([
         ...pendingMuxes.map(m => m.audioGid),
         ...companionAudioGids,
@@ -382,9 +417,6 @@ export const createDownloadSlice: StateCreator<DownloadState, [], [], DownloadDa
       }
 
       if (pendingMuxes.length > 0) {
-        let updatedMuxes = [...pendingMuxes];
-        let stateChanged = currentPendingMuxes.length !== (get().pendingMuxes || []).length; // agyis: no-mutant
-
         const resolveCompleted = async (gid: string): Promise<Aria2Download | undefined> => {
           const direct = completed.find(c => c.gid === gid); // agyis: no-mutant
           if (direct) return direct;
@@ -462,8 +494,6 @@ export const createDownloadSlice: StateCreator<DownloadState, [], [], DownloadDa
             console.warn('Failed to update metaStore after mux:', err); // agyis: no-mutant
           }
 
-          updatedMuxes = updatedMuxes.filter(m => m.videoGid !== muxItem.videoGid); // agyis: no-mutant
-          stateChanged = true; // agyis: no-mutant
           set(state => { // agyis: no-mutant
             const videoItem = state.active.find(a => a.gid === muxItem.videoGid) || state.completed.find(c => c.gid === muxItem.videoGid); // agyis: no-mutant
             const updatedVideo: Aria2Download | null = videoItem ? { // agyis: no-mutant
@@ -485,8 +515,6 @@ export const createDownloadSlice: StateCreator<DownloadState, [], [], DownloadDa
 
         const handleMuxFailure = async (muxItem: PendingMux) => { // agyis: no-mutant
           notify('Video Processing Failed', 'Failed to merge video and audio tracks.'); // agyis: no-mutant
-          updatedMuxes = updatedMuxes.filter(m => m.videoGid !== muxItem.videoGid); // agyis: no-mutant
-          stateChanged = true; // agyis: no-mutant
           set(state => ({ // agyis: no-mutant
             pendingMuxes: state.pendingMuxes.filter(m => m.videoGid !== muxItem.videoGid) // agyis: no-mutant
           })); // agyis: no-mutant
@@ -510,151 +538,176 @@ export const createDownloadSlice: StateCreator<DownloadState, [], [], DownloadDa
           }
         };
 
-        for (let i = 0; i < updatedMuxes.length; i++) {
-          const mux = updatedMuxes[i];
+        for (const mux of [...pendingMuxes]) {
           if (mux.status === 'waiting') {
-            const vComplete = await resolveCompleted(mux.videoGid);
-            const aComplete = await resolveCompleted(mux.audioGid);
+            if (activeMuxLocks.has(mux.videoGid)) {
+              const liveMux = (get().pendingMuxes || []).find(m => m.videoGid === mux.videoGid);
+              mux.status = liveMux ? liveMux.status : 'muxing';
+              if (liveMux?.progress !== undefined) {
+                mux.progress = liveMux.progress;
+              }
+              continue;
+            }
+            activeMuxLocks.add(mux.videoGid);
+            let launchedMux = false;
 
-            if (vComplete && aComplete) {
-              const vPath = vComplete.files[0]?.path;
-              const aPath = aComplete.files[0]?.path;
+            try {
+              const vComplete = await resolveCompleted(mux.videoGid);
+              const aComplete = await resolveCompleted(mux.audioGid);
 
-              if (vPath && aPath) {
-                const targetDir = (vComplete.dir || get().defaultDownloadDir || '').replace(/\\/g, '/').replace(/\/+$/, '');
-                const finalPath = targetDir && mux.finalFilename ? `${targetDir}/${mux.finalFilename}` : (vPath.replace(/\.video\.[^.]+$/, '') + '.mp4');
+              if (vComplete && aComplete) {
+                const vPath = vComplete.files[0]?.path;
+                const aPath = aComplete.files[0]?.path;
 
-                let finalFileAlreadyExists = false;
-                if (typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window) { // agyis: no-mutant
-                  try {
-                    finalFileAlreadyExists = await invoke<boolean>('check_downloaded_file_exists', { path: finalPath }); // agyis: no-mutant
-                  } catch {
-                    finalFileAlreadyExists = false; // agyis: no-mutant
-                  }
-                }
-                if (finalFileAlreadyExists) { // agyis: no-mutant
-                  if (vComplete.files && vComplete.files.length > 0) { // agyis: no-mutant
-                    vComplete.files[0] = { ...vComplete.files[0], path: finalPath }; // agyis: no-mutant
-                  }
-                  await handleMuxSuccess(mux, finalPath, vPath, aPath, vComplete); // agyis: no-mutant
-                  continue; // agyis: no-mutant
-                }
+                if (vPath && aPath) {
+                  const targetDir = (vComplete.dir || get().defaultDownloadDir || '').replace(/\\/g, '/').replace(/\/+$/, '');
+                  const finalPath = targetDir && mux.finalFilename ? `${targetDir}/${mux.finalFilename}` : (vPath.replace(/\.video\.[^.]+$/, '') + '.mp4');
 
-                mux.status = 'muxing';
-                stateChanged = true;
-
-                const vTotal = parseInt(vComplete.totalLength || '0', 10);
-                const aTotal = parseInt(aComplete.totalLength || '0', 10);
-                const totalBytesToMux = (vTotal + aTotal) || 1;
-
-                const ffmpegArgs = [
-                  '-nostdin',
-                  '-nostats',
-                  '-loglevel', 'error',
-                  '-y',
-                  '-progress', 'pipe:1',
-                  '-i', vPath,
-                  '-i', aPath,
-                  '-c:v', 'copy',
-                  '-c:a', 'copy',
-                  finalPath
-                ];
-
-                const runFfmpeg = async (): Promise<{ code: number }> => {
-                  return new Promise((resolve) => {
-                    let cmd: Command<string>;
+                  let finalFileAlreadyExists = false;
+                  if (typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window) { // agyis: no-mutant
                     try {
-                      cmd = Command.sidecar('bin/pdm-ffmpeg', ffmpegArgs);
-                    } catch {
-                      cmd = Command.create('system-ffmpeg', ffmpegArgs);
+                      finalFileAlreadyExists = await invoke<boolean>('check_downloaded_file_exists', { path: finalPath }); // agyis: no-mutant
+                    } catch (err) {
+                      console.warn('Failed to verify existing mux output file:', err); // agyis: no-mutant
+                      finalFileAlreadyExists = false; // agyis: no-mutant
                     }
+                  }
+                  if (finalFileAlreadyExists) { // agyis: no-mutant
+                    if (vComplete.files && vComplete.files.length > 0) { // agyis: no-mutant
+                      vComplete.files[0] = { ...vComplete.files[0], path: finalPath }; // agyis: no-mutant
+                    }
+                    await handleMuxSuccess(mux, finalPath, vPath, aPath, vComplete); // agyis: no-mutant
+                    continue; // agyis: no-mutant
+                  }
 
-                    const stderrLines: string[] = [];
+                  mux.status = 'muxing';
+                  set(state => ({
+                    pendingMuxes: (state.pendingMuxes || []).map(m =>
+                      m.videoGid === mux.videoGid ? { ...m, status: 'muxing' as const } : m
+                    ),
+                  }));
 
-                    const onProgressData = (line: string) => {
-                      const match = line.match(/total_size=(\d+)/);
-                      if (match) {
-                        const currentBytes = parseInt(match[1], 10);
-                        if (!isNaN(currentBytes) && currentBytes > 0 && totalBytesToMux > 0) {
-                          const pct = Math.min(99, Math.max(0, Math.round((currentBytes / totalBytesToMux) * 100)));
-                          mux.progress = pct;
-                          set(state => ({
-                            pendingMuxes: state.pendingMuxes.map(m => m.videoGid === mux.videoGid ? { ...m, progress: pct } : m),
-                            active: state.active.map(a => a.gid === mux.videoGid ? { ...a, muxProgress: pct } : a)
-                          }));
+                  const vTotal = parseInt(vComplete.totalLength || '0', 10);
+                  const aTotal = parseInt(aComplete.totalLength || '0', 10);
+                  const totalBytesToMux = (vTotal + aTotal) || 1;
+
+                  const ffmpegArgs = [
+                    '-nostdin',
+                    '-nostats',
+                    '-loglevel', 'error',
+                    '-y',
+                    '-progress', 'pipe:1',
+                    '-i', vPath,
+                    '-i', aPath,
+                    '-c:v', 'copy',
+                    '-c:a', 'copy',
+                    finalPath
+                  ];
+
+                  const runFfmpeg = async (): Promise<{ code: number }> => {
+                    return new Promise((resolve) => {
+                      const stderrLines: string[] = [];
+
+                      const onProgressData = (line: string) => {
+                        const match = line.match(/total_size=(\d+)/);
+                        if (match) {
+                          const currentBytes = parseInt(match[1], 10);
+                          if (!isNaN(currentBytes) && currentBytes > 0 && totalBytesToMux > 0) {
+                            const pct = Math.min(99, Math.max(0, Math.round((currentBytes / totalBytesToMux) * 100)));
+                            mux.progress = pct;
+                            set(state => ({
+                              pendingMuxes: state.pendingMuxes.map(m => m.videoGid === mux.videoGid ? { ...m, progress: pct } : m),
+                              active: state.active.map(a => a.gid === mux.videoGid ? { ...a, muxProgress: pct } : a)
+                            }));
+                          }
                         }
-                      }
-                    };
+                      };
 
-                    const onStderrData = (line: string) => {
-                      stderrLines.push(line);
-                      onProgressData(line);
-                    };
+                      const onStderrData = (line: string) => {
+                        stderrLines.push(line);
+                        onProgressData(line);
+                      };
 
-                    cmd.stdout.on('data', onProgressData);
-                    cmd.stderr.on('data', onStderrData);
+                      const spawnCommand = (useSidecar: boolean) => {
+                        const label = useSidecar ? 'FFmpeg' : 'FFmpeg fallback';
+                        let cmd: Command<string>;
+                        try {
+                          cmd = useSidecar
+                            ? Command.sidecar('bin/pdm-ffmpeg', ffmpegArgs)
+                            : Command.create('system-ffmpeg', ffmpegArgs);
+                        } catch (createErr) {
+                          if (useSidecar) {
+                            console.warn('FFmpeg sidecar creation failed, falling back to system-ffmpeg:', createErr); // agyis: no-mutant
+                            spawnCommand(false);
+                          } else {
+                            console.error('FFmpeg fallback creation failed:', createErr); // agyis: no-mutant
+                            resolve({ code: 1 });
+                          }
+                          return;
+                        }
 
-                    cmd.on('close', data => {
-                      if (data.code !== 0 && stderrLines.length > 0) { // agyis: no-mutant
-                        console.error('FFmpeg process failed:', stderrLines.join('\n')); // agyis: no-mutant
-                      }
-                      resolve({ code: data.code ?? 0 });
-                    });
+                        cmd.stdout.on('data', onProgressData);
+                        cmd.stderr.on('data', onStderrData);
 
-                    cmd.on('error', err => {
-                      console.warn('FFmpeg process error event:', err); // agyis: no-mutant
-                    });
-
-                    cmd.spawn().catch(() => {
-                      try {
-                        const fallbackCmd = Command.create('system-ffmpeg', ffmpegArgs);
-                        fallbackCmd.stdout.on('data', onProgressData);
-                        fallbackCmd.stderr.on('data', onStderrData);
-                        fallbackCmd.on('close', data => {
+                        cmd.on('close', data => {
                           if (data.code !== 0 && stderrLines.length > 0) { // agyis: no-mutant
-                            console.error('FFmpeg fallback failed:', stderrLines.join('\n')); // agyis: no-mutant
+                            console.error(`${label} process failed:`, stderrLines.join('\n')); // agyis: no-mutant
                           }
                           resolve({ code: data.code ?? 0 });
                         });
-                        fallbackCmd.on('error', err => {
-                          console.warn('FFmpeg fallback process error event:', err); // agyis: no-mutant
+
+                        cmd.on('error', err => {
+                          console.warn(`${label} process error event:`, err); // agyis: no-mutant
                         });
-                        fallbackCmd.spawn().catch(() => resolve({ code: 1 }));
-                      } catch {
-                        resolve({ code: 1 });
-                      }
+
+                        cmd.spawn().catch((spawnErr) => {
+                          if (useSidecar) {
+                            console.warn('FFmpeg sidecar spawn failed, falling back to system-ffmpeg:', spawnErr); // agyis: no-mutant
+                            spawnCommand(false);
+                          } else {
+                            console.error('FFmpeg fallback spawn failed:', spawnErr); // agyis: no-mutant
+                            resolve({ code: 1 });
+                          }
+                        });
+                      };
+
+                      spawnCommand(true);
                     });
-                  });
-                };
+                  };
 
-                runFfmpeg().then(async output => {
-                  if (output.code === 0) {
-                    const isStillPending = get().pendingMuxes.some(m => m.videoGid === mux.videoGid); // agyis: no-mutant
-                    const muxTargetDir = vComplete.dir || get().defaultDownloadDir || undefined; // agyis: no-mutant
+                  launchedMux = true;
+                  runFfmpeg().then(async output => {
+                    if (output.code === 0) {
+                      const isStillPending = get().pendingMuxes.some(m => m.videoGid === mux.videoGid); // agyis: no-mutant
+                      const muxTargetDir = vComplete.dir || get().defaultDownloadDir || undefined; // agyis: no-mutant
 
-                    if (!isStillPending) { // agyis: no-mutant
-                      invoke('delete_downloaded_file', { path: finalPath, customDir: muxTargetDir }).catch(() => {}); // agyis: no-mutant
-                      invoke('delete_downloaded_file', { path: vPath, customDir: muxTargetDir }).catch(() => {}); // agyis: no-mutant
-                      invoke('delete_downloaded_file', { path: aPath, customDir: muxTargetDir }).catch(() => {}); // agyis: no-mutant
-                      invoke('delete_downloaded_file', { path: `${vPath}.aria2`, customDir: muxTargetDir }).catch(() => {}); // agyis: no-mutant
-                      invoke('delete_downloaded_file', { path: `${aPath}.aria2`, customDir: muxTargetDir }).catch(() => {}); // agyis: no-mutant
-                      return; // agyis: no-mutant
+                      if (!isStillPending) { // agyis: no-mutant
+                        invoke('delete_downloaded_file', { path: finalPath, customDir: muxTargetDir }).catch(err => console.warn('Failed to clean up orphaned mux artifact:', err)); // agyis: no-mutant
+                        invoke('delete_downloaded_file', { path: vPath, customDir: muxTargetDir }).catch(err => console.warn('Failed to clean up orphaned mux artifact:', err)); // agyis: no-mutant
+                        invoke('delete_downloaded_file', { path: aPath, customDir: muxTargetDir }).catch(err => console.warn('Failed to clean up orphaned mux artifact:', err)); // agyis: no-mutant
+                        invoke('delete_downloaded_file', { path: `${vPath}.aria2`, customDir: muxTargetDir }).catch(err => console.warn('Failed to clean up orphaned mux artifact:', err)); // agyis: no-mutant
+                        invoke('delete_downloaded_file', { path: `${aPath}.aria2`, customDir: muxTargetDir }).catch(err => console.warn('Failed to clean up orphaned mux artifact:', err)); // agyis: no-mutant
+                        return; // agyis: no-mutant
+                      }
+
+                      await handleMuxSuccess(mux, finalPath, vPath, aPath, vComplete);
+                    } else {
+                      await handleMuxFailure(mux);
                     }
-
-                    await handleMuxSuccess(mux, finalPath, vPath, aPath, vComplete);
-                  } else {
+                  }).catch(async e => {
+                    console.error('FFmpeg error:', e); // agyis: no-mutant
                     await handleMuxFailure(mux);
-                  }
-                }).catch(async e => {
-                  console.error('FFmpeg error:', e); // agyis: no-mutant
-                  await handleMuxFailure(mux);
-                });
+                  }).finally(() => {
+                    activeMuxLocks.delete(mux.videoGid);
+                  });
+                }
+              }
+            } finally {
+              if (!launchedMux) {
+                activeMuxLocks.delete(mux.videoGid);
               }
             }
           }
-        }
-        if (stateChanged) {
-          set({ pendingMuxes: updatedMuxes });
         }
       }
 
@@ -689,9 +742,11 @@ export const createDownloadSlice: StateCreator<DownloadState, [], [], DownloadDa
           };
         }
 
-        if (mux.status === 'muxing') {
+        const liveMux = (get().pendingMuxes || []).find(m => m.videoGid === dl.gid);
+        const effectiveMux = liveMux ?? mux;
+        if (effectiveMux.status === 'muxing') {
           dl.status = 'muxing';
-          dl.muxProgress = mux.progress ?? 0;
+          dl.muxProgress = effectiveMux.progress ?? 0;
         }
       };
 
@@ -713,7 +768,8 @@ export const createDownloadSlice: StateCreator<DownloadState, [], [], DownloadDa
       if (typeof metaStore.keys === 'function') {
         const allStoreKeys = await metaStore.keys();
         const liveGids = new Set(allDownloads.map(d => d.gid));
-        const pendingMuxGids = new Set(pendingMuxes.flatMap(m => [m.videoGid, m.audioGid]));
+        const livePendingMuxes = get().pendingMuxes || [];
+        const pendingMuxGids = new Set(livePendingMuxes.flatMap(m => [m.videoGid, m.audioGid]));
         const isTauriEnv = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
         let storeMutated = false;
 
@@ -882,7 +938,7 @@ export const createDownloadSlice: StateCreator<DownloadState, [], [], DownloadDa
       // Live disk check for all completed downloads to catch deletions during active session
       if (typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window) {
         for (const dl of filteredCompleted) {
-          const isPendingMux = pendingMuxes.some(m => m.videoGid === dl.gid); // agyis: no-mutant
+          const isPendingMux = (get().pendingMuxes || []).some(m => m.videoGid === dl.gid); // agyis: no-mutant
           if (!isPendingMux && !dl.fileCorrupt) { // agyis: no-mutant
             const p = dl.files && dl.files[0] ? dl.files[0].path : null;
             if (p) {
@@ -920,6 +976,27 @@ export const createDownloadSlice: StateCreator<DownloadState, [], [], DownloadDa
         if (dl.gid && !activeGids.has(dl.gid) && !completedGids.has(dl.gid) && !failedGids.has(dl.gid)) {
           failedGids.add(dl.gid);
           uniqueFailed.push(dl);
+        }
+      }
+
+      const liveMuxesAtCommit = get().pendingMuxes || [];
+      for (const lm of liveMuxesAtCommit) {
+        if (lm.status === 'muxing') {
+          const idxInCompleted = uniqueCompleted.findIndex(d => d.gid === lm.videoGid);
+          if (idxInCompleted !== -1) {
+            const [moved] = uniqueCompleted.splice(idxInCompleted, 1);
+            moved.status = 'muxing';
+            moved.muxProgress = lm.progress ?? 0;
+            if (!uniqueActive.some(a => a.gid === moved.gid)) {
+              uniqueActive.push(moved);
+            }
+          } else {
+            const existingActive = uniqueActive.find(a => a.gid === lm.videoGid);
+            if (existingActive) {
+              existingActive.status = 'muxing';
+              existingActive.muxProgress = lm.progress ?? 0;
+            }
+          }
         }
       }
 
