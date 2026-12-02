@@ -1,15 +1,29 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 #[cfg(test)]
-use std::collections::{HashSet, VecDeque};
+use std::collections::HashSet;
 use std::io::{self, Read};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 use tauri_plugin_http::reqwest;
+use tauri_plugin_http::reqwest::header::{HeaderName, HeaderValue};
 use tiny_http::{Header, Method, Response, Server, StatusCode};
 
 pub const RANGE_CHUNK_SIZE_BYTES: u64 = 9 * 1024 * 1024; // 9 MiB (9_437_184 bytes)
 pub const MAX_PROXY_TARGETS: usize = 256;
+pub const MAX_CONCURRENT_PROXY_REQUESTS: usize = 64;
+pub const MAX_FORWARDED_HEADERS: usize = 32;
+pub const MAX_HEADER_LINE_BYTES: usize = 8192;
+
+const ALLOWED_FORWARDED_HEADERS: &[&str] = &[
+    "user-agent",
+    "referer",
+    "cookie",
+    "origin",
+    "accept",
+    "accept-language",
+];
 
 #[derive(Default)]
 struct CachedTargetMeta {
@@ -20,36 +34,204 @@ struct CachedTargetMeta {
 struct ProxyTarget {
     url: String,
     raw_headers: Vec<String>,
-    headers: Vec<(String, String)>,
-    seq: u64,
+    headers: Vec<(HeaderName, HeaderValue)>,
+    last_accessed_seq: AtomicU64,
     cached: Mutex<CachedTargetMeta>,
     has_served_upstream_ok: AtomicBool,
+    initial_probe_lock: Mutex<()>,
 }
+
+struct WorkerPoolInner {
+    queue: VecDeque<tiny_http::Request>,
+    active_workers: usize,
+    idle_workers: usize,
+    shutdown: bool,
+}
+
+struct ProxyWorkerPool {
+    inner: Mutex<WorkerPoolInner>,
+    condvar: Condvar,
+    active_requests: Arc<AtomicUsize>,
+}
+
+impl ProxyWorkerPool {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            inner: Mutex::new(WorkerPoolInner {
+                queue: VecDeque::new(),
+                active_workers: 0,
+                idle_workers: 0,
+                shutdown: false,
+            }),
+            condvar: Condvar::new(),
+            active_requests: Arc::new(AtomicUsize::new(0)),
+        })
+    }
+
+    fn shutdown(&self) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.shutdown = true;
+            self.condvar.notify_all();
+        }
+    }
+}
+
+struct ActiveRequestGuard(Arc<AtomicUsize>);
+
+impl Drop for ActiveRequestGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+type DedupIndex = HashMap<(String, Vec<String>), String>;
 
 pub struct RangeProxyState {
     port: u16,
     client: reqwest::Client,
     runtime: Arc<tauri::async_runtime::TokioRuntime>,
     targets: Arc<Mutex<HashMap<String, Arc<ProxyTarget>>>>,
-    dedup_index: Arc<Mutex<HashMap<(String, Vec<String>), String>>>,
+    dedup_index: Arc<Mutex<DedupIndex>>,
     next_seq: Arc<AtomicU64>,
     retry_delays: Mutex<Vec<Duration>>,
+    worker_pool: Arc<ProxyWorkerPool>,
     #[cfg(test)]
     test_allowed_redirect_origins: Arc<Mutex<HashSet<String>>>,
+}
+
+impl Drop for RangeProxyState {
+    fn drop(&mut self) {
+        self.worker_pool.shutdown();
+    }
+}
+
+pub(crate) fn is_public_ipv4(v4: Ipv4Addr) -> bool {
+    let octets = v4.octets();
+    let is_this_network = octets[0] == 0;
+    let is_cgnat = octets[0] == 100 && (octets[1] & 0b1100_0000) == 64;
+    let is_ietf_protocol = octets[0] == 192 && octets[1] == 0 && octets[2] == 0;
+    let is_benchmarking = octets[0] == 198 && (octets[1] == 18 || octets[1] == 19);
+    let is_reserved = octets[0] >= 240;
+
+    !(v4.is_loopback()
+        || v4.is_private()
+        || v4.is_link_local()
+        || v4.is_multicast()
+        || v4.is_broadcast()
+        || v4.is_unspecified()
+        || v4.is_documentation()
+        || is_this_network
+        || is_cgnat
+        || is_ietf_protocol
+        || is_benchmarking
+        || is_reserved)
+}
+
+pub(crate) fn is_public_ipv6(v6: Ipv6Addr) -> bool {
+    if let Some(mapped_v4) = v6.to_ipv4_mapped() {
+        return is_public_ipv4(mapped_v4);
+    }
+    let segs = v6.segments();
+    // Reject deprecated IPv4-compatible IPv6 addresses (::/96)
+    if segs[0..6] == [0, 0, 0, 0, 0, 0] {
+        return false;
+    }
+    let is_unique_local = (segs[0] & 0xfe00) == 0xfc00;
+    let is_unicast_link_local = (segs[0] & 0xffc0) == 0xfe80;
+    let is_documentation = segs[0] == 0x2001 && segs[1] == 0x0db8;
+    let is_benchmarking = segs[0] == 0x2001 && segs[1] == 0x0002 && segs[2] == 0;
+    let is_discard = segs[0] == 0x0100 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0;
+    let is_nat64_local = segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2] == 0x0001;
+
+    !(v6.is_loopback()
+        || v6.is_unspecified()
+        || v6.is_multicast()
+        || is_unique_local
+        || is_unicast_link_local
+        || is_documentation
+        || is_benchmarking
+        || is_discard
+        || is_nat64_local)
+}
+
+pub(crate) fn is_public_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_public_ipv4(v4),
+        IpAddr::V6(v6) => is_public_ipv6(v6),
+    }
+}
+
+fn filter_public_socket_addrs(
+    host: &str,
+    addrs: Vec<SocketAddr>,
+) -> Result<reqwest::dns::Addrs, Box<dyn std::error::Error + Send + Sync>> {
+    if addrs.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::AddrNotAvailable,
+            format!("DNS resolution for '{}' returned no addresses", host),
+        )
+        .into());
+    }
+    for addr in &addrs {
+        if !is_public_ip(addr.ip()) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "Blocked non-public IP address '{}' resolved for host '{}'",
+                    addr.ip(),
+                    host
+                ),
+            )
+            .into());
+        }
+    }
+    Ok(Box::new(addrs.into_iter()))
+}
+
+pub(crate) struct PublicIpOnlyResolver;
+
+impl reqwest::dns::Resolve for PublicIpOnlyResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_string();
+        Box::pin(async move {
+            let host_for_lookup = host.clone();
+            let addrs: Vec<SocketAddr> = match tauri::async_runtime::TokioHandle::try_current() {
+                Ok(handle) => handle
+                    .spawn_blocking(move || (host_for_lookup.as_str(), 0u16).to_socket_addrs())
+                    .await
+                    .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?
+                    .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?
+                    .collect(),
+                Err(_) => (host.as_str(), 0u16)
+                    .to_socket_addrs()
+                    .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?
+                    .collect(),
+            };
+            filter_public_socket_addrs(&host, addrs)
+        })
+    }
 }
 
 pub(crate) fn is_allowed_proxy_url(raw_url: &str) -> Result<reqwest::Url, String> {
     let parsed = reqwest::Url::parse(raw_url.trim())
         .map_err(|e| format!("Invalid target URL: {}", e))?;
 
-    match parsed.scheme() {
-        "http" | "https" => {}
-        other => {
-            return Err(format!(
-                "Disallowed URL scheme '{}' for range proxy (expected http/https)",
-                other
-            ))
-        }
+    if parsed.scheme() != "https" {
+        return Err(format!(
+            "Disallowed URL scheme '{}' for range proxy (only https is permitted)",
+            parsed.scheme()
+        ));
+    }
+
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("Target URL must not contain userinfo credentials".to_string());
+    }
+
+    if parsed.port().is_some_and(|p| p != 443) {
+        return Err(
+            "Disallowed port for range proxy (only default HTTPS port 443 is permitted)"
+                .to_string(),
+        );
     }
 
     let host = parsed
@@ -68,42 +250,62 @@ pub(crate) fn is_allowed_proxy_url(raw_url: &str) -> Result<reqwest::Url, String
     }
 }
 
-fn sanitize_forwarded_headers(raw_headers: &[String]) -> Vec<(String, String)> {
+fn validate_and_sanitize_forwarded_headers(
+    raw_headers: &[String],
+) -> Result<Vec<(HeaderName, HeaderValue)>, String> {
+    if raw_headers.len() > MAX_FORWARDED_HEADERS {
+        return Err(format!(
+            "Too many forwarded headers: {} exceeds maximum of {}",
+            raw_headers.len(),
+            MAX_FORWARDED_HEADERS
+        ));
+    }
+
     let mut parsed = Vec::with_capacity(raw_headers.len());
     for line in raw_headers {
+        if line.len() > MAX_HEADER_LINE_BYTES {
+            return Err(format!(
+                "Forwarded header exceeds maximum length of {} bytes",
+                MAX_HEADER_LINE_BYTES
+            ));
+        }
+        if line.bytes().any(|b| b < 0x20 || b == 0x7f) {
+            return Err("Forwarded header contains disallowed ASCII control characters".to_string());
+        }
         let Some((name_raw, value_raw)) = line.split_once(':') else {
-            continue;
+            return Err("Invalid forwarded header format: expected 'Name: Value'".to_string());
         };
         let name = name_raw.trim();
         let value = value_raw.trim();
-        if name.is_empty()
-            || name.contains('\r')
-            || name.contains('\n')
-            || value.contains('\r')
-            || value.contains('\n')
-        {
+        if name.is_empty() {
+            return Err("Forwarded header name must not be empty".to_string());
+        }
+
+        let name_lower = name.to_ascii_lowercase();
+        if !ALLOWED_FORWARDED_HEADERS.contains(&name_lower.as_str()) {
             continue;
         }
-        if name.eq_ignore_ascii_case("host")
-            || name.eq_ignore_ascii_case("range")
-            || name.eq_ignore_ascii_case("content-length")
-            || name.eq_ignore_ascii_case("connection")
-            || name.eq_ignore_ascii_case("transfer-encoding")
-            || name.eq_ignore_ascii_case("te")
-            || name.eq_ignore_ascii_case("trailer")
-            || name.eq_ignore_ascii_case("upgrade")
-            || name.eq_ignore_ascii_case("proxy-connection")
-            || name.eq_ignore_ascii_case("accept-encoding")
-        {
-            continue;
-        }
-        parsed.push((name.to_string(), value.to_string()));
+
+        let header_name = HeaderName::from_bytes(name.as_bytes())
+            .map_err(|e| format!("Invalid forwarded header name '{}': {}", name, e))?;
+        let header_value = HeaderValue::from_str(value)
+            .map_err(|e| format!("Invalid forwarded header value for '{}': {}", name, e))?;
+        parsed.push((header_name, header_value));
     }
-    parsed
+    Ok(parsed)
 }
 
 impl RangeProxyState {
     pub fn start() -> Result<Arc<Self>, String> {
+        Self::start_with_dns_mode(true)
+    }
+
+    #[cfg(test)]
+    pub fn start_for_mock_tests() -> Result<Arc<Self>, String> {
+        Self::start_with_dns_mode(false)
+    }
+
+    fn start_with_dns_mode(enforce_public_dns: bool) -> Result<Arc<Self>, String> {
         let runtime = tauri::async_runtime::TokioRuntime::new()
             .map_err(|e| format!("Failed to initialize Tokio runtime for range proxy: {}", e))?;
 
@@ -138,12 +340,16 @@ impl RangeProxyState {
 
         let client = runtime
             .block_on(async {
-                reqwest::Client::builder()
+                let mut builder = reqwest::Client::builder()
                     .pool_max_idle_per_host(32)
                     .connect_timeout(Duration::from_secs(15))
                     .read_timeout(Duration::from_secs(30))
-                    .redirect(redirect_policy)
-                    .build()
+                    .no_proxy()
+                    .redirect(redirect_policy);
+                if enforce_public_dns {
+                    builder = builder.dns_resolver(Arc::new(PublicIpOnlyResolver));
+                }
+                builder.build()
             })
             .map_err(|e| format!("Failed to build reqwest client for range proxy: {}", e))?;
 
@@ -156,6 +362,7 @@ impl RangeProxyState {
             .map(|addr| addr.port())
             .ok_or_else(|| "Range proxy server did not expose a bound TCP port".to_string())?;
 
+        let worker_pool = ProxyWorkerPool::new();
         let state = Arc::new(Self {
             port,
             client,
@@ -167,6 +374,7 @@ impl RangeProxyState {
                 Duration::from_millis(1000),
                 Duration::from_millis(2000),
             ]),
+            worker_pool: Arc::clone(&worker_pool),
             #[cfg(test)]
             test_allowed_redirect_origins,
         });
@@ -176,20 +384,24 @@ impl RangeProxyState {
             .name("pdm-range-proxy-accept".to_string())
             .spawn(move || {
                 for request in server.incoming_requests() {
-                    let worker_state = Arc::clone(&accept_state);
-                    std::thread::spawn(move || {
-                        handle_request(worker_state, request);
-                    });
+                    dispatch_request_to_pool(&accept_state, request);
                 }
+                accept_state.worker_pool.shutdown();
             })
             .map_err(|e| format!("Failed to spawn range proxy accept thread: {}", e))?;
 
         Ok(state)
     }
 
-    #[allow(dead_code)]
     pub fn port(&self) -> u16 {
         self.port
+    }
+
+    pub(crate) fn has_target(&self, token: &str) -> bool {
+        self.targets
+            .lock()
+            .map(|guard| guard.contains_key(token))
+            .unwrap_or(false)
     }
 
     pub fn register_target(&self, url: String, headers: Vec<String>) -> Result<String, String> {
@@ -231,6 +443,7 @@ impl RangeProxyState {
         normalized_url: String,
         headers: Vec<String>,
     ) -> Result<String, String> {
+        let parsed_headers = validate_and_sanitize_forwarded_headers(&headers)?;
         let key = (normalized_url.clone(), headers.clone());
 
         let mut targets = self
@@ -243,7 +456,11 @@ impl RangeProxyState {
             .map_err(|_| "Range proxy dedup lock poisoned".to_string())?;
 
         if let Some(existing_token) = dedup.get(&key) {
-            if targets.contains_key(existing_token) {
+            if let Some(existing_target) = targets.get(existing_token) {
+                let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
+                existing_target
+                    .last_accessed_seq
+                    .store(seq, Ordering::Relaxed);
                 return Ok(format!(
                     "http://127.0.0.1:{}/stream/{}",
                     self.port, existing_token
@@ -253,11 +470,11 @@ impl RangeProxyState {
         }
 
         while targets.len() >= MAX_PROXY_TARGETS {
-            let oldest_token = targets
+            let lru_token = targets
                 .iter()
-                .min_by_key(|(_, target)| target.seq)
+                .min_by_key(|(_, target)| target.last_accessed_seq.load(Ordering::Relaxed))
                 .map(|(tok, _)| tok.clone());
-            if let Some(tok) = oldest_token {
+            if let Some(tok) = lru_token {
                 if let Some(evicted) = targets.remove(&tok) {
                     dedup.remove(&(evicted.url.clone(), evicted.raw_headers.clone()));
                 }
@@ -266,20 +483,20 @@ impl RangeProxyState {
             }
         }
 
-        let mut token = crate::generate_ephemeral_token();
+        let mut token = crate::generate_ephemeral_token()?;
         while targets.contains_key(&token) {
-            token = crate::generate_ephemeral_token();
+            token = crate::generate_ephemeral_token()?;
         }
 
         let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
-        let parsed_headers = sanitize_forwarded_headers(&headers);
         let target = Arc::new(ProxyTarget {
             url: normalized_url,
             raw_headers: headers,
             headers: parsed_headers,
-            seq,
+            last_accessed_seq: AtomicU64::new(seq),
             cached: Mutex::new(CachedTargetMeta::default()),
             has_served_upstream_ok: AtomicBool::new(false),
+            initial_probe_lock: Mutex::new(()),
         });
 
         targets.insert(token.clone(), target);
@@ -289,10 +506,16 @@ impl RangeProxyState {
     }
 
     fn get_target(&self, token: &str) -> Option<Arc<ProxyTarget>> {
-        self.targets
+        let target = self
+            .targets
             .lock()
             .ok()
-            .and_then(|guard| guard.get(token).cloned())
+            .and_then(|guard| guard.get(token).cloned());
+        if let Some(ref t) = target {
+            let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
+            t.last_accessed_seq.store(seq, Ordering::Relaxed);
+        }
+        target
     }
 
     fn fetch_upstream_range(
@@ -301,14 +524,21 @@ impl RangeProxyState {
         start: u64,
         end_inclusive: u64,
     ) -> Result<reqwest::Response, String> {
-        let mut req = self.client.get(&target.url);
-        for (name, value) in &target.headers {
-            if let (Ok(hn), Ok(hv)) = (
-                reqwest::header::HeaderName::from_bytes(name.as_bytes()),
-                reqwest::header::HeaderValue::from_str(value),
-            ) {
-                req = req.header(hn, hv);
+        #[cfg(not(test))]
+        if let Ok(parsed) = reqwest::Url::parse(&target.url) {
+            if let Some(host) = parsed.host_str() {
+                let unbracketed = host.trim_start_matches('[').trim_end_matches(']');
+                if let Ok(ip) = unbracketed.parse::<IpAddr>() {
+                    if !is_public_ip(ip) {
+                        return Err(format!("Blocked non-public upstream IP '{}'", ip));
+                    }
+                }
             }
+        }
+
+        let mut req = self.client.get(&target.url);
+        for (hn, hv) in &target.headers {
+            req = req.header(hn, hv);
         }
         req = req.header(
             reqwest::header::RANGE,
@@ -326,6 +556,20 @@ impl RangeProxyState {
         start: u64,
         end_inclusive: u64,
     ) -> Result<reqwest::Response, String> {
+        if target.has_served_upstream_ok.load(Ordering::Acquire) {
+            return self.fetch_upstream_range(target, start, end_inclusive);
+        }
+
+        let _probe_guard = target
+            .initial_probe_lock
+            .lock()
+            .map_err(|_| "Range proxy initial probe lock poisoned".to_string())?;
+
+        if target.has_served_upstream_ok.load(Ordering::Acquire) {
+            drop(_probe_guard);
+            return self.fetch_upstream_range(target, start, end_inclusive);
+        }
+
         let mut resp = self.fetch_upstream_range(target, start, end_inclusive)?;
 
         let is_initial_retryable = |status: reqwest::StatusCode| {
@@ -333,9 +577,7 @@ impl RangeProxyState {
                 || status == reqwest::StatusCode::SERVICE_UNAVAILABLE
         };
 
-        if is_initial_retryable(resp.status())
-            && !target.has_served_upstream_ok.load(Ordering::Acquire)
-        {
+        if is_initial_retryable(resp.status()) {
             let delays = self
                 .retry_delays
                 .lock()
@@ -343,13 +585,9 @@ impl RangeProxyState {
                 .unwrap_or_default();
 
             for delay in delays {
-                let already_ok = target.has_served_upstream_ok.load(Ordering::Acquire);
-                if !already_ok {
-                    std::thread::sleep(delay);
-                }
-                let ok_after_wait = target.has_served_upstream_ok.load(Ordering::Acquire);
+                std::thread::sleep(delay);
                 resp = self.fetch_upstream_range(target, start, end_inclusive)?;
-                if !is_initial_retryable(resp.status()) || already_ok || ok_after_wait {
+                if !is_initial_retryable(resp.status()) {
                     break;
                 }
             }
@@ -361,6 +599,121 @@ impl RangeProxyState {
         }
 
         Ok(resp)
+    }
+}
+
+fn try_acquire_request_slot(active_requests: &AtomicUsize) -> bool {
+    let mut current = active_requests.load(Ordering::Acquire);
+    loop {
+        if current >= MAX_CONCURRENT_PROXY_REQUESTS {
+            return false;
+        }
+        match active_requests.compare_exchange_weak(
+            current,
+            current + 1,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => return true,
+            Err(observed) => current = observed,
+        }
+    }
+}
+
+fn dispatch_request_to_pool(state: &Arc<RangeProxyState>, request: tiny_http::Request) {
+    let pool = &state.worker_pool;
+    if !try_acquire_request_slot(&pool.active_requests) {
+        respond_status(
+            request,
+            503,
+            "Service Unavailable: Range proxy request concurrency limit reached",
+        );
+        return;
+    }
+
+    let need_spawn = {
+        let Ok(mut guard) = pool.inner.lock() else {
+            pool.active_requests.fetch_sub(1, Ordering::AcqRel);
+            respond_status(request, 503, "Service Unavailable");
+            return;
+        };
+        if guard.shutdown {
+            pool.active_requests.fetch_sub(1, Ordering::AcqRel);
+            respond_status(request, 503, "Service Unavailable");
+            return;
+        }
+        guard.queue.push_back(request);
+        if guard.idle_workers == 0 && guard.active_workers < MAX_CONCURRENT_PROXY_REQUESTS {
+            guard.active_workers += 1;
+            true
+        } else {
+            pool.condvar.notify_one();
+            false
+        }
+    };
+
+    if need_spawn {
+        let worker_state = Arc::clone(state);
+        if let Err(err) = std::thread::Builder::new()
+            .name("pdm-range-proxy-worker".to_string())
+            .spawn(move || run_worker_loop(worker_state))
+        {
+            log::warn!("Failed to spawn range proxy worker thread: {}", err);
+            let mut failed_req = None;
+            if let Ok(mut guard) = pool.inner.lock() {
+                guard.active_workers = guard.active_workers.saturating_sub(1);
+                if guard.active_workers == 0 {
+                    failed_req = guard.queue.pop_back();
+                } else {
+                    pool.condvar.notify_one();
+                }
+            }
+            if let Some(req) = failed_req {
+                pool.active_requests.fetch_sub(1, Ordering::AcqRel);
+                respond_status(req, 503, "Service Unavailable: Worker pool exhausted");
+            }
+        }
+    }
+}
+
+fn run_worker_loop(state: Arc<RangeProxyState>) {
+    let pool = Arc::clone(&state.worker_pool);
+    loop {
+        let maybe_req = {
+            let Ok(mut guard) = pool.inner.lock() else {
+                return;
+            };
+            loop {
+                if let Some(req) = guard.queue.pop_front() {
+                    break Some(req);
+                }
+                if guard.shutdown {
+                    guard.active_workers = guard.active_workers.saturating_sub(1);
+                    break None;
+                }
+                guard.idle_workers += 1;
+                let (next_guard, wait_res) =
+                    match pool.condvar.wait_timeout(guard, Duration::from_secs(5)) {
+                        Ok(res) => res,
+                        Err(poisoned) => poisoned.into_inner(),
+                    };
+                guard = next_guard;
+                guard.idle_workers = guard.idle_workers.saturating_sub(1);
+                if let Some(req) = guard.queue.pop_front() {
+                    break Some(req);
+                }
+                if guard.shutdown || wait_res.timed_out() {
+                    guard.active_workers = guard.active_workers.saturating_sub(1);
+                    break None;
+                }
+            }
+        };
+
+        let Some(req) = maybe_req else {
+            break;
+        };
+        let _slot_guard = ActiveRequestGuard(Arc::clone(&pool.active_requests));
+        handle_request(Arc::clone(&state), req);
     }
 }
 
@@ -449,8 +802,18 @@ fn make_header(name: &[u8], value: &str) -> Option<Header> {
     Header::from_bytes(name, value.as_bytes()).ok()
 }
 
+fn push_nosniff_header(headers: &mut Vec<Header>) {
+    if let Some(h) = make_header(b"X-Content-Type-Options", "nosniff") {
+        headers.push(h);
+    }
+}
+
 fn respond_status(request: tiny_http::Request, status: u16, body: &str) {
-    let _ = request.respond(Response::from_string(body).with_status_code(StatusCode(status)));
+    let mut resp = Response::from_string(body).with_status_code(StatusCode(status));
+    if let Some(h) = make_header(b"X-Content-Type-Options", "nosniff") {
+        resp.add_header(h);
+    }
+    let _ = request.respond(resp);
 }
 
 fn respond_416(request: tiny_http::Request, total: Option<u64>) {
@@ -465,14 +828,72 @@ fn respond_416(request: tiny_http::Request, total: Option<u64>) {
     if let Some(h) = make_header(b"Accept-Ranges", "bytes") {
         resp.add_header(h);
     }
+    if let Some(h) = make_header(b"X-Content-Type-Options", "nosniff") {
+        resp.add_header(h);
+    }
     let _ = request.respond(resp);
 }
 
+fn sanitize_upstream_content_type(raw: Option<&str>) -> String {
+    let Some(val) = raw else {
+        return "application/octet-stream".to_string();
+    };
+    let mime = val
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let is_valid_token = !mime.is_empty()
+        && mime.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(b, b'/' | b'-' | b'+' | b'.' | b'_' | b'!' | b'#' | b'$' | b'&' | b'^')
+        });
+    if is_valid_token
+        && (mime.starts_with("video/")
+            || mime.starts_with("audio/")
+            || mime == "application/octet-stream")
+    {
+        mime
+    } else {
+        "application/octet-stream".to_string()
+    }
+}
+
 fn extract_content_type(resp: &reqwest::Response) -> Option<String> {
-    resp.headers()
+    let raw = resp
+        .headers()
         .get(reqwest::header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.to_string())
+        .and_then(|v| v.to_str().ok());
+    Some(sanitize_upstream_content_type(raw))
+}
+
+fn is_valid_loopback_host_header(request: &tiny_http::Request, port: u16) -> bool {
+    let mut host_headers = request.headers().iter().filter(|h| h.field.equiv("Host"));
+    let Some(first_host) = host_headers.next() else {
+        return false;
+    };
+    if host_headers.next().is_some() {
+        return false;
+    }
+    let expected_ip = format!("127.0.0.1:{}", port);
+    let expected_name = format!("localhost:{}", port);
+    let val = first_host.value.as_str().trim();
+    val.eq_ignore_ascii_case(&expected_ip) || val.eq_ignore_ascii_case(&expected_name)
+}
+
+fn is_allowed_sec_fetch_site(request: &tiny_http::Request) -> bool {
+    for h in request
+        .headers()
+        .iter()
+        .filter(|h| h.field.equiv("Sec-Fetch-Site"))
+    {
+        let val = h.value.as_str().trim().to_ascii_lowercase();
+        if val != "none" && val != "same-origin" {
+            return false;
+        }
+    }
+    true
 }
 
 fn handle_request(state: Arc<RangeProxyState>, request: tiny_http::Request) {
@@ -486,11 +907,18 @@ fn handle_request(state: Arc<RangeProxyState>, request: tiny_http::Request) {
         return;
     }
 
-    // Block requests carrying an Origin header to prevent browser CSRF
+    // Validate Host header to prevent DNS rebinding / host confusion
+    if !is_valid_loopback_host_header(&request, state.port) {
+        respond_status(request, 403, "Forbidden");
+        return;
+    }
+
+    // Block requests carrying an Origin header or disallowed Sec-Fetch-Site to prevent browser CSRF
     if request
         .headers()
         .iter()
         .any(|h| h.field.equiv("Origin"))
+        || !is_allowed_sec_fetch_site(&request)
     {
         respond_status(request, 403, "Forbidden");
         return;
@@ -501,6 +929,9 @@ fn handle_request(state: Arc<RangeProxyState>, request: tiny_http::Request) {
         let mut resp =
             Response::from_string("Method Not Allowed").with_status_code(StatusCode(405));
         if let Some(h) = make_header(b"Allow", "GET, HEAD") {
+            resp.add_header(h);
+        }
+        if let Some(h) = make_header(b"X-Content-Type-Options", "nosniff") {
             resp.add_header(h);
         }
         let _ = request.respond(resp);
@@ -609,13 +1040,13 @@ fn handle_head(state: Arc<RangeProxyState>, request: tiny_http::Request, target:
     };
 
     let mut headers = Vec::new();
+    push_nosniff_header(&mut headers);
     if let Some(h) = make_header(b"Accept-Ranges", "bytes") {
         headers.push(h);
     }
-    if let Some(ref ct) = cached_ct {
-        if let Some(h) = make_header(b"Content-Type", ct) {
-            headers.push(h);
-        }
+    let safe_ct = sanitize_upstream_content_type(cached_ct.as_deref());
+    if let Some(h) = make_header(b"Content-Type", &safe_ct) {
+        headers.push(h);
     }
 
     let resp = Response::new(StatusCode(200), headers, io::empty(), Some(len_usize), None)
@@ -658,13 +1089,13 @@ fn handle_get(state: Arc<RangeProxyState>, request: tiny_http::Request, target: 
                 respond_416(request, Some(0));
             } else {
                 let mut headers = Vec::new();
+                push_nosniff_header(&mut headers);
                 if let Some(h) = make_header(b"Accept-Ranges", "bytes") {
                     headers.push(h);
                 }
-                if let Some(ref ct) = cached_ct {
-                    if let Some(h) = make_header(b"Content-Type", ct) {
-                        headers.push(h);
-                    }
+                let safe_ct = sanitize_upstream_content_type(cached_ct.as_deref());
+                if let Some(h) = make_header(b"Content-Type", &safe_ct) {
+                    headers.push(h);
                 }
                 let resp = Response::new(StatusCode(200), headers, io::empty(), Some(0), None)
                     .with_chunked_threshold(usize::MAX);
@@ -739,6 +1170,7 @@ fn handle_get(state: Arc<RangeProxyState>, request: tiny_http::Request, target: 
             req_start,
             actual_end,
             chunk_end,
+            Some(total),
             single_200_mode,
             if single_200_mode { req_start } else { 0 },
         );
@@ -846,6 +1278,7 @@ fn handle_get(state: Arc<RangeProxyState>, request: tiny_http::Request, target: 
             req_start,
             actual_end,
             chunk_end,
+            Some(total),
             false,
             0,
         );
@@ -880,10 +1313,10 @@ fn handle_get(state: Arc<RangeProxyState>, request: tiny_http::Request, target: 
             }
             // Unknown length, non-range GET: stream chunked via tiny_http
             let mut headers = Vec::new();
-            if let Some(ref ct_str) = ct {
-                if let Some(h) = make_header(b"Content-Type", ct_str) {
-                    headers.push(h);
-                }
+            push_nosniff_header(&mut headers);
+            let safe_ct = sanitize_upstream_content_type(ct.as_deref());
+            if let Some(h) = make_header(b"Content-Type", &safe_ct) {
+                headers.push(h);
             }
             let reader = UnboundedStreamReader::new(Arc::clone(&state), upstream_resp);
             let resp = Response::new(StatusCode(200), headers, reader, None, None);
@@ -903,13 +1336,13 @@ fn handle_get(state: Arc<RangeProxyState>, request: tiny_http::Request, target: 
                 respond_416(request, Some(0));
             } else {
                 let mut headers = Vec::new();
+                push_nosniff_header(&mut headers);
                 if let Some(h) = make_header(b"Accept-Ranges", "bytes") {
                     headers.push(h);
                 }
-                if let Some(ref ct_str) = ct {
-                    if let Some(h) = make_header(b"Content-Type", ct_str) {
-                        headers.push(h);
-                    }
+                let safe_ct = sanitize_upstream_content_type(ct.as_deref());
+                if let Some(h) = make_header(b"Content-Type", &safe_ct) {
+                    headers.push(h);
                 }
                 let resp = Response::new(StatusCode(200), headers, io::empty(), Some(0), None)
                     .with_chunked_threshold(usize::MAX);
@@ -931,6 +1364,7 @@ fn handle_get(state: Arc<RangeProxyState>, request: tiny_http::Request, target: 
             req_start,
             actual_end,
             actual_end,
+            Some(total),
             true,
             req_start,
         );
@@ -966,13 +1400,13 @@ fn send_stream_response<R: Read + Send + 'static>(
     };
 
     let mut headers = Vec::new();
+    push_nosniff_header(&mut headers);
     if let Some(h) = make_header(b"Accept-Ranges", "bytes") {
         headers.push(h);
     }
-    if let Some(ct) = content_type {
-        if let Some(h) = make_header(b"Content-Type", ct) {
-            headers.push(h);
-        }
+    let safe_ct = sanitize_upstream_content_type(content_type);
+    if let Some(h) = make_header(b"Content-Type", &safe_ct) {
+        headers.push(h);
     }
 
     let status = if has_range_header {
@@ -1063,6 +1497,7 @@ struct ChunkedRangeReader {
     next_offset: u64,
     end_inclusive: u64,
     current_chunk_end_inclusive: u64,
+    expected_total: Option<u64>,
     single_200_mode: bool,
     skip_bytes: u64,
     retries_for_current_pos: u8,
@@ -1077,6 +1512,7 @@ impl ChunkedRangeReader {
         start_offset: u64,
         end_inclusive: u64,
         current_chunk_end_inclusive: u64,
+        expected_total: Option<u64>,
         single_200_mode: bool,
         skip_bytes: u64,
     ) -> Self {
@@ -1089,6 +1525,7 @@ impl ChunkedRangeReader {
             next_offset: start_offset,
             end_inclusive,
             current_chunk_end_inclusive,
+            expected_total,
             single_200_mode,
             skip_bytes,
             retries_for_current_pos: 0,
@@ -1137,12 +1574,14 @@ impl ChunkedRangeReader {
             ));
         };
 
-        if start != self.next_offset || total.is_some_and(|t| end >= t) {
+        if start != self.next_offset
+            || total.is_some_and(|t| end >= t || Some(t) != self.expected_total)
+        {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!(
-                    "Upstream returned mismatched 206 Content-Range {}-{} (expected start {})",
-                    start, end, self.next_offset
+                    "Upstream returned mismatched 206 Content-Range {}-{} (expected start {}, total {:?})",
+                    start, end, self.next_offset, self.expected_total
                 ),
             ));
         }
@@ -1160,9 +1599,10 @@ impl Read for ChunkedRangeReader {
         }
 
         if self.leftover_pos < self.leftover.len() {
-            let remaining_req = (self.end_inclusive - self.next_offset + 1) as usize;
+            let remaining_req =
+                (self.end_inclusive - self.next_offset + 1).min(buf.len() as u64) as usize;
             let avail = self.leftover.len() - self.leftover_pos;
-            let to_copy = avail.min(buf.len()).min(remaining_req);
+            let to_copy = avail.min(remaining_req);
             buf[..to_copy]
                 .copy_from_slice(&self.leftover[self.leftover_pos..self.leftover_pos + to_copy]);
             self.leftover_pos += to_copy;
@@ -1528,8 +1968,14 @@ mod tests {
         )
         .is_ok());
         assert!(is_allowed_proxy_url("https://googlevideo.com/videoplayback").is_ok());
-        assert!(is_allowed_proxy_url("http://RR1.GOOGLEVIDEO.COM/videoplayback").is_ok());
+        assert!(is_allowed_proxy_url("https://RR1.GOOGLEVIDEO.COM:443/videoplayback").is_ok());
 
+        // Reject http://, userinfo credentials, non-443 ports, and non-googlevideo hosts
+        assert!(is_allowed_proxy_url("http://RR1.GOOGLEVIDEO.COM/videoplayback").is_err());
+        assert!(is_allowed_proxy_url("https://user@rr1.googlevideo.com/videoplayback").is_err());
+        assert!(is_allowed_proxy_url("https://user:pass@rr1.googlevideo.com/videoplayback").is_err());
+        assert!(is_allowed_proxy_url("https://rr1.googlevideo.com:8443/videoplayback").is_err());
+        assert!(is_allowed_proxy_url("https://rr1.googlevideo.com:80/videoplayback").is_err());
         assert!(is_allowed_proxy_url("http://localhost:8080/stream").is_err());
         assert!(is_allowed_proxy_url("http://127.0.0.1:6800/jsonrpc").is_err());
         assert!(is_allowed_proxy_url("https://example.com/file.mp4").is_err());
@@ -1544,7 +1990,7 @@ mod tests {
         let payload = Arc::new(make_deterministic_payload(total_size));
         let upstream = spawn_mock_upstream(Arc::clone(&payload), false, false);
 
-        let proxy = RangeProxyState::start().expect("start proxy");
+        let proxy = RangeProxyState::start_for_mock_tests().expect("start proxy");
         let proxy_url = proxy
             .register_target_for_test(
                 upstream.base_url.clone(),
@@ -1607,7 +2053,7 @@ mod tests {
         let payload = Arc::new(make_deterministic_payload(total_size));
         let upstream = spawn_mock_upstream(Arc::clone(&payload), false, false);
 
-        let proxy = RangeProxyState::start().expect("start proxy");
+        let proxy = RangeProxyState::start_for_mock_tests().expect("start proxy");
         let proxy_url = proxy
             .register_target_for_test(upstream.base_url.clone(), vec![])
             .expect("register test target");
@@ -1651,7 +2097,7 @@ mod tests {
         let payload = Arc::new(make_deterministic_payload(total_size));
         let upstream = spawn_mock_upstream(Arc::clone(&payload), false, false);
 
-        let proxy = RangeProxyState::start().expect("start proxy");
+        let proxy = RangeProxyState::start_for_mock_tests().expect("start proxy");
         let proxy_url = proxy
             .register_target_for_test(upstream.base_url.clone(), vec![])
             .expect("register test target");
@@ -1722,7 +2168,7 @@ mod tests {
 
     #[test]
     fn test_max_proxy_targets_eviction_and_deduplication() {
-        let proxy = RangeProxyState::start().expect("start proxy");
+        let proxy = RangeProxyState::start_for_mock_tests().expect("start proxy");
 
         let first_url = proxy
             .register_target(
@@ -1783,7 +2229,7 @@ mod tests {
         let payload = Arc::new(make_deterministic_payload(total_size));
         let upstream = spawn_mock_upstream(Arc::clone(&payload), true, false);
 
-        let proxy = RangeProxyState::start().expect("start proxy");
+        let proxy = RangeProxyState::start_for_mock_tests().expect("start proxy");
         let proxy_url = proxy
             .register_target_for_test(upstream.base_url.clone(), vec![])
             .expect("register test target");
@@ -1822,7 +2268,7 @@ mod tests {
         let payload = Arc::new(make_deterministic_payload(total_size));
         let upstream = spawn_mock_upstream(Arc::clone(&payload), false, true);
 
-        let proxy = RangeProxyState::start().expect("start proxy");
+        let proxy = RangeProxyState::start_for_mock_tests().expect("start proxy");
         let proxy_url = proxy
             .register_target_for_test(upstream.base_url.clone(), vec![])
             .expect("register test target");
@@ -1866,19 +2312,24 @@ mod tests {
 
     #[test]
     fn test_strips_accept_encoding_while_forwarding_user_agent() {
-        let sanitized = sanitize_forwarded_headers(&[
+        let sanitized = validate_and_sanitize_forwarded_headers(&[
             "Accept-Encoding: gzip, deflate, br".to_string(),
             "accept-encoding: zstd".to_string(),
             "Range: bytes=0-100".to_string(),
             "Host: evil.example".to_string(),
             "User-Agent: PDM-Agent/2.0".to_string(),
             "Referer: https://www.youtube.com/".to_string(),
-        ]);
+        ])
+        .expect("valid headers");
+        let pairs: Vec<(String, String)> = sanitized
+            .iter()
+            .map(|(n, v)| (n.as_str().to_string(), v.to_str().unwrap().to_string()))
+            .collect();
         assert_eq!(
-            sanitized,
+            pairs,
             vec![
-                ("User-Agent".to_string(), "PDM-Agent/2.0".to_string()),
-                ("Referer".to_string(), "https://www.youtube.com/".to_string()),
+                ("user-agent".to_string(), "PDM-Agent/2.0".to_string()),
+                ("referer".to_string(), "https://www.youtube.com/".to_string()),
             ]
         );
 
@@ -1915,7 +2366,7 @@ mod tests {
             }
         });
 
-        let proxy = RangeProxyState::start().expect("start proxy");
+        let proxy = RangeProxyState::start_for_mock_tests().expect("start proxy");
         let proxy_url = proxy
             .register_target_for_test(
                 format!("http://127.0.0.1:{}/videoplayback", port),
@@ -1980,9 +2431,7 @@ mod tests {
                         break;
                     }
                 }
-                let hdr = format!(
-                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-1023/1024\r\nContent-Length: 1024\r\nConnection: close\r\n\r\n"
-                );
+                let hdr = "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-1023/1024\r\nContent-Length: 1024\r\nConnection: close\r\n\r\n".to_string();
                 let _ = stream.write_all(hdr.as_bytes());
                 let _ = stream.write_all(&allowed_payload_clone);
             }
@@ -2023,7 +2472,7 @@ mod tests {
             }
         });
 
-        let proxy = RangeProxyState::start().expect("start proxy");
+        let proxy = RangeProxyState::start_for_mock_tests().expect("start proxy");
         proxy.allow_test_redirect_origin(&format!("127.0.0.1:{}", allowed_port));
 
         let secret_proxy_url = proxy
@@ -2161,7 +2610,7 @@ mod tests {
             }
         });
 
-        let proxy = RangeProxyState::start().expect("start proxy");
+        let proxy = RangeProxyState::start_for_mock_tests().expect("start proxy");
         let subchunk_url = proxy
             .register_target_for_test(format!("http://127.0.0.1:{}/subchunk", port), vec![])
             .expect("register subchunk");
@@ -2215,7 +2664,7 @@ mod tests {
             vec![403, 403],
         );
 
-        let proxy = RangeProxyState::start().expect("start proxy");
+        let proxy = RangeProxyState::start_for_mock_tests().expect("start proxy");
         proxy.set_retry_delays_for_test(vec![
             Duration::from_millis(10),
             Duration::from_millis(20),
@@ -2245,7 +2694,7 @@ mod tests {
         let get_upstream =
             spawn_mock_upstream_with_statuses(Arc::clone(&payload), false, false, vec![503]);
 
-        let proxy = RangeProxyState::start().expect("start proxy");
+        let proxy = RangeProxyState::start_for_mock_tests().expect("start proxy");
         proxy.set_retry_delays_for_test(vec![
             Duration::from_millis(10),
             Duration::from_millis(20),
@@ -2298,7 +2747,7 @@ mod tests {
         let post_ok_upstream =
             spawn_mock_upstream_with_statuses(Arc::clone(&payload), false, false, Vec::new());
 
-        let proxy = RangeProxyState::start().expect("start proxy");
+        let proxy = RangeProxyState::start_for_mock_tests().expect("start proxy");
         proxy.set_retry_delays_for_test(vec![
             Duration::from_millis(10),
             Duration::from_millis(20),
@@ -2349,5 +2798,454 @@ mod tests {
         assert_eq!(post_ok_get_status, reqwest::StatusCode::FORBIDDEN);
         // 1 attempt for initial HEAD + 1 attempt for post-success GET (no initial retry)
         assert_eq!(post_ok_upstream.recorded_ranges.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn test_public_ip_only_resolver_blocks_non_public_ips() {
+        let non_public = [
+            "127.0.0.1",
+            "10.0.0.1",
+            "172.16.0.1",
+            "192.168.1.10",
+            "169.254.169.254",
+            "100.64.0.1",
+            "0.0.0.0",
+            "224.0.0.1",
+            "192.0.2.1",
+            "198.18.0.1",
+            "240.0.0.1",
+            "::1",
+            "::",
+            "fe80::1",
+            "fc00::1",
+            "fd12:3456:789a::1",
+            "ff02::1",
+            "2001:db8::1",
+            "::ffff:127.0.0.1",
+            "::ffff:169.254.169.254",
+            "::ffff:10.0.0.1",
+        ];
+        for s in non_public {
+            let ip: IpAddr = s.parse().expect("valid test IP");
+            assert!(!is_public_ip(ip), "expected non-public IP to be blocked: {}", s);
+            assert!(
+                filter_public_socket_addrs(s, vec![SocketAddr::new(ip, 443)]).is_err(),
+                "expected filter_public_socket_addrs to reject {}",
+                s
+            );
+        }
+
+        // Mixed DNS answer containing a public IP and a loopback IP must fail closed
+        let mixed = vec![
+            SocketAddr::new("142.250.190.46".parse().unwrap(), 443),
+            SocketAddr::new("127.0.0.1".parse().unwrap(), 443),
+        ];
+        assert!(filter_public_socket_addrs("rebind.example", mixed).is_err());
+
+        // Pure public IPv4 / IPv6 addresses are permitted
+        let public_ips = ["142.250.190.46", "8.8.8.8", "2606:4700:4700::1111"];
+        for s in public_ips {
+            let ip: IpAddr = s.parse().expect("valid public IP");
+            assert!(is_public_ip(ip), "expected public IP to be allowed: {}", s);
+            assert!(filter_public_socket_addrs(s, vec![SocketAddr::new(ip, 443)]).is_ok());
+        }
+
+        // Production RangeProxyState::start() enforces PublicIpOnlyResolver against localhost DNS
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind probe");
+        let port = listener.local_addr().unwrap().port();
+        let prod_proxy = RangeProxyState::start().expect("start prod proxy");
+
+        // Direct resolver test for "localhost"
+        let resolved_localhost = prod_proxy.runtime.block_on(async {
+            use reqwest::dns::Resolve;
+            PublicIpOnlyResolver
+                .resolve("localhost".parse().unwrap())
+                .await
+        });
+        assert!(
+            resolved_localhost.is_err(),
+            "PublicIpOnlyResolver must reject localhost"
+        );
+
+        let proxy_url = prod_proxy
+            .register_target_for_test(format!("http://localhost:{}/videoplayback", port), vec![])
+            .expect("register test target");
+        let status = prod_proxy.runtime.block_on(async {
+            reqwest::Client::new()
+                .get(&proxy_url)
+                .send()
+                .await
+                .expect("GET prod proxy")
+                .status()
+        });
+        assert_eq!(status, reqwest::StatusCode::BAD_GATEWAY);
+    }
+
+    #[test]
+    fn test_host_and_sec_fetch_site_csrf_and_mime_hardening() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind html upstream");
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut writer = stream.try_clone().unwrap();
+                let mut reader = BufReader::new(stream);
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    if line.trim_end_matches(&['\r', '\n'][..]).is_empty() {
+                        break;
+                    }
+                }
+                let body = b"<script>alert(1)</script>";
+                let hdr = format!(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-{}/{}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len() - 1,
+                    body.len(),
+                    body.len()
+                );
+                let _ = writer.write_all(hdr.as_bytes());
+                let _ = writer.write_all(body);
+                let _ = writer.flush();
+            }
+        });
+
+        let proxy = RangeProxyState::start_for_mock_tests().expect("start proxy");
+        let proxy_url = proxy
+            .register_target_for_test(format!("http://127.0.0.1:{}/videoplayback", port), vec![])
+            .expect("register");
+
+        let (bad_host_status, cross_site_status, same_origin_status, nosniff, ct) =
+            proxy.runtime.block_on(async {
+                let client = reqwest::Client::new();
+                let bad_host = client
+                    .get(&proxy_url)
+                    .header("Host", "evil.example:80")
+                    .send()
+                    .await
+                    .expect("bad Host GET");
+                let cross_site = client
+                    .get(&proxy_url)
+                    .header("Sec-Fetch-Site", "cross-site")
+                    .send()
+                    .await
+                    .expect("cross-site GET");
+                let same_origin = client
+                    .get(&proxy_url)
+                    .header("Sec-Fetch-Site", "same-origin")
+                    .header("Range", "bytes=0-")
+                    .send()
+                    .await
+                    .expect("same-origin GET");
+                let nosniff = same_origin
+                    .headers()
+                    .get("x-content-type-options")
+                    .and_then(|v| v.to_str().ok())
+                    .map(|s| s.to_string());
+                let ct = same_origin
+                    .headers()
+                    .get("content-type")
+                    .and_then(|v| v.to_str().ok())
+                    .map(|s| s.to_string());
+                (
+                    bad_host.status(),
+                    cross_site.status(),
+                    same_origin.status(),
+                    nosniff,
+                    ct,
+                )
+            });
+
+        assert_eq!(bad_host_status, reqwest::StatusCode::FORBIDDEN);
+        assert_eq!(cross_site_status, reqwest::StatusCode::FORBIDDEN);
+        assert_eq!(same_origin_status, reqwest::StatusCode::PARTIAL_CONTENT);
+        assert_eq!(nosniff.as_deref(), Some("nosniff"));
+        assert_eq!(ct.as_deref(), Some("application/octet-stream"));
+        assert_eq!(
+            sanitize_upstream_content_type(Some("video/mp4; codecs=\"avc1.640028\"")),
+            "video/mp4"
+        );
+        assert_eq!(
+            sanitize_upstream_content_type(Some("image/svg+xml")),
+            "application/octet-stream"
+        );
+    }
+
+    #[test]
+    fn test_forwarded_header_bounds_allowlist_and_control_chars() {
+        let proxy = RangeProxyState::start_for_mock_tests().expect("start proxy");
+        let valid_url = "https://rr1---sn-test.googlevideo.com/videoplayback?id=bounds".to_string();
+
+        // > MAX_FORWARDED_HEADERS rejected
+        let too_many: Vec<String> = (0..=MAX_FORWARDED_HEADERS)
+            .map(|i| format!("User-Agent: Agent-{}", i))
+            .collect();
+        assert!(proxy.register_target(valid_url.clone(), too_many).is_err());
+
+        // > MAX_HEADER_LINE_BYTES rejected
+        let oversized = vec![format!("User-Agent: {}", "a".repeat(MAX_HEADER_LINE_BYTES))];
+        assert!(proxy.register_target(valid_url.clone(), oversized).is_err());
+
+        // ASCII control chars rejected
+        for bad in [
+            "User-Agent: bad\r\nX-Injected: 1",
+            "Cookie: a=1\0b=2",
+            "Referer: https://youtube.com/\x7f",
+            "User-Agent: tab\tval",
+        ] {
+            assert!(
+                proxy
+                    .register_target(valid_url.clone(), vec![bad.to_string()])
+                    .is_err(),
+                "expected control char rejection for {:?}",
+                bad
+            );
+        }
+
+        // Malformed header rejected
+        assert!(proxy
+            .register_target(valid_url.clone(), vec!["NoColonHere".to_string()])
+            .is_err());
+        assert!(proxy
+            .register_target(valid_url.clone(), vec![": empty-name".to_string()])
+            .is_err());
+
+        // Allowlist keeps only permitted headers
+        let sanitized = validate_and_sanitize_forwarded_headers(&[
+            "User-Agent: PDM/1.0".to_string(),
+            "Referer: https://www.youtube.com/".to_string(),
+            "Cookie: k=v".to_string(),
+            "Origin: https://www.youtube.com".to_string(),
+            "Accept: */*".to_string(),
+            "Accept-Language: en-US".to_string(),
+            "Authorization: Bearer secret".to_string(),
+            "X-Evil-Header: nope".to_string(),
+        ])
+        .expect("allowlist check");
+        assert_eq!(sanitized.len(), 6);
+        assert!(!sanitized
+            .iter()
+            .any(|(n, _)| n.as_str() == "authorization" || n.as_str() == "x-evil-header"));
+    }
+
+    #[test]
+    fn test_coalesced_initial_retry_serializes_concurrent_connections() {
+        let payload = Arc::new(make_deterministic_payload(256 * 1024));
+        let upstream = spawn_mock_upstream_with_statuses(
+            Arc::clone(&payload),
+            false,
+            false,
+            vec![403, 503],
+        );
+
+        let proxy = RangeProxyState::start_for_mock_tests().expect("start proxy");
+        proxy.set_retry_delays_for_test(vec![
+            Duration::from_millis(25),
+            Duration::from_millis(25),
+        ]);
+        let proxy_url = proxy
+            .register_target_for_test(upstream.base_url.clone(), vec![])
+            .expect("register target");
+
+        let results = proxy.runtime.block_on(async {
+            let client = reqwest::Client::new();
+            let mut tasks = Vec::new();
+            for _ in 0..6 {
+                let c = client.clone();
+                let u = proxy_url.clone();
+                tasks.push(tauri::async_runtime::TokioHandle::current().spawn(async move {
+                    let resp = c.get(&u).header("Range", "bytes=0-").send().await.unwrap();
+                    let status = resp.status();
+                    let bytes = resp.bytes().await.unwrap();
+                    (status, bytes)
+                }));
+            }
+            let mut out = Vec::new();
+            for t in tasks {
+                out.push(t.await.unwrap());
+            }
+            out
+        });
+
+        for (status, bytes) in results {
+            assert_eq!(status, reqwest::StatusCode::PARTIAL_CONTENT);
+            assert_eq!(bytes.as_ref(), payload.as_slice());
+        }
+        // 2 initial failed probes + 1 successful coalesced probe + 5 parallel fast-path requests = 8 total
+        // (Without coalescing, 6 concurrent callers would multiply initial retries up to 18 requests.)
+        let total_upstream_requests = upstream.recorded_ranges.lock().unwrap().len();
+        assert_eq!(total_upstream_requests, 8);
+    }
+
+    #[test]
+    fn test_chunked_reader_rejects_mismatched_content_range_total_across_chunks() {
+        let total_size = 10 * 1024 * 1024;
+        let payload = Arc::new(make_deterministic_payload(total_size));
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mismatch server");
+        let port = listener.local_addr().unwrap().port();
+        let payload_ref = Arc::clone(&payload);
+
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let payload_ref = Arc::clone(&payload_ref);
+                std::thread::spawn(move || {
+                    let mut writer = stream.try_clone().unwrap();
+                    let mut reader = BufReader::new(stream);
+                    loop {
+                        let mut req_line = String::new();
+                        if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+                            break;
+                        }
+                        let mut range_hdr = None;
+                        loop {
+                            let mut line = String::new();
+                            if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                                return;
+                            }
+                            let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
+                            if trimmed.is_empty() {
+                                break;
+                            }
+                            if let Some((n, v)) = trimmed.split_once(':') {
+                                if n.trim().eq_ignore_ascii_case("Range") {
+                                    range_hdr = Some(v.trim().to_string());
+                                }
+                            }
+                        }
+                        let Some(r) = range_hdr else { break };
+                        let (start, end_opt) = parse_range_header(&r).unwrap();
+                        let end = end_opt
+                            .unwrap_or((total_size as u64) - 1)
+                            .min((total_size as u64) - 1);
+                        let slice = &payload_ref[start as usize..=end as usize];
+                        // First chunk reports real total; subsequent chunk lies about total!
+                        let reported_total = if start == 0 {
+                            total_size
+                        } else {
+                            total_size * 2
+                        };
+                        let hdr = format!(
+                            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {}-{}/{}\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
+                            start,
+                            end,
+                            reported_total,
+                            slice.len()
+                        );
+                        if writer.write_all(hdr.as_bytes()).is_err()
+                            || writer.write_all(slice).is_err()
+                            || writer.flush().is_err()
+                        {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let proxy = RangeProxyState::start_for_mock_tests().expect("start proxy");
+        let proxy_url = proxy
+            .register_target_for_test(format!("http://127.0.0.1:{}/mismatch", port), vec![])
+            .expect("register");
+
+        let body_res = proxy.runtime.block_on(async {
+            reqwest::Client::builder()
+                .timeout(Duration::from_secs(3))
+                .build()
+                .expect("build client")
+                .get(&proxy_url)
+                .header("Range", "bytes=0-")
+                .header("Connection", "close")
+                .send()
+                .await
+                .expect("GET header")
+                .bytes()
+                .await
+        });
+        assert!(
+            body_res.is_err(),
+            "expected stream abort when second chunk Content-Range total mismatches"
+        );
+    }
+
+    #[test]
+    fn test_lru_eviction_preserves_recently_accessed_target() {
+        let proxy = RangeProxyState::start_for_mock_tests().expect("start proxy");
+
+        let url0 = proxy
+            .register_target(
+                "https://rr1---sn-test.googlevideo.com/videoplayback?lru=0".to_string(),
+                vec![],
+            )
+            .expect("register 0");
+        let url1 = proxy
+            .register_target(
+                "https://rr1---sn-test.googlevideo.com/videoplayback?lru=1".to_string(),
+                vec![],
+            )
+            .expect("register 1");
+
+        for i in 2..MAX_PROXY_TARGETS {
+            proxy
+                .register_target(
+                    format!(
+                        "https://rr1---sn-test.googlevideo.com/videoplayback?lru={}",
+                        i
+                    ),
+                    vec![],
+                )
+                .expect("register filler");
+        }
+
+        let token0 = url0.rsplit('/').next().unwrap();
+        let token1 = url1.rsplit('/').next().unwrap();
+
+        // Touch token0 so token1 becomes the least recently accessed entry
+        assert!(proxy.get_target(token0).is_some());
+
+        // Inserting one more target must evict token1, NOT token0
+        proxy
+            .register_target(
+                "https://rr1---sn-test.googlevideo.com/videoplayback?lru=overflow".to_string(),
+                vec![],
+            )
+            .expect("register overflow");
+
+        assert!(
+            proxy.get_target(token0).is_some(),
+            "recently accessed target should be retained by LRU"
+        );
+        assert!(
+            proxy.get_target(token1).is_none(),
+            "least-recently-used target should be evicted"
+        );
+    }
+
+    #[test]
+    fn test_concurrency_limit_returns_503_when_saturated() {
+        let proxy = RangeProxyState::start_for_mock_tests().expect("start proxy");
+        let target_url = proxy
+            .register_target(
+                "https://rr1---sn-test.googlevideo.com/videoplayback?busy=1".to_string(),
+                vec![],
+            )
+            .expect("register");
+
+        proxy
+            .worker_pool
+            .active_requests
+            .store(MAX_CONCURRENT_PROXY_REQUESTS, Ordering::SeqCst);
+
+        let status = proxy.runtime.block_on(async {
+            reqwest::Client::new()
+                .get(&target_url)
+                .send()
+                .await
+                .expect("busy GET")
+                .status()
+        });
+
+        proxy.worker_pool.active_requests.store(0, Ordering::SeqCst);
+        assert_eq!(status, reqwest::StatusCode::SERVICE_UNAVAILABLE);
     }
 }

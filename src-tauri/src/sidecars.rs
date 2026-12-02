@@ -1,0 +1,906 @@
+use std::fs;
+use std::net::IpAddr;
+use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
+use tauri::{Emitter, Manager};
+use tauri_plugin_http::reqwest;
+use tauri_plugin_shell::process::CommandEvent;
+use tauri_plugin_shell::ShellExt;
+
+use crate::range_proxy::{is_public_ip, RangeProxyState};
+
+const MAX_SIDECAR_OUTPUT_BYTES: usize = 512 * 1024;
+const MAX_TASK_ID_LEN: usize = 128;
+const MAX_FORMAT_ID_LEN: usize = 64;
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct YtdlpDownloadResult {
+    pub code: i32,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FfmpegAudioInput {
+    pub path: String,
+    pub language: Option<String>,
+    pub label: Option<String>,
+    pub is_default: Option<bool>,
+}
+
+#[derive(Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SidecarProgressPayload {
+    task_id: String,
+    line: String,
+}
+
+struct ValidatedFfmpegAudio {
+    path: String,
+    language: String,
+    label: String,
+    is_default: bool,
+}
+
+struct StreamingOutput {
+    code: i32,
+    stdout: String,
+    stderr: String,
+}
+
+pub(crate) fn path_for_cli(path: &Path) -> String {
+    #[cfg(target_os = "windows")]
+    {
+        let raw = path.to_string_lossy();
+        if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+            return format!(r"\\{}", unc);
+        }
+        if let Some(stripped) = raw.strip_prefix(r"\\?\") {
+            return stripped.to_string();
+        }
+        raw.into_owned()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        path.to_string_lossy().into_owned()
+    }
+}
+
+pub(crate) fn is_public_http_url(raw_url: &str) -> Result<reqwest::Url, String> {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() {
+        return Err("URL must not be empty".to_string());
+    }
+    if trimmed.starts_with('-') {
+        return Err("URL must not start with '-'".to_string());
+    }
+    if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("URL must not contain whitespace or control characters".to_string());
+    }
+
+    let parsed = reqwest::Url::parse(trimmed).map_err(|e| format!("Invalid URL: {}", e))?;
+    match parsed.scheme() {
+        "http" | "https" => {}
+        other => {
+            return Err(format!(
+                "Disallowed URL scheme '{}' (expected http or https)",
+                other
+            ))
+        }
+    }
+
+    let host_raw = parsed
+        .host_str()
+        .ok_or_else(|| "URL is missing a host".to_string())?;
+    let host = host_raw.trim_end_matches('.').to_ascii_lowercase();
+    if host.is_empty()
+        || host == "localhost"
+        || host.ends_with(".localhost")
+        || host.ends_with(".local")
+        || host.ends_with(".internal")
+    {
+        return Err(format!("Disallowed private or local host '{}'", host));
+    }
+
+    let host_unbracketed = host.trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = host_unbracketed.parse::<IpAddr>() {
+        if !is_public_ip(ip) {
+            return Err(format!("Disallowed non-public IP host '{}'", ip));
+        }
+    }
+
+    Ok(parsed)
+}
+
+fn validate_task_id(task_id: &str) -> Result<String, String> {
+    let trimmed = task_id.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_TASK_ID_LEN {
+        return Err("Invalid taskId length".to_string());
+    }
+    if trimmed.chars().any(|c| c.is_control()) {
+        return Err("taskId must not contain control characters".to_string());
+    }
+    Ok(trimmed.to_string())
+}
+
+fn validate_ytdlp_stream_url(
+    raw_url: &str,
+    range_proxy_target: Option<&str>,
+    range_proxy: &RangeProxyState,
+) -> Result<reqwest::Url, String> {
+    if let Some(token_raw) = range_proxy_target.map(str::trim).filter(|s| !s.is_empty()) {
+        let trimmed = raw_url.trim();
+        if trimmed.is_empty()
+            || trimmed.starts_with('-')
+            || trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
+        {
+            return Err("Invalid range proxy stream URL".to_string());
+        }
+        let parsed = reqwest::Url::parse(trimmed)
+            .map_err(|e| format!("Invalid range proxy stream URL: {}", e))?;
+        let expected_path = format!("/stream/{}", token_raw);
+        if parsed.scheme() != "http"
+            || parsed.host_str() != Some("127.0.0.1")
+            || parsed.port() != Some(range_proxy.port())
+            || parsed.path() != expected_path
+            || parsed.query().is_some()
+            || parsed.fragment().is_some()
+            || !parsed.username().is_empty()
+            || parsed.password().is_some()
+            || !range_proxy.has_target(token_raw)
+        {
+            return Err("Stream URL does not match registered range proxy target".to_string());
+        }
+        return Ok(parsed);
+    }
+
+    is_public_http_url(raw_url)
+}
+
+pub(crate) fn sanitize_sidecar_filename(raw: &str) -> Result<String, String> {
+    let mut cleaned = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        #[cfg(windows)]
+        let is_disallowed_sep = matches!(ch, '/' | '\\' | ':');
+        #[cfg(not(windows))]
+        let is_disallowed_sep = matches!(ch, '/' | '\\');
+
+        if ch.is_control() || is_disallowed_sep {
+            continue;
+        }
+        cleaned.push(ch);
+    }
+    let trimmed = cleaned.trim().trim_start_matches(['-', '.']);
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        return Err("Invalid output filename".to_string());
+    }
+    if trimmed.len() > 255 {
+        return Err("Output filename exceeds 255 bytes".to_string());
+    }
+    Ok(trimmed.to_string())
+}
+
+pub(crate) fn resolve_ytdlp_download_filename(filename: Option<&str>) -> Result<String, String> {
+    match filename.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => sanitize_sidecar_filename(raw),
+        None => Ok("%(title)s.%(ext)s".to_string()),
+    }
+}
+
+pub(crate) fn validate_format_id(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_FORMAT_ID_LEN {
+        return Err("Invalid formatId length".to_string());
+    }
+    if trimmed.starts_with('-') {
+        return Err("formatId must not start with '-'".to_string());
+    }
+    if !trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'+' | b'.' | b'-'))
+    {
+        return Err("formatId contains disallowed characters".to_string());
+    }
+    Ok(trimmed.to_string())
+}
+
+pub(crate) fn validate_output_dir(raw_dir: &str, allowed_roots: &[PathBuf]) -> Result<PathBuf, String> {
+    let trimmed = raw_dir.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control()) {
+        return Err("Invalid output directory".to_string());
+    }
+    let path = Path::new(trimmed);
+    if !path.is_absolute() {
+        return Err("Output directory must be an absolute path".to_string());
+    }
+    if path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err("Output directory must not contain '..' components".to_string());
+    }
+
+    if path.exists() {
+        let meta = fs::symlink_metadata(path)
+            .map_err(|e| format!("Failed to inspect output directory: {}", e))?;
+        if meta.file_type().is_symlink() {
+            let canon = fs::canonicalize(path)
+                .map_err(|e| format!("Failed to canonicalize output directory: {}", e))?;
+            if !canon.is_dir() || !allowed_roots.iter().any(|r| canon.starts_with(r)) {
+                return Err("Permission denied: Output directory is outside allowed download roots".to_string());
+            }
+            return Ok(canon);
+        }
+        let canon = fs::canonicalize(path)
+            .map_err(|e| format!("Failed to canonicalize output directory: {}", e))?;
+        if !canon.is_dir() || !allowed_roots.iter().any(|r| canon.starts_with(r)) {
+            return Err("Permission denied: Output directory is outside allowed download roots".to_string());
+        }
+        return Ok(canon);
+    }
+
+    let existing_ancestor = path
+        .ancestors()
+        .skip(1)
+        .find(|anc| anc.exists())
+        .ok_or_else(|| "Output directory has no existing parent directory".to_string())?;
+
+    let canon_ancestor = fs::canonicalize(existing_ancestor)
+        .map_err(|e| format!("Failed to canonicalize parent directory: {}", e))?;
+    if !canon_ancestor.is_dir() || !allowed_roots.iter().any(|r| canon_ancestor.starts_with(r)) {
+        return Err("Permission denied: Output directory parent is outside allowed download roots".to_string());
+    }
+
+    fs::create_dir_all(path).map_err(|e| format!("Failed to create output directory: {}", e))?;
+    let canon = fs::canonicalize(path)
+        .map_err(|e| format!("Failed to canonicalize created output directory: {}", e))?;
+    if !canon.is_dir() || !allowed_roots.iter().any(|r| canon.starts_with(r)) {
+        return Err("Permission denied: Created output directory escaped allowed download roots".to_string());
+    }
+    Ok(canon)
+}
+
+fn validate_safe_file_name_component(name: &str) -> Result<String, String> {
+    #[cfg(windows)]
+    let has_disallowed_colon = name.contains(':');
+    #[cfg(not(windows))]
+    let has_disallowed_colon = false;
+
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.starts_with('-')
+        || has_disallowed_colon
+        || name.contains('/')
+        || name.contains('\\')
+        || name.chars().any(|c| c.is_control())
+    {
+        return Err(format!("Unsafe filename component '{}'", name));
+    }
+    Ok(name.to_string())
+}
+
+pub(crate) fn validate_ffmpeg_input_file(
+    raw_path: &str,
+    allowed_roots: &[PathBuf],
+) -> Result<String, String> {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control()) {
+        return Err("Invalid FFmpeg input path".to_string());
+    }
+    let p = Path::new(trimmed);
+    if !p.is_absolute() {
+        return Err("FFmpeg input path must be absolute".to_string());
+    }
+    let _ = fs::symlink_metadata(p).map_err(|e| format!("FFmpeg input file missing: {}", e))?;
+    let canon = fs::canonicalize(p)
+        .map_err(|e| format!("Failed to canonicalize FFmpeg input path: {}", e))?;
+    if !canon.is_file() {
+        return Err("FFmpeg input path must refer to a regular file".to_string());
+    }
+    if !allowed_roots.iter().any(|r| canon.starts_with(r)) {
+        return Err("Permission denied: FFmpeg input file is outside allowed download roots".to_string());
+    }
+    let file_name = canon
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| "FFmpeg input path has invalid UTF-8 filename".to_string())?;
+    validate_safe_file_name_component(file_name)?;
+    Ok(path_for_cli(&canon))
+}
+
+pub(crate) fn validate_ffmpeg_output_path(
+    raw_path: &str,
+    allowed_roots: &[PathBuf],
+) -> Result<String, String> {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control()) {
+        return Err("Invalid FFmpeg output path".to_string());
+    }
+    let p = Path::new(trimmed);
+    if !p.is_absolute() {
+        return Err("FFmpeg output path must be absolute".to_string());
+    }
+    if p.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err("FFmpeg output path must not contain '..' components".to_string());
+    }
+    let parent = p
+        .parent()
+        .ok_or_else(|| "FFmpeg output path must have a parent directory".to_string())?;
+    let file_name = p
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| "FFmpeg output path is missing filename".to_string())?;
+    let safe_name = validate_safe_file_name_component(file_name)?;
+
+    let canon_parent = fs::canonicalize(parent)
+        .map_err(|e| format!("FFmpeg output parent directory missing: {}", e))?;
+    if !canon_parent.is_dir() || !allowed_roots.iter().any(|r| canon_parent.starts_with(r)) {
+        return Err("Permission denied: FFmpeg output path is outside allowed download roots".to_string());
+    }
+
+    let final_path = canon_parent.join(safe_name);
+    if final_path
+        .symlink_metadata()
+        .is_ok_and(|m| m.file_type().is_symlink())
+    {
+        return Err("Permission denied: FFmpeg output path must not be a symlink".to_string());
+    }
+
+    Ok(path_for_cli(&final_path))
+}
+
+pub(crate) fn validate_ffmpeg_language(lang: Option<&str>) -> Result<String, String> {
+    let Some(raw) = lang.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok("und".to_string());
+    };
+    let lower = raw.to_ascii_lowercase();
+    if lower == "und" {
+        return Ok("und".to_string());
+    }
+    if lower.len() == 3 && lower.bytes().all(|b| b.is_ascii_lowercase()) {
+        Ok(lower)
+    } else {
+        Err(format!("Invalid ISO-639-2 language code '{}'", raw))
+    }
+}
+
+pub(crate) fn sanitize_ffmpeg_label(label: Option<&str>) -> String {
+    let Some(raw) = label else {
+        return String::new();
+    };
+    raw.chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+pub(crate) fn build_ytdlp_extract_args(validated_url: &str) -> Vec<String> {
+    vec![
+        "-f".to_string(),
+        "bestvideo+bestaudio/best".to_string(),
+        "-J".to_string(),
+        "--no-warnings".to_string(),
+        "--extractor-args".to_string(),
+        "youtube:player_client=default".to_string(),
+        "--".to_string(),
+        validated_url.to_string(),
+    ]
+}
+
+pub(crate) fn build_ytdlp_download_args(
+    validated_stream_url: &str,
+    output_dir: &Path,
+    safe_filename: &str,
+    format_id: Option<&str>,
+) -> Vec<String> {
+    let mut args = vec![
+        "-N".to_string(),
+        "16".to_string(),
+        "--no-warnings".to_string(),
+        "--extractor-args".to_string(),
+        "youtube:player_client=default".to_string(),
+    ];
+    if let Some(fid) = format_id {
+        args.push("-f".to_string());
+        args.push(fid.to_string());
+    }
+    let output_template = path_for_cli(&output_dir.join(safe_filename));
+    args.push("-o".to_string());
+    args.push(output_template);
+    args.push("--".to_string());
+    args.push(validated_stream_url.to_string());
+    args
+}
+
+fn build_ffmpeg_mux_args(
+    v_path: &str,
+    audio_inputs: &[ValidatedFfmpegAudio],
+    final_path: &str,
+) -> Vec<String> {
+    let mut args = vec![
+        "-nostdin".to_string(),
+        "-nostats".to_string(),
+        "-loglevel".to_string(),
+        "error".to_string(),
+        "-y".to_string(),
+        "-progress".to_string(),
+        "pipe:1".to_string(),
+        "-i".to_string(),
+        v_path.to_string(),
+    ];
+
+    for input in audio_inputs {
+        args.push("-i".to_string());
+        args.push(input.path.clone());
+    }
+
+    let has_explicit_meta = audio_inputs.len() > 1
+        || audio_inputs
+            .iter()
+            .any(|a| a.language != "und" || !a.label.is_empty());
+
+    if !has_explicit_meta {
+        args.push("-c:v".to_string());
+        args.push("copy".to_string());
+        args.push("-c:a".to_string());
+        args.push("copy".to_string());
+        args.push(final_path.to_string());
+        return args;
+    }
+
+    args.push("-map".to_string());
+    args.push("0:v:0".to_string());
+    for idx in 0..audio_inputs.len() {
+        args.push("-map".to_string());
+        args.push(format!("{}:a:0", idx + 1));
+    }
+
+    args.push("-c:v".to_string());
+    args.push("copy".to_string());
+    args.push("-c:a".to_string());
+    args.push("copy".to_string());
+
+    let default_idx = audio_inputs
+        .iter()
+        .position(|a| a.is_default)
+        .unwrap_or(0);
+
+    for (idx, input) in audio_inputs.iter().enumerate() {
+        args.push(format!("-disposition:a:{}", idx));
+        args.push(if idx == default_idx { "default" } else { "0" }.to_string());
+        if input.language != "und" {
+            args.push(format!("-metadata:s:a:{}", idx));
+            args.push(format!("language={}", input.language));
+        }
+        if !input.label.is_empty() {
+            args.push(format!("-metadata:s:a:{}", idx));
+            args.push(format!("title={}", input.label));
+        }
+    }
+
+    args.push(final_path.to_string());
+    args
+}
+
+fn append_bounded_line(buf: &mut String, line: &str) {
+    if buf.len() >= MAX_SIDECAR_OUTPUT_BYTES {
+        return;
+    }
+    if !buf.is_empty() {
+        buf.push('\n');
+    }
+    let remaining = MAX_SIDECAR_OUTPUT_BYTES.saturating_sub(buf.len());
+    if line.len() <= remaining {
+        buf.push_str(line);
+    } else {
+        let mut end = remaining;
+        while end > 0 && !line.is_char_boundary(end) {
+            end -= 1;
+        }
+        buf.push_str(&line[..end]);
+    }
+}
+
+async fn run_sidecar_streaming(
+    app: &tauri::AppHandle,
+    sidecar_name: &str,
+    fallback_cmd: &str,
+    args: &[String],
+    task_id: &str,
+    progress_event: &str,
+) -> Result<StreamingOutput, String> {
+    let sidecar_spawn = app
+        .shell()
+        .sidecar(sidecar_name)
+        .and_then(|cmd| cmd.args(args).spawn());
+
+    let (mut rx, _child) = match sidecar_spawn {
+        Ok(spawned) => spawned,
+        Err(sidecar_err) => {
+            log::warn!(
+                "Sidecar '{}' spawn failed ({}), falling back to system '{}'",
+                sidecar_name,
+                sidecar_err,
+                fallback_cmd
+            );
+            app.shell()
+                .command(fallback_cmd)
+                .args(args)
+                .spawn()
+                .map_err(|e| format!("Failed to spawn {}: {}", fallback_cmd, e))?
+        }
+    };
+
+    let mut stdout = String::new();
+    let mut stderr = String::new();
+    let mut terminated_code: Option<i32> = None;
+    let mut proc_error: Option<String> = None;
+
+    while let Some(event) = rx.recv().await {
+        match event {
+            CommandEvent::Stdout(bytes) => {
+                let line = String::from_utf8_lossy(&bytes).into_owned();
+                append_bounded_line(&mut stdout, &line);
+                let _ = app.emit(
+                    progress_event,
+                    SidecarProgressPayload {
+                        task_id: task_id.to_string(),
+                        line,
+                    },
+                );
+            }
+            CommandEvent::Stderr(bytes) => {
+                let line = String::from_utf8_lossy(&bytes).into_owned();
+                append_bounded_line(&mut stderr, &line);
+                let _ = app.emit(
+                    progress_event,
+                    SidecarProgressPayload {
+                        task_id: task_id.to_string(),
+                        line,
+                    },
+                );
+            }
+            CommandEvent::Terminated(payload) => {
+                terminated_code = Some(payload.code.unwrap_or(1));
+            }
+            CommandEvent::Error(err) => {
+                append_bounded_line(&mut stderr, &err);
+                proc_error = Some(err);
+            }
+            _ => {}
+        }
+    }
+
+    match terminated_code {
+        Some(code) => Ok(StreamingOutput {
+            code,
+            stdout,
+            stderr,
+        }),
+        None => Err(proc_error.unwrap_or_else(|| {
+            format!("{} exited without termination status", fallback_cmd)
+        })),
+    }
+}
+
+#[tauri::command]
+pub async fn ytdlp_extract_info(
+    app: tauri::AppHandle,
+    video_url: String,
+) -> Result<String, String> {
+    let parsed = is_public_http_url(&video_url)?;
+    let args = build_ytdlp_extract_args(parsed.as_str());
+
+    let sidecar_res = match app.shell().sidecar("pdm-yt-dlp") {
+        Ok(cmd) => cmd.args(&args).output().await,
+        Err(e) => Err(e),
+    };
+
+    let output = match sidecar_res {
+        Ok(out) => out,
+        Err(sidecar_err) => {
+            log::warn!(
+                "Sidecar 'pdm-yt-dlp' failed ({}), falling back to system 'yt-dlp'",
+                sidecar_err
+            );
+            app.shell()
+                .command("yt-dlp")
+                .args(&args)
+                .output()
+                .await
+                .map_err(|e| format!("Failed to execute yt-dlp: {}", e))?
+        }
+    };
+
+    if output.status.success() {
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    } else {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        Err(format!(
+            "yt-dlp exited with code {:?}: {}",
+            output.status.code(),
+            stderr.trim()
+        ))
+    }
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn ytdlp_download_media_stream(
+    app: tauri::AppHandle,
+    range_proxy: tauri::State<'_, Arc<RangeProxyState>>,
+    task_id: String,
+    stream_url: String,
+    output_dir: Option<String>,
+    filename: Option<String>,
+    format_id: Option<String>,
+    range_proxy_target: Option<String>,
+) -> Result<YtdlpDownloadResult, String> {
+    let validated_task_id = validate_task_id(&task_id)?;
+    let validated_url =
+        validate_ytdlp_stream_url(&stream_url, range_proxy_target.as_deref(), &range_proxy)?;
+    let allowed_roots = crate::resolve_allowed_download_roots(&app);
+    let resolved_output_dir = match output_dir.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(dir) => dir.to_string(),
+        None => {
+            let default_dir = app
+                .path()
+                .download_dir()
+                .map_err(|e| format!("Failed to resolve default download directory: {}", e))?;
+            path_for_cli(&default_dir)
+        }
+    };
+    let canon_dir = validate_output_dir(&resolved_output_dir, &allowed_roots)?;
+    let safe_filename = resolve_ytdlp_download_filename(filename.as_deref())?;
+    let validated_format_id = match format_id.as_deref() {
+        Some(fid) if !fid.trim().is_empty() => Some(validate_format_id(fid)?),
+        _ => None,
+    };
+
+    let args = build_ytdlp_download_args(
+        validated_url.as_str(),
+        &canon_dir,
+        &safe_filename,
+        validated_format_id.as_deref(),
+    );
+
+    let out = run_sidecar_streaming(
+        &app,
+        "pdm-yt-dlp",
+        "yt-dlp",
+        &args,
+        &validated_task_id,
+        "ytdlp-download-progress",
+    )
+    .await?;
+
+    Ok(YtdlpDownloadResult {
+        code: out.code,
+        stdout: out.stdout,
+        stderr: out.stderr,
+    })
+}
+
+#[tauri::command]
+pub async fn ffmpeg_mux(
+    app: tauri::AppHandle,
+    task_id: String,
+    v_path: String,
+    audio_inputs: Vec<FfmpegAudioInput>,
+    final_path: String,
+) -> Result<i32, String> {
+    let validated_task_id = validate_task_id(&task_id)?;
+    if audio_inputs.is_empty() {
+        return Err("At least one audio input is required for FFmpeg muxing".to_string());
+    }
+
+    let allowed_roots = crate::resolve_allowed_download_roots(&app);
+    let safe_v_path = validate_ffmpeg_input_file(&v_path, &allowed_roots)?;
+
+    let mut validated_audios = Vec::with_capacity(audio_inputs.len());
+    for audio in &audio_inputs {
+        let safe_a_path = validate_ffmpeg_input_file(&audio.path, &allowed_roots)?;
+        let language = validate_ffmpeg_language(audio.language.as_deref())?;
+        let label = sanitize_ffmpeg_label(audio.label.as_deref());
+        validated_audios.push(ValidatedFfmpegAudio {
+            path: safe_a_path,
+            language,
+            label,
+            is_default: audio.is_default.unwrap_or(false),
+        });
+    }
+
+    let safe_final_path = validate_ffmpeg_output_path(&final_path, &allowed_roots)?;
+    let args = build_ffmpeg_mux_args(&safe_v_path, &validated_audios, &safe_final_path);
+
+    let out = run_sidecar_streaming(
+        &app,
+        "pdm-ffmpeg",
+        "ffmpeg",
+        &args,
+        &validated_task_id,
+        "ffmpeg-progress",
+    )
+    .await?;
+
+    Ok(out.code)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn test_is_public_http_url_validation() {
+        assert!(is_public_http_url("https://www.youtube.com/watch?v=dQw4w9WgXcQ").is_ok());
+        assert!(is_public_http_url("http://example.com/video.mp4").is_ok());
+
+        assert!(is_public_http_url("").is_err());
+        assert!(is_public_http_url("-v").is_err());
+        assert!(is_public_http_url("https://example.com/a b").is_err());
+        assert!(is_public_http_url("https://example.com/a\nb").is_err());
+        assert!(is_public_http_url("file:///etc/passwd").is_err());
+        assert!(is_public_http_url("javascript:alert(1)").is_err());
+        assert!(is_public_http_url("http://localhost:8080/x").is_err());
+        assert!(is_public_http_url("http://127.0.0.1:6800/jsonrpc").is_err());
+        assert!(is_public_http_url("http://169.254.169.254/latest").is_err());
+        assert!(is_public_http_url("http://10.0.0.1/internal").is_err());
+        assert!(is_public_http_url("http://[::1]:8080/").is_err());
+    }
+
+    #[test]
+    fn test_sidecar_filename_and_format_id_sanitization() {
+        assert_eq!(
+            sanitize_sidecar_filename("video-title.mp4").unwrap(),
+            "video-title.mp4"
+        );
+        assert_eq!(
+            sanitize_sidecar_filename("Wait.. What.mp4").unwrap(),
+            "Wait.. What.mp4"
+        );
+        #[cfg(windows)]
+        assert_eq!(
+            sanitize_sidecar_filename("--concat:/etc/passwd\0.mp4").unwrap(),
+            "concatetcpasswd.mp4"
+        );
+        #[cfg(not(windows))]
+        assert_eq!(
+            sanitize_sidecar_filename("--concat:/etc/passwd\0.mp4").unwrap(),
+            "concat:etcpasswd.mp4"
+        );
+        assert_eq!(
+            resolve_ytdlp_download_filename(None).unwrap(),
+            "%(title)s.%(ext)s"
+        );
+        assert_eq!(
+            resolve_ytdlp_download_filename(Some("   ")).unwrap(),
+            "%(title)s.%(ext)s"
+        );
+        assert!(sanitize_sidecar_filename(".").is_err());
+        assert!(sanitize_sidecar_filename("..").is_err());
+        assert!(sanitize_sidecar_filename("---").is_err());
+        assert!(sanitize_sidecar_filename("\0\r\n").is_err());
+
+        assert_eq!(validate_format_id("137+140").unwrap(), "137+140");
+        assert_eq!(validate_format_id("best_mp4.1").unwrap(), "best_mp4.1");
+        assert!(validate_format_id("-exec").is_err());
+        assert!(validate_format_id("137;rm -rf /").is_err());
+        assert!(validate_format_id(&"a".repeat(65)).is_err());
+    }
+
+    #[test]
+    fn test_validate_ytdlp_stream_url_allows_registered_range_proxy_only() {
+        let proxy = RangeProxyState::start_for_mock_tests().expect("start proxy");
+        let proxy_url = proxy
+            .register_target(
+                "https://rr1---sn-test.googlevideo.com/videoplayback?itag=137".to_string(),
+                vec![],
+            )
+            .expect("register");
+        let token = proxy_url.rsplit('/').next().unwrap().to_string();
+
+        assert!(validate_ytdlp_stream_url(&proxy_url, Some(&token), &proxy).is_ok());
+        assert!(validate_ytdlp_stream_url(&proxy_url, Some("wrong-token"), &proxy).is_err());
+        assert!(validate_ytdlp_stream_url(&proxy_url, None, &proxy).is_err());
+        assert!(validate_ytdlp_stream_url("https://cdn.example.com/v.mp4", None, &proxy).is_ok());
+    }
+
+    #[test]
+    fn test_ffmpeg_mux_path_language_and_arg_validation() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("pdm_test_sidecars_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp_dir);
+        let allowed_dir = temp_dir.join("downloads");
+        let foreign_dir = temp_dir.join("foreign");
+        fs::create_dir_all(&allowed_dir).unwrap();
+        fs::create_dir_all(&foreign_dir).unwrap();
+
+        let allowed_canon = allowed_dir.canonicalize().unwrap();
+        let allowed_roots = vec![allowed_canon.clone()];
+
+        let v_file = allowed_dir.join("video.mp4");
+        let a_file = allowed_dir.join("audio.m4a");
+        let foreign_file = foreign_dir.join("evil.mp4");
+        fs::write(&v_file, b"v").unwrap();
+        fs::write(&a_file, b"a").unwrap();
+        fs::write(&foreign_file, b"e").unwrap();
+
+        assert!(validate_ffmpeg_input_file(&v_file.to_string_lossy(), &allowed_roots).is_ok());
+        assert!(
+            validate_ffmpeg_input_file(&foreign_file.to_string_lossy(), &allowed_roots).is_err()
+        );
+        assert!(validate_ffmpeg_input_file("relative.mp4", &allowed_roots).is_err());
+        assert!(validate_ffmpeg_input_file("file:///etc/passwd", &allowed_roots).is_err());
+
+        let final_ok = allowed_dir.join("final.mp4");
+        let final_bad_dash = allowed_dir.join("-flag.mp4");
+        let final_colon = allowed_dir.join("Part 1: Intro.video.mp4");
+        let final_outside = foreign_dir.join("out.mp4");
+        assert!(validate_ffmpeg_output_path(&final_ok.to_string_lossy(), &allowed_roots).is_ok());
+        assert!(
+            validate_ffmpeg_output_path(&final_bad_dash.to_string_lossy(), &allowed_roots).is_err()
+        );
+        #[cfg(not(windows))]
+        {
+            let colon_input = allowed_dir.join("Part 1: Intro.video.mp4");
+            fs::write(&colon_input, b"vc").unwrap();
+            assert!(
+                validate_ffmpeg_input_file(&colon_input.to_string_lossy(), &allowed_roots).is_ok()
+            );
+            assert!(
+                validate_ffmpeg_output_path(&final_colon.to_string_lossy(), &allowed_roots).is_ok()
+            );
+        }
+        #[cfg(windows)]
+        assert!(
+            validate_ffmpeg_output_path(&final_colon.to_string_lossy(), &allowed_roots).is_err()
+        );
+        assert!(
+            validate_ffmpeg_output_path(&final_outside.to_string_lossy(), &allowed_roots).is_err()
+        );
+
+        assert_eq!(validate_ffmpeg_language(Some("eng")).unwrap(), "eng");
+        assert_eq!(validate_ffmpeg_language(Some("und")).unwrap(), "und");
+        assert!(validate_ffmpeg_language(Some("english")).is_err());
+        assert!(validate_ffmpeg_language(Some("en1")).is_err());
+        assert_eq!(
+            sanitize_ffmpeg_label(Some(" English\r\n\0HD ")),
+            "EnglishHD"
+        );
+
+        let args = build_ffmpeg_mux_args(
+            &v_file.to_string_lossy(),
+            &[
+                ValidatedFfmpegAudio {
+                    path: a_file.to_string_lossy().into_owned(),
+                    language: "eng".to_string(),
+                    label: "English".to_string(),
+                    is_default: true,
+                },
+                ValidatedFfmpegAudio {
+                    path: a_file.to_string_lossy().into_owned(),
+                    language: "spa".to_string(),
+                    label: "Spanish".to_string(),
+                    is_default: false,
+                },
+            ],
+            &final_ok.to_string_lossy(),
+        );
+        assert!(args.starts_with(&[
+            "-nostdin".to_string(),
+            "-nostats".to_string(),
+            "-loglevel".to_string(),
+            "error".to_string(),
+            "-y".to_string(),
+            "-progress".to_string(),
+            "pipe:1".to_string(),
+        ]));
+        assert!(args.contains(&"-disposition:a:0".to_string()));
+        assert!(args.contains(&"language=eng".to_string()));
+        assert!(args.contains(&"title=Spanish".to_string()));
+
+        let _ = fs::remove_dir_all(temp_dir);
+    }
+}

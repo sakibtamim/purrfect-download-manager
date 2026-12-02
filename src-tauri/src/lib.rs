@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::thread;
 
 mod range_proxy;
+mod sidecars;
 use tauri::{
     menu::{Menu, MenuItem, CheckMenuItem, PredefinedMenuItem},
     tray::TrayIconBuilder,
@@ -901,25 +902,11 @@ where
     });
 }
 
-pub(crate) fn generate_ephemeral_token() -> String {
-    #[cfg(unix)]
-    {
-        if let Ok(mut file) = std::fs::File::open("/dev/urandom") {
-            use std::io::Read;
-            let mut bytes = [0u8; 16];
-            if file.read_exact(&mut bytes).is_ok() {
-                return bytes.iter().map(|b| format!("{:02x}", b)).collect();
-            }
-        }
-    }
-
-    let time = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let pid = std::process::id();
-    let stack_addr = &time as *const _ as usize;
-    format!("{:016x}{:08x}{:016x}", (time ^ (stack_addr as u128)) as u64, pid, (time >> 64) as u64)
+pub(crate) fn generate_ephemeral_token() -> Result<String, String> {
+    let mut bytes = [0u8; 16];
+    getrandom::getrandom(&mut bytes)
+        .map_err(|e| format!("Failed to generate cryptographically secure token: {}", e))?;
+    Ok(bytes.iter().map(|b| format!("{:02x}", b)).collect())
 }
 
 fn resolve_downloads_folder(
@@ -1116,6 +1103,274 @@ fn validate_and_delete_path(
     }
 }
 
+const SENSITIVE_HOME_DOTDIRS: &[&str] = &[
+    ".ssh",
+    ".gnupg",
+    ".config",
+    ".local",
+    ".pki",
+    ".aws",
+    ".kube",
+    ".gemini",
+];
+
+const BLOCKED_OPEN_EXTENSIONS: &[&str] = &[
+    "exe", "bat", "cmd", "com", "msi", "scr", "pif", "ps1", "vbs", "vbe", "js", "jse", "wsf",
+    "wsh", "sh", "bash", "zsh", "ksh", "csh", "desktop", "appimage", "run",
+];
+
+fn is_sensitive_home_dotdir(dir: &std::path::Path, home_dir: Option<&std::path::Path>) -> bool {
+    let check_under_home = |home: &std::path::Path| -> bool {
+        let Ok(rel) = dir.strip_prefix(home) else {
+            return false;
+        };
+        rel.components()
+            .find_map(|c| match c {
+                std::path::Component::Normal(s) => s.to_str(),
+                _ => None,
+            })
+            .is_some_and(|first| {
+                SENSITIVE_HOME_DOTDIRS
+                    .iter()
+                    .any(|dot| first.eq_ignore_ascii_case(dot))
+            })
+    };
+
+    if let Some(h) = home_dir {
+        if check_under_home(h) {
+            return true;
+        }
+    }
+    if let Some(home_env) = std::env::var("HOME")
+        .or_else(|_| std::env::var("USERPROFILE"))
+        .ok()
+        .and_then(|h| std::path::PathBuf::from(h).canonicalize().ok())
+    {
+        if check_under_home(&home_env) {
+            return true;
+        }
+    }
+    false
+}
+
+pub(crate) fn is_forbidden_download_root(
+    dir: &std::path::Path,
+    home_dir: Option<&std::path::Path>,
+) -> bool {
+    is_forbidden_root_or_system_dir(dir, home_dir) || is_sensitive_home_dotdir(dir, home_dir)
+}
+
+fn push_unique_allowed_root(
+    roots: &mut Vec<std::path::PathBuf>,
+    candidate: &std::path::Path,
+    home_dir: Option<&std::path::Path>,
+) {
+    if candidate.as_os_str().is_empty() {
+        return;
+    }
+    if let Ok(canon) = candidate.canonicalize() {
+        if canon.is_dir() && !is_forbidden_download_root(&canon, home_dir) && !roots.contains(&canon) {
+            roots.push(canon);
+        }
+    }
+}
+
+fn extract_meta_dir_candidate(val: &Value) -> Option<&std::path::Path> {
+    if let Some(dir_str) = val
+        .get("dir")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(std::path::Path::new(dir_str));
+    }
+
+    let file_path_str = val
+        .get("path")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            val.get("files")
+                .and_then(|f| f.get(0))
+                .and_then(|f0| f0.get("path"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })?;
+
+    std::path::Path::new(file_path_str).parent()
+}
+
+fn collect_persisted_meta_dirs(
+    entries: &[(String, Value)],
+    home_dir: Option<&std::path::Path>,
+) -> Vec<std::path::PathBuf> {
+    let mut dirs = Vec::new();
+    for (_key, val) in entries {
+        if let Some(candidate) = extract_meta_dir_candidate(val) {
+            push_unique_allowed_root(&mut dirs, candidate, home_dir);
+        }
+    }
+    dirs
+}
+
+fn resolve_allowed_download_roots_from_parts(
+    download_dir: Option<&std::path::Path>,
+    configured_dir: Option<&std::path::Path>,
+    meta_entries: &[(String, Value)],
+    home_dir: Option<&std::path::Path>,
+) -> Vec<std::path::PathBuf> {
+    let mut roots = Vec::new();
+    if let Some(dd) = download_dir {
+        push_unique_allowed_root(&mut roots, dd, home_dir);
+    }
+    if let Some(cd) = configured_dir {
+        push_unique_allowed_root(&mut roots, cd, home_dir);
+    }
+    for dir in collect_persisted_meta_dirs(meta_entries, home_dir) {
+        if !roots.contains(&dir) {
+            roots.push(dir);
+        }
+    }
+    roots
+}
+
+pub(crate) fn resolve_allowed_download_roots(app: &tauri::AppHandle) -> Vec<std::path::PathBuf> {
+    let home_dir = app.path().home_dir().ok().and_then(|h| h.canonicalize().ok());
+    let download_dir = app.path().download_dir().ok();
+    let configured_dir = app
+        .store("settings.json")
+        .ok()
+        .and_then(|store| store.get("defaultDownloadDir"))
+        .and_then(|v| v.as_str().filter(|s| !s.trim().is_empty()).map(std::path::PathBuf::from));
+    let meta_entries = app
+        .store("download-meta.json")
+        .ok()
+        .map(|store| store.entries())
+        .unwrap_or_default();
+
+    resolve_allowed_download_roots_from_parts(
+        download_dir.as_deref(),
+        configured_dir.as_deref(),
+        &meta_entries,
+        home_dir.as_deref(),
+    )
+}
+
+fn validate_custom_dir_against_allowed_roots(
+    custom_dir: Option<&str>,
+    allowed_roots: &[std::path::PathBuf],
+    home_dir: Option<&std::path::Path>,
+) -> Option<std::path::PathBuf> {
+    let raw = custom_dir.map(str::trim).filter(|s| !s.is_empty())?;
+    let canon = std::path::PathBuf::from(raw).canonicalize().ok()?;
+    if is_forbidden_download_root(&canon, home_dir) {
+        return None;
+    }
+    if allowed_roots
+        .iter()
+        .any(|root| canon == *root || canon.starts_with(root))
+    {
+        Some(canon)
+    } else {
+        None
+    }
+}
+
+fn validate_open_file_path(
+    raw_path: &str,
+    allowed_roots: &[std::path::PathBuf],
+) -> Result<std::path::PathBuf, String> {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() || raw_path.chars().any(|c| c.is_control()) {
+        return Err("Invalid file path".to_string());
+    }
+    let p = std::path::Path::new(trimmed);
+    if !p.is_absolute() {
+        return Err("Permission denied: File path must be absolute".to_string());
+    }
+
+    if let Err(e) = std::fs::symlink_metadata(p) {
+        return if e.kind() == std::io::ErrorKind::NotFound {
+            Err("File does not exist".to_string())
+        } else {
+            Err(format!("Invalid file path: {}", e))
+        };
+    }
+
+    let canonical = std::fs::canonicalize(p).map_err(|_| "File does not exist".to_string())?;
+    if !allowed_roots
+        .iter()
+        .any(|root| canonical.starts_with(root))
+    {
+        return Err(
+            "Permission denied: Target file is outside allowed download directories".to_string(),
+        );
+    }
+    if !canonical.is_file() {
+        return Err("Permission denied: Target path is not a regular file".to_string());
+    }
+
+    let check_ext = |path: &std::path::Path| -> Option<String> {
+        let name = path.file_name()?.to_str()?;
+        let trimmed_name = name.trim_end_matches(['.', ' ']);
+        let ext = std::path::Path::new(trimmed_name)
+            .extension()?
+            .to_str()?
+            .to_ascii_lowercase();
+        if BLOCKED_OPEN_EXTENSIONS.contains(&ext.as_str()) {
+            Some(ext)
+        } else {
+            None
+        }
+    };
+
+    if let Some(ext) = check_ext(&canonical).or_else(|| check_ext(p)) {
+        return Err(format!(
+            "Permission denied: Refusing to open potentially executable '.{}' file",
+            ext
+        ));
+    }
+
+    Ok(canonical)
+}
+
+fn validate_reveal_path(
+    raw_path: &str,
+    allowed_roots: &[std::path::PathBuf],
+) -> Result<std::path::PathBuf, String> {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() || raw_path.chars().any(|c| c.is_control()) {
+        return Err("Invalid file or folder path".to_string());
+    }
+    let p = std::path::Path::new(trimmed);
+    if !p.is_absolute() {
+        return Err("Permission denied: Path must be absolute".to_string());
+    }
+
+    if let Err(e) = std::fs::symlink_metadata(p) {
+        return if e.kind() == std::io::ErrorKind::NotFound {
+            Err("File or folder does not exist".to_string())
+        } else {
+            Err(format!("Invalid path: {}", e))
+        };
+    }
+
+    let canonical =
+        std::fs::canonicalize(p).map_err(|_| "File or folder does not exist".to_string())?;
+    if !allowed_roots
+        .iter()
+        .any(|root| canonical.starts_with(root))
+    {
+        return Err(
+            "Permission denied: Target path is outside allowed download directories".to_string(),
+        );
+    }
+
+    Ok(canonical)
+}
+
 #[tauri::command]
 fn delete_downloaded_file(app: tauri::AppHandle, path: String, custom_dir: Option<String>) -> Result<(), String> {
     if path.trim().is_empty() {
@@ -1125,6 +1380,7 @@ fn delete_downloaded_file(app: tauri::AppHandle, path: String, custom_dir: Optio
     let download_dir = app.path().download_dir().ok().and_then(|d| d.canonicalize().ok());
     let app_data_dir = app.path().app_local_data_dir().ok().and_then(|d| d.canonicalize().ok());
     let home_dir = app.path().home_dir().ok().and_then(|h| h.canonicalize().ok());
+    let allowed_roots = resolve_allowed_download_roots(&app);
 
     let raw_configured_dir = app
         .store("settings.json")
@@ -1132,12 +1388,14 @@ fn delete_downloaded_file(app: tauri::AppHandle, path: String, custom_dir: Optio
         .and_then(|store| store.get("defaultDownloadDir"))
         .and_then(|v| v.as_str().filter(|s| !s.trim().is_empty()).map(std::path::PathBuf::from))
         .and_then(|d| d.canonicalize().ok());
-    let safe_configured_dir = raw_configured_dir.filter(|cd| !is_forbidden_root_or_system_dir(cd, home_dir.as_deref()));
+    let safe_configured_dir =
+        raw_configured_dir.filter(|cd| !is_forbidden_download_root(cd, home_dir.as_deref()));
 
-    let raw_custom_dir = custom_dir
-        .filter(|cd| !cd.trim().is_empty())
-        .and_then(|cd| std::path::PathBuf::from(cd).canonicalize().ok());
-    let safe_custom_dir = raw_custom_dir.filter(|cd| !is_forbidden_root_or_system_dir(cd, home_dir.as_deref()));
+    let safe_custom_dir = validate_custom_dir_against_allowed_roots(
+        custom_dir.as_deref(),
+        &allowed_roots,
+        home_dir.as_deref(),
+    );
 
     let mut p = std::path::PathBuf::from(&path);
 
@@ -1176,9 +1434,9 @@ fn delete_downloaded_file(app: tauri::AppHandle, path: String, custom_dir: Optio
         let is_in_download = download_dir.as_ref().map(|d| parent.starts_with(d)).unwrap_or(false); // agyis: no-mutant
         let is_in_app_data = app_data_dir.as_ref().map(|d| parent.starts_with(d)).unwrap_or(false); // agyis: no-mutant
         let is_in_configured = safe_configured_dir.as_ref().map(|d| parent.starts_with(d)).unwrap_or(false); // agyis: no-mutant
-        let is_in_custom = safe_custom_dir.as_ref().map(|d| parent.starts_with(d)).unwrap_or(false); // agyis: no-mutant
+        let is_in_allowed = allowed_roots.iter().any(|r| parent.starts_with(r));
 
-        if is_in_download || is_in_app_data || is_in_configured || is_in_custom { // agyis: no-mutant
+        if is_in_download || is_in_app_data || is_in_configured || is_in_allowed { // agyis: no-mutant
             return std::fs::remove_file(&p).map_err(|e| e.to_string());
         } else {
             return Err("Permission denied: Symlink is outside allowed download directories".to_string());
@@ -1190,36 +1448,64 @@ fn delete_downloaded_file(app: tauri::AppHandle, path: String, custom_dir: Optio
         Err(e) => return Err(format!("Invalid path: {}", e)),
     };
 
+    let matched_allowed_root = allowed_roots
+        .iter()
+        .find(|r| target.starts_with(r))
+        .map(|r| r.as_path());
+    let effective_custom_dir = safe_custom_dir.as_deref().or(matched_allowed_root);
+
     validate_and_delete_path(
         &target,
         download_dir.as_deref(),
         app_data_dir.as_deref(),
         safe_configured_dir.as_deref(), // agyis: no-mutant
-        safe_custom_dir.as_deref(), // agyis: no-mutant
+        effective_custom_dir, // agyis: no-mutant
         home_dir.as_deref(),
     )
 }
 
 #[tauri::command]
-fn open_file(path: String) -> Result<(), String> {
-    let p = std::path::Path::new(&path);
-    if !p.exists() {
-        return Err("File does not exist".to_string());
-    }
+fn open_file(app: tauri::AppHandle, path: String) -> Result<(), String> {
+    let allowed_roots = resolve_allowed_download_roots(&app);
+    let canonical = validate_open_file_path(&path, &allowed_roots)?;
 
     #[cfg(target_os = "windows")]
     {
-        let win_path = path.replace('/', "\\");
-        std::process::Command::new("cmd")
-            .args(["/c", "start", "", &win_path])
-            .spawn()
-            .map_err(|e| format!("Failed to open file: {}", e))?;
+        #[link(name = "shell32")]
+        extern "system" {
+            fn ShellExecuteW(
+                hwnd: *mut core::ffi::c_void,
+                lpOperation: *const u16,
+                lpFile: *const u16,
+                lpParameters: *const u16,
+                lpDirectory: *const u16,
+                nShowCmd: i32,
+            ) -> isize;
+        }
+        const SW_SHOWNORMAL: i32 = 1;
+        let win_path = sidecars::path_for_cli(&canonical);
+        let op: Vec<u16> = "open\0".encode_utf16().collect();
+        let file_w: Vec<u16> = win_path.encode_utf16().chain(std::iter::once(0)).collect();
+        let rc = unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                op.as_ptr(),
+                file_w.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        if rc <= 32 {
+            return Err(format!("Failed to open file via ShellExecuteW (code {})", rc));
+        }
     }
 
     #[cfg(target_os = "macos")]
     {
         std::process::Command::new("open")
-            .arg(&path)
+            .arg("--")
+            .arg(&canonical)
             .spawn()
             .map_err(|e| format!("Failed to open file: {}", e))?;
     }
@@ -1227,7 +1513,8 @@ fn open_file(path: String) -> Result<(), String> {
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
         std::process::Command::new("xdg-open")
-            .arg(&path)
+            .arg("--")
+            .arg(&canonical)
             .spawn()
             .map_err(|e| format!("Failed to open file via xdg-open: {}", e))?;
     }
@@ -1236,15 +1523,13 @@ fn open_file(path: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn reveal_in_folder(path: String) -> Result<(), String> {
-    let p = std::path::Path::new(&path);
-    if !p.exists() {
-        return Err("File or folder does not exist".to_string());
-    }
+fn reveal_in_folder(app: tauri::AppHandle, path: String) -> Result<(), String> {
+    let allowed_roots = resolve_allowed_download_roots(&app);
+    let canonical = validate_reveal_path(&path, &allowed_roots)?;
 
     #[cfg(target_os = "windows")]
     {
-        let win_path = path.replace('/', "\\");
+        let win_path = sidecars::path_for_cli(&canonical);
         std::process::Command::new("explorer.exe")
             .arg(format!("/select,{}", win_path))
             .spawn()
@@ -1254,16 +1539,21 @@ fn reveal_in_folder(path: String) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
         std::process::Command::new("open")
-            .arg("-R")
-            .arg(&path)
+            .args(["-R", "--"])
+            .arg(&canonical)
             .spawn()
             .map_err(|e| format!("Failed to reveal file via open -R: {}", e))?;
     }
 
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
-        let parent = if p.is_dir() { p } else { p.parent().unwrap_or(p) };
+        let parent = if canonical.is_dir() {
+            canonical.as_path()
+        } else {
+            canonical.parent().unwrap_or(canonical.as_path())
+        };
         std::process::Command::new("xdg-open")
+            .arg("--")
             .arg(parent)
             .spawn()
             .map_err(|e| format!("Failed to open folder via xdg-open: {}", e))?;
@@ -1891,13 +2181,16 @@ pub fn run() {
         })
         .build(app)?;
 
-      let secret_token = generate_ephemeral_token();
+      let secret_token = generate_ephemeral_token().map_err(|err| {
+          log::error!("Failed to generate ephemeral token: {}", err);
+          std::io::Error::other(err)
+      })?;
       let error_state = Aria2ErrorState::default();
       app.manage(error_state.clone());
 
       let range_proxy_state = range_proxy::RangeProxyState::start().map_err(|err| {
           log::error!("Failed to start local HTTP range proxy: {}", err);
-          std::io::Error::new(std::io::ErrorKind::Other, err)
+          std::io::Error::other(err)
       })?;
       app.manage(range_proxy_state);
 
@@ -2174,7 +2467,10 @@ pub fn run() {
         get_aria2_config,
         get_aria2_error,
         get_system_drives,
-        register_range_proxy_target
+        register_range_proxy_target,
+        sidecars::ytdlp_extract_info,
+        sidecars::ytdlp_download_media_stream,
+        sidecars::ffmpeg_mux
     ])
     .build(tauri::generate_context!())
     .expect("error while building tauri application")
@@ -2377,12 +2673,13 @@ mod tests {
 
     #[test]
     fn test_generate_ephemeral_token() {
-        let token1 = generate_ephemeral_token();
-        let token2 = generate_ephemeral_token();
-        assert!(!token1.is_empty());
-        assert!(!token2.is_empty());
+        let token1 = generate_ephemeral_token().expect("CSPRNG token1");
+        let token2 = generate_ephemeral_token().expect("CSPRNG token2");
+        assert_eq!(token1.len(), 32);
+        assert_eq!(token2.len(), 32);
+        assert!(token1.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+        assert!(token2.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
         assert_ne!(token1, token2);
-        assert!(token1.len() >= 16);
     }
 
     #[test]
@@ -3009,5 +3306,166 @@ mod tests {
                 .port();
             assert_eq!(bound_port, expected_next);
         }
+    }
+
+    #[test]
+    fn test_open_file_validation_enforces_roots_symlinks_and_extensions() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("pdm_test_open_file_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp_dir);
+        let downloads = temp_dir.join("Downloads");
+        let outside = temp_dir.join("Outside");
+        fs::create_dir_all(&downloads).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        let allowed_roots = vec![downloads.canonicalize().unwrap()];
+
+        let safe_video = downloads.join("movie.mp4");
+        fs::write(&safe_video, b"mp4data").unwrap();
+        let outside_file = outside.join("secret.txt");
+        fs::write(&outside_file, b"secret").unwrap();
+
+        // Valid absolute file inside allowed root succeeds
+        assert!(validate_open_file_path(&safe_video.to_string_lossy(), &allowed_roots).is_ok());
+
+        // Non-existent, empty, relative, and -flag paths rejected
+        assert!(validate_open_file_path("", &allowed_roots).is_err());
+        assert!(validate_open_file_path("-flag", &allowed_roots).is_err());
+        assert!(validate_open_file_path("movie.mp4", &allowed_roots).is_err());
+        assert!(
+            validate_open_file_path(&downloads.join("missing.mp4").to_string_lossy(), &allowed_roots)
+                .is_err()
+        );
+
+        // Directory and outside file rejected
+        assert!(validate_open_file_path(&downloads.to_string_lossy(), &allowed_roots).is_err());
+        assert!(validate_open_file_path(&outside_file.to_string_lossy(), &allowed_roots).is_err());
+
+        // Dangerous executable extensions rejected (case-insensitive)
+        for name in [
+            "payload.exe",
+            "SCRIPT.BAT",
+            "run.sh",
+            "tool.AppImage",
+            "evil.desktop",
+            "macro.ps1",
+            "installer.msi",
+        ] {
+            let p = downloads.join(name);
+            fs::write(&p, b"bin").unwrap();
+            assert!(
+                validate_open_file_path(&p.to_string_lossy(), &allowed_roots).is_err(),
+                "expected executable extension to be blocked: {}",
+                name
+            );
+        }
+
+        // Symlink inside allowed root pointing outside allowed root must be rejected
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let escaping_link = downloads.join("escape.txt");
+            symlink(&outside_file, &escaping_link).unwrap();
+            assert!(
+                validate_open_file_path(&escaping_link.to_string_lossy(), &allowed_roots).is_err()
+            );
+        }
+
+        let _ = fs::remove_dir_all(temp_dir);
+    }
+
+    #[test]
+    fn test_reveal_in_folder_and_custom_dir_confinement() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("pdm_test_reveal_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp_dir);
+        let fake_home = temp_dir.join("home");
+        let downloads = fake_home.join("Downloads");
+        let secondary_drive = temp_dir.join("mnt_wdc240");
+        let ssh_dir = fake_home.join(".ssh");
+        let config_dir = fake_home.join(".config");
+        let outside = temp_dir.join("outside");
+        fs::create_dir_all(&downloads).unwrap();
+        fs::create_dir_all(&secondary_drive).unwrap();
+        fs::create_dir_all(&ssh_dir).unwrap();
+        fs::create_dir_all(&config_dir).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        let home_canon = fake_home.canonicalize().unwrap();
+        assert!(is_forbidden_download_root(&ssh_dir.canonicalize().unwrap(), Some(&home_canon)));
+        assert!(is_forbidden_download_root(
+            &config_dir.canonicalize().unwrap(),
+            Some(&home_canon)
+        ));
+
+        // Corrupt/untrusted meta entries + sensitive dotdirs are ignored; valid secondary drive is kept
+        let legacy_path_dir = temp_dir.join("legacy_path_dir");
+        let legacy_files_dir = temp_dir.join("legacy_files_dir");
+        fs::create_dir_all(&legacy_path_dir).unwrap();
+        fs::create_dir_all(&legacy_files_dir).unwrap();
+        let legacy_path_file = legacy_path_dir.join("a.mp4");
+        let legacy_files_file = legacy_files_dir.join("b.mp4");
+        let ssh_key_file = ssh_dir.join("id_rsa");
+
+        let meta_entries = vec![
+            ("gid1".to_string(), serde_json::json!({ "dir": secondary_drive })),
+            ("gid2".to_string(), serde_json::json!({ "dir": ssh_dir })),
+            ("gid3".to_string(), serde_json::json!("corrupt_entry")),
+            ("gid4".to_string(), serde_json::json!({ "dir": "", "path": legacy_path_file })),
+            ("gid5".to_string(), serde_json::json!({ "files": [{ "path": legacy_files_file }] })),
+            ("gid6".to_string(), serde_json::json!({ "path": ssh_key_file })),
+        ];
+        let allowed_roots = resolve_allowed_download_roots_from_parts(
+            Some(&downloads),
+            None,
+            &meta_entries,
+            Some(&home_canon),
+        );
+        assert!(allowed_roots.contains(&downloads.canonicalize().unwrap()));
+        assert!(allowed_roots.contains(&secondary_drive.canonicalize().unwrap()));
+        assert!(allowed_roots.contains(&legacy_path_dir.canonicalize().unwrap()));
+        assert!(allowed_roots.contains(&legacy_files_dir.canonicalize().unwrap()));
+        assert!(!allowed_roots.contains(&ssh_dir.canonicalize().unwrap()));
+
+        let video_on_drive = secondary_drive.join("clip.mp4");
+        fs::write(&video_on_drive, b"clip").unwrap();
+        assert!(validate_reveal_path(&video_on_drive.to_string_lossy(), &allowed_roots).is_ok());
+        assert!(validate_reveal_path(&secondary_drive.to_string_lossy(), &allowed_roots).is_ok());
+        assert!(validate_reveal_path("relative.mp4", &allowed_roots).is_err());
+        assert!(validate_reveal_path(&outside.to_string_lossy(), &allowed_roots).is_err());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let outside_file = outside.join("secret.txt");
+            fs::write(&outside_file, b"secret").unwrap();
+            let link = downloads.join("bad_reveal.txt");
+            symlink(&outside_file, &link).unwrap();
+            assert!(validate_reveal_path(&link.to_string_lossy(), &allowed_roots).is_err());
+        }
+
+        // custom_dir validation rejects ~/.ssh and arbitrary outside dirs, allows subdirectories of allowed_roots
+        let sub_dl = downloads.join("Series");
+        fs::create_dir_all(&sub_dl).unwrap();
+        assert!(validate_custom_dir_against_allowed_roots(
+            Some(&sub_dl.to_string_lossy()),
+            &allowed_roots,
+            Some(&home_canon),
+        )
+        .is_some());
+        assert!(validate_custom_dir_against_allowed_roots(
+            Some(&ssh_dir.to_string_lossy()),
+            &allowed_roots,
+            Some(&home_canon),
+        )
+        .is_none());
+        assert!(validate_custom_dir_against_allowed_roots(
+            Some(&outside.to_string_lossy()),
+            &allowed_roots,
+            Some(&home_canon),
+        )
+        .is_none());
+
+        let _ = fs::remove_dir_all(temp_dir);
     }
 }
