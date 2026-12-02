@@ -110,19 +110,30 @@ chrome.runtime.onMessage.addListener((message) => {
   }
 });
 
+const PDM_REQUEST_TIMEOUT_MS = 2000;
+
 async function sendToPDM(endpoint, payload) {
   for (let port = 6801; port <= 6810; port++) {
+    let timeoutId;
     try {
+      const controller = new AbortController();
+      timeoutId = setTimeout(() => controller.abort(), PDM_REQUEST_TIMEOUT_MS);
       const response = await fetch(`http://127.0.0.1:${port}${endpoint}`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload)
+        headers: {
+          "Content-Type": "application/json",
+          "X-PDM-Client": "purrfect-extension",
+        },
+        body: JSON.stringify(payload),
+        signal: controller.signal,
       });
       if (response.ok) {
         return true;
       }
     } catch {
       // Ignore and try the next port
+    } finally {
+      if (timeoutId) clearTimeout(timeoutId);
     }
   }
   return false;

@@ -178,6 +178,22 @@ describe('Aria2Client', () => {
     await expect(client.tellActive()).rejects.toThrow('Aria2 RPC Error: Bad Gateway');
   });
 
+  it('extracts JSON-RPC error.message when fetch fails with non-ok HTTP status and JSON body', async () => {
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: false,
+      status: 400,
+      statusText: 'Bad Request',
+      json: async () => ({
+        id: 'pdm-1',
+        jsonrpc: '2.0',
+        error: { code: 1, message: 'GID#abc cannot be paused now' },
+      }),
+    });
+    global.fetch = fetchMock;
+
+    await expect(client.pause('abc')).rejects.toThrow('Aria2 RPC Error: GID#abc cannot be paused now');
+  });
+
   it('falls back to no token when get_aria2_config returns empty string or whitespace', async () => {
     const invokeMock = vi.fn().mockImplementation(async (cmd: string) => {
       if (cmd === 'get_aria2_config') {
@@ -319,9 +335,356 @@ describe('Aria2Client', () => {
     };
 
     client.setSecret('native-secret');
-    await client.pause('gid-fallback');
+    const result = await client.pause('gid-fallback');
 
+    expect(result).toBe('1');
     expect(tauriFetchMock).toHaveBeenCalledTimes(1);
     expect(windowFetchMock).toHaveBeenCalledTimes(1);
+    const body = JSON.parse(windowFetchMock.mock.calls[0][1].body);
+    expect(body.method).toBe('aria2.pause');
+    expect(body.params).toEqual(['token:native-secret', 'gid-fallback']);
+  });
+
+  it('calls aria2.changeUri with gid, fileIndex, delUris, and addUris', async () => {
+    client.setSecret('test-secret');
+
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => ({ id: 'pdm-change-uri', jsonrpc: '2.0', result: [1, 1] }),
+    });
+    global.fetch = fetchMock;
+
+    const res = await client.changeUri(
+      'gid-1',
+      1,
+      ['http://127.0.0.1:9999/stream/old'],
+      ['http://127.0.0.1:54321/stream/new']
+    );
+
+    expect(res).toEqual([1, 1]);
+    const body = JSON.parse(fetchMock.mock.calls[0][1].body);
+    expect(body.method).toBe('aria2.changeUri');
+    expect(body.params).toEqual([
+      'token:test-secret',
+      'gid-1',
+      1,
+      ['http://127.0.0.1:9999/stream/old'],
+      ['http://127.0.0.1:54321/stream/new'],
+    ]);
+  });
+
+  it('passes connectTimeout without signal to tauriFetch, enforces timeout via Promise.race without window.fetch fallback, and clears standard fetch timeout on completion', async () => {
+    vi.useFakeTimers();
+    try {
+      // 1. Tauri fetch: receives connectTimeout: 8000 and NO signal (avoids plugin:http|fetch_cancel rid rejections)
+      const tauriFetchMock = vi.fn().mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({ id: 'pdm-1', jsonrpc: '2.0', result: [] }),
+      });
+      const windowFetchMock = vi.fn();
+
+      vi.doMock('@tauri-apps/plugin-http', () => ({
+        fetch: tauriFetchMock,
+      }));
+
+      (globalThis as unknown as { fetch: unknown }).fetch = windowFetchMock;
+      (globalThis as unknown as { window: unknown }).window = {
+        __TAURI_INTERNALS__: { invoke: vi.fn() },
+      };
+
+      client.setSecret('native-secret');
+      await expect(client.tellActive()).resolves.toEqual([]);
+
+      expect(tauriFetchMock).toHaveBeenCalledTimes(1);
+      const tauriInit = tauriFetchMock.mock.calls[0][1] as RequestInit & { connectTimeout?: number };
+      expect(tauriInit.connectTimeout).toBe(8000);
+      expect(tauriInit.signal).toBeUndefined();
+      expect(windowFetchMock).not.toHaveBeenCalled();
+
+      // 2. Simulated slow tauriFetch rejects with TimeoutError without falling back to window.fetch
+      tauriFetchMock.mockImplementationOnce(() => new Promise(() => {}));
+      const slowPromise = client.multicall([{ methodName: 'tellActive' }], 2500);
+      const slowExpectation = expect(slowPromise).rejects.toMatchObject({
+        name: 'TimeoutError',
+        message: 'Aria2 RPC request timed out after 2500ms',
+      });
+      await vi.advanceTimersByTimeAsync(2500);
+      await slowExpectation;
+      expect(tauriFetchMock.mock.calls[1][1].connectTimeout).toBe(2500);
+      expect(tauriFetchMock.mock.calls[1][1].signal).toBeUndefined();
+      expect(windowFetchMock).not.toHaveBeenCalled();
+
+      // 3. Direct TimeoutError / AbortError thrown by tauriFetch does not fall back to window.fetch
+      const timeoutErr = new Error('The operation was aborted due to timeout');
+      timeoutErr.name = 'TimeoutError';
+      tauriFetchMock.mockRejectedValueOnce(timeoutErr);
+      await expect(client.tellActive()).rejects.toThrow('The operation was aborted due to timeout');
+      expect(windowFetchMock).not.toHaveBeenCalled();
+
+      const abortErr = new Error('The operation was aborted');
+      abortErr.name = 'AbortError';
+      tauriFetchMock.mockRejectedValueOnce(abortErr);
+      await expect(client.pause('gid-abort')).rejects.toThrow('The operation was aborted');
+      expect(windowFetchMock).not.toHaveBeenCalled();
+
+      // 4. Standard window.fetch receives an AbortSignal and clearTimeout prevents post-completion abort
+      delete (globalThis as unknown as { window?: unknown }).window;
+      const nonTauriClient = new Aria2Client();
+      nonTauriClient.setSecret(null);
+
+      let capturedSignal: AbortSignal | undefined;
+      const stdFetchMock = vi.fn().mockImplementation(async (_url: string, init?: RequestInit) => {
+        capturedSignal = init?.signal ?? undefined;
+        return {
+          ok: true,
+          json: async () => ({ id: 'pdm-std', jsonrpc: '2.0', result: [] }),
+        };
+      });
+      global.fetch = stdFetchMock;
+
+      await expect(nonTauriClient.tellActive()).resolves.toEqual([]);
+      expect(capturedSignal).toBeInstanceOf(AbortSignal);
+      expect(capturedSignal?.aborted).toBe(false);
+
+      // Advance well past 8000ms after completion; signal must remain un-aborted because timeout was cleared
+      await vi.advanceTimersByTimeAsync(15000);
+      expect(capturedSignal?.aborted).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('prevents post-timeout window.fetch fallback and unhandledRejection when tauriFetch or standard fetch rejects late', async () => {
+    vi.useFakeTimers();
+    const unhandledRejections: unknown[] = [];
+    const onUnhandledRejection = (reason: unknown) => {
+      unhandledRejections.push(reason);
+    };
+    process.on('unhandledRejection', onUnhandledRejection);
+
+    try {
+      // (a) tauriFetch rejects with a network error AFTER timeoutMs elapses
+      let rejectLateTauri!: (err: Error) => void;
+      const tauriFetchMock = vi.fn().mockImplementationOnce(
+        () =>
+          new Promise((_resolve, reject) => {
+            rejectLateTauri = reject;
+          })
+      );
+      const windowFetchMock = vi.fn();
+
+      vi.doMock('@tauri-apps/plugin-http', () => ({
+        fetch: tauriFetchMock,
+      }));
+
+      (globalThis as unknown as { fetch: unknown }).fetch = windowFetchMock;
+      (globalThis as unknown as { window: unknown }).window = {
+        __TAURI_INTERNALS__: { invoke: vi.fn() },
+      };
+
+      client.setSecret('native-secret');
+      const tauriCall = client.multicall([{ methodName: 'tellActive' }], 1000);
+      const tauriExpect = expect(tauriCall).rejects.toMatchObject({
+        name: 'TimeoutError',
+        message: 'Aria2 RPC request timed out after 1000ms',
+      });
+
+      await vi.advanceTimersByTimeAsync(1000);
+      await tauriExpect;
+
+      // Now reject the underlying tauriFetch late with a generic network error
+      rejectLateTauri(new Error('late network error'));
+      await vi.advanceTimersByTimeAsync(0);
+      await Promise.resolve();
+
+      expect(windowFetchMock).not.toHaveBeenCalled();
+      expect(unhandledRejections).toEqual([]);
+
+      // (b) standard fetch honors signal abort and rejects after timeoutMs without unhandledRejection
+      delete (globalThis as unknown as { window?: unknown }).window;
+      const nonTauriClient = new Aria2Client();
+      nonTauriClient.setSecret(null);
+
+      const abortObservingFetch = vi.fn().mockImplementationOnce(
+        (_url: string, init?: RequestInit) =>
+          new Promise((_resolve, reject) => {
+            init?.signal?.addEventListener('abort', () => {
+              queueMicrotask(() => {
+                const abortErr = new Error('aborted by signal');
+                abortErr.name = 'AbortError';
+                reject(abortErr);
+              });
+            });
+          })
+      );
+      global.fetch = abortObservingFetch;
+
+      const stdCall = nonTauriClient.multicall([{ methodName: 'tellActive' }], 1000);
+      const stdExpect = expect(stdCall).rejects.toMatchObject({
+        name: 'TimeoutError',
+        message: 'Aria2 RPC request timed out after 1000ms',
+      });
+
+      await vi.advanceTimersByTimeAsync(1000);
+      await stdExpect;
+      await vi.advanceTimersByTimeAsync(0);
+      await Promise.resolve();
+
+      expect(unhandledRejections).toEqual([]);
+    } finally {
+      process.off('unhandledRejection', onUnhandledRejection);
+      vi.useRealTimers();
+    }
+  });
+
+  it('batches calls via system.multicall with token prefix and unwraps single-element result arrays', async () => {
+    client.setSecret('batch-secret');
+
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => ({
+        id: 'pdm-1',
+        jsonrpc: '2.0',
+        result: [[[{ gid: 'g1' }]], [[]], [[]], [{ downloadSpeed: '1024', numActive: '1', numWaiting: '0', numStopped: '0' }]],
+      }),
+    });
+    global.fetch = fetchMock;
+
+    const results = await client.multicall([
+      { methodName: 'tellActive', params: [['gid']] },
+      { methodName: 'tellWaiting', params: [0, 100, ['gid']] },
+      { methodName: 'tellStopped', params: [0, 100, ['gid']] },
+      { methodName: 'getGlobalStat' },
+    ]);
+
+    expect(results).toEqual([
+      [{ gid: 'g1' }],
+      [],
+      [],
+      { downloadSpeed: '1024', numActive: '1', numWaiting: '0', numStopped: '0' },
+    ]);
+
+    const body = JSON.parse(fetchMock.mock.calls[0][1].body);
+    expect(body.method).toBe('system.multicall');
+    expect(body.params).toEqual([
+      [
+        { methodName: 'aria2.tellActive', params: ['token:batch-secret', ['gid']] },
+        { methodName: 'aria2.tellWaiting', params: ['token:batch-secret', 0, 100, ['gid']] },
+        { methodName: 'aria2.tellStopped', params: ['token:batch-secret', 0, 100, ['gid']] },
+        { methodName: 'aria2.getGlobalStat', params: ['token:batch-secret'] },
+      ],
+    ]);
+  });
+
+  it('throws when system.multicall returns a fault object or malformed item', async () => {
+    client.setSecret(null);
+
+    const fetchMock = vi.fn().mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({
+        id: 'pdm-1',
+        jsonrpc: '2.0',
+        result: [[[]], { faultCode: 1, faultString: 'Unauthorized' }],
+      }),
+    });
+    global.fetch = fetchMock;
+
+    await expect(
+      client.multicall([{ methodName: 'tellActive' }, { methodName: 'getGlobalStat' }])
+    ).rejects.toThrow('Aria2 multicall fault (1): Unauthorized');
+
+    fetchMock.mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({
+        id: 'pdm-2',
+        jsonrpc: '2.0',
+        result: ['unexpected-scalar'],
+      }),
+    });
+
+    await expect(client.multicall([{ methodName: 'tellActive' }])).rejects.toThrow(
+      'Aria2 multicall returned unexpected item shape'
+    );
+  });
+
+  it('fetchStatusSnapshot uses system.multicall by default, falls back when unsupported, and respects instance spies', async () => {
+    client.setSecret(null);
+
+    const fetchMock = vi.fn().mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({
+        id: 'pdm-1',
+        jsonrpc: '2.0',
+        result: [
+          [[{ gid: 'active-1', status: 'active' }]],
+          [[{ gid: 'wait-1', status: 'waiting' }]],
+          [[{ gid: 'stop-1', status: 'complete' }]],
+          [{ downloadSpeed: '512', numActive: '1', numWaiting: '1', numStopped: '1' }],
+        ],
+      }),
+    });
+    global.fetch = fetchMock;
+
+    const snapshot = await client.fetchStatusSnapshot(['gid', 'status'], 50, 25);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(fetchMock.mock.calls[0][1].body).method).toBe('system.multicall');
+    expect(snapshot).toEqual({
+      active: [{ gid: 'active-1', status: 'active' }],
+      waiting: [{ gid: 'wait-1', status: 'waiting' }],
+      stopped: [{ gid: 'stop-1', status: 'complete' }],
+      stats: { downloadSpeed: '512', numActive: '1', numWaiting: '1', numStopped: '1' },
+    });
+
+    // Fallback when system.multicall is rejected as method not found
+    fetchMock.mockReset();
+    fetchMock
+      .mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({
+          id: 'pdm-2',
+          jsonrpc: '2.0',
+          error: { code: -32601, message: 'Method system.multicall not found' },
+        }),
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({ id: 'pdm-3', jsonrpc: '2.0', result: [{ gid: 'a2' }] }),
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({ id: 'pdm-4', jsonrpc: '2.0', result: [] }),
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({ id: 'pdm-5', jsonrpc: '2.0', result: [] }),
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({
+          id: 'pdm-6',
+          jsonrpc: '2.0',
+          result: { downloadSpeed: '0', numActive: '1', numWaiting: '0', numStopped: '0' },
+        }),
+      });
+
+    const fallbackSnapshot = await client.fetchStatusSnapshot(['gid']);
+    expect(fallbackSnapshot.active).toEqual([{ gid: 'a2' }]);
+    expect(fetchMock).toHaveBeenCalledTimes(5);
+
+    // Instance spy compatibility: delegates to Promise.all of spied methods instead of multicall
+    const multicallSpy = vi.spyOn(client, 'multicall');
+    const tellActiveSpy = vi.spyOn(client, 'tellActive').mockResolvedValue([]);
+    const tellWaitingSpy = vi.spyOn(client, 'tellWaiting').mockResolvedValue([]);
+    const tellStoppedSpy = vi.spyOn(client, 'tellStopped').mockResolvedValue([]);
+    const getGlobalStatSpy = vi
+      .spyOn(client, 'getGlobalStat')
+      .mockResolvedValue({ downloadSpeed: '0', numActive: '0', numWaiting: '0', numStopped: '0' });
+
+    await client.fetchStatusSnapshot(['gid'], 10, 20);
+    expect(multicallSpy).not.toHaveBeenCalled();
+    expect(tellActiveSpy).toHaveBeenCalledWith(['gid']);
+    expect(tellWaitingSpy).toHaveBeenCalledWith(0, 10, ['gid']);
+    expect(tellStoppedSpy).toHaveBeenCalledWith(0, 20, ['gid']);
+    expect(getGlobalStatSpy).toHaveBeenCalled();
   });
 });

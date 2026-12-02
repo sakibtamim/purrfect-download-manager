@@ -1,14 +1,36 @@
-import { Command } from '@tauri-apps/plugin-shell';
+import { invoke } from '@tauri-apps/api/core';
+import { listen } from '@tauri-apps/api/event';
+import { getLanguageLabel, normalizeLanguageBase, toIso639_2 } from './audioLanguages';
+import { decodeFilename, isSafeHttpUrl, sanitizeHeaderRecord } from './utils';
+
+export interface YtDlpAudioTrack {
+  format_id: string;
+  url: string;
+  ext: string;
+  acodec?: string;
+  abr?: number;
+  fileSize: number;
+  language: string;           // Normalized base code (e.g., 'hi', 'en', 'und')
+  iso639_2: string;           // 3-letter ISO-639-2/T code (e.g., 'hin', 'eng', 'und')
+  label: string;              // Human-readable name (e.g., 'Hindi', 'English')
+  isDefault: boolean;         // Winning primary/original track
+  isDubbed?: boolean;
+  formatNote?: string;
+  languagePreference?: number;
+}
 
 export interface YtDlpFormat {
   format_id: string;
   ext: string;
   resolution: string;
   fileSize: number;
+  videoFileSize?: number;     // Video-only byte size for dynamic track-toggle math
   url: string;
-  audioUrl?: string;
+  audioUrl?: string;          // Backward-compatible primary audio URL
+  audioTracks?: YtDlpAudioTrack[];
   width?: number;
   height?: number;
+  httpHeaders?: Record<string, string>;
 }
 
 export interface YtDlpVideoInfo {
@@ -33,21 +55,151 @@ export interface RawFormat {
   format_id?: string;
   resolution?: string;
   format_note?: string;
+  language?: string;
+  language_preference?: number;
   width?: number;
   height?: number;
+  http_headers?: Record<string, string>;
 }
 
 export const isDirectHttp = (f: RawFormat): boolean => {
   const proto = f.protocol || '';
   const u = f.url || '';
-  return !proto.includes('m3u8') && !u.includes('.m3u8') && !u.includes('/hls_playlist/');
+  return Boolean(u) && isSafeHttpUrl(u) && !proto.includes('m3u8') && !u.includes('.m3u8') && !u.includes('/hls_playlist/');
 };
 
-export function isNodeAvailable(): boolean {
-  if (typeof process !== 'undefined' && process.versions?.node) {
-    return true;
+const isDubbedAudioFormat = (f: RawFormat): boolean => {
+  const note = f.format_note?.toLowerCase() || '';
+  const id = f.format_id?.toLowerCase() || '';
+  return note.includes('dubbed') || id.includes('dubbed');
+};
+
+const isMp4CompatibleAudio = (f: RawFormat): boolean =>
+  f.ext?.toLowerCase() === 'm4a' || Boolean(f.acodec?.toLowerCase().startsWith('mp4a'));
+
+const isExplicitOriginalOrDefault = (f: RawFormat): boolean => {
+  const note = f.format_note?.toLowerCase() || '';
+  const id = f.format_id?.toLowerCase() || '';
+  return note.includes('original') || note.includes('default') || id.includes('original') || id.includes('default');
+};
+
+const getRawFormatSize = (f: RawFormat): number => f.filesize || f.filesize_approx || 0;
+
+/**
+ * Discovers audio-only direct HTTP streams, selects the best candidate per normalized language,
+ * and orders tracks with the primary/original track at index 0 (`isDefault: true`).
+ */
+export function groupAudioTracksByLanguage(formats: RawFormat[]): YtDlpAudioTrack[] {
+  const audioCandidates = formats.filter(
+    (f) => f.acodec !== 'none' && f.vcodec === 'none' && Boolean(f.url) && isDirectHttp(f)
+  );
+
+  if (audioCandidates.length === 0) {
+    return [];
   }
-  return true;
+
+  const buckets = new Map<string, RawFormat[]>();
+  for (const candidate of audioCandidates) {
+    const langKey = normalizeLanguageBase(candidate.language);
+    const list = buckets.get(langKey);
+    if (list) {
+      list.push(candidate);
+    } else {
+      buckets.set(langKey, [candidate]);
+    }
+  }
+
+  const winners: RawFormat[] = [];
+  for (const candidates of buckets.values()) {
+    candidates.sort((a, b) => {
+      // 1. Prefer MP4-compatible container/codec (m4a / mp4a) over opus/webm
+      const mp4Diff = (isMp4CompatibleAudio(b) ? 1 : 0) - (isMp4CompatibleAudio(a) ? 1 : 0);
+      if (mp4Diff !== 0) return mp4Diff;
+
+      // 2. Prefer non-negative language preference (original over auto-dubbed)
+      const prefA = (a.language_preference ?? 0) >= 0 ? 1 : 0;
+      const prefB = (b.language_preference ?? 0) >= 0 ? 1 : 0;
+      if (prefB !== prefA) return prefB - prefA;
+
+      // 3. Avoid dubbed tracks when non-dubbed exists
+      const dubbedDiff = (isDubbedAudioFormat(a) ? 1 : 0) - (isDubbedAudioFormat(b) ? 1 : 0);
+      if (dubbedDiff !== 0) return dubbedDiff;
+
+      // 4. Highest audio bitrate, then largest file size
+      const abrDiff = (b.abr || 0) - (a.abr || 0);
+      if (abrDiff !== 0) return abrDiff;
+
+      return getRawFormatSize(b) - getRawFormatSize(a);
+    });
+    winners.push(candidates[0]);
+  }
+
+  winners.sort((a, b) => {
+    const prefNonNegA = (a.language_preference ?? 0) >= 0 ? 1 : 0;
+    const prefNonNegB = (b.language_preference ?? 0) >= 0 ? 1 : 0;
+    if (prefNonNegB !== prefNonNegA) return prefNonNegB - prefNonNegA;
+
+    const prefDiff = (b.language_preference ?? 0) - (a.language_preference ?? 0);
+    if (prefDiff !== 0) return prefDiff;
+
+    const dubbedDiff = (isDubbedAudioFormat(a) ? 1 : 0) - (isDubbedAudioFormat(b) ? 1 : 0);
+    if (dubbedDiff !== 0) return dubbedDiff;
+
+    const origDiff = (isExplicitOriginalOrDefault(b) ? 1 : 0) - (isExplicitOriginalOrDefault(a) ? 1 : 0);
+    if (origDiff !== 0) return origDiff;
+
+    const abrDiff = (b.abr || 0) - (a.abr || 0);
+    if (abrDiff !== 0) return abrDiff;
+
+    return (a.format_id || '').localeCompare(b.format_id || '');
+  });
+
+  return winners.map((f, index) => {
+    const language = normalizeLanguageBase(f.language);
+    const iso639_2 = toIso639_2(f.language);
+    const label = getLanguageLabel(f.language, f.format_note);
+    const isDubbed = isDubbedAudioFormat(f);
+    const ext = f.ext || (f.acodec?.toLowerCase().startsWith('mp4a') ? 'm4a' : 'webm');
+
+    return {
+      format_id: f.format_id || 'unknown',
+      url: f.url!,
+      ext,
+      ...(f.acodec ? { acodec: f.acodec } : {}),
+      ...(f.abr !== undefined ? { abr: f.abr } : {}),
+      fileSize: getRawFormatSize(f),
+      language,
+      iso639_2,
+      label,
+      isDefault: index === 0,
+      ...(isDubbed ? { isDubbed: true } : {}),
+      ...(f.format_note ? { formatNote: f.format_note } : {}),
+      ...(f.language_preference !== undefined ? { languagePreference: f.language_preference } : {}),
+    };
+  });
+}
+
+export function isNodeAvailable(): boolean {
+  return typeof process !== 'undefined' && Boolean(process.versions?.node);
+}
+
+function assertTauriRuntime(): void {
+  if (typeof window !== 'undefined' && !('__TAURI_INTERNALS__' in window)) {
+    throw new Error('yt-dlp sidecar commands require the Tauri desktop runtime.');
+  }
+}
+
+function createSidecarTaskId(prefix: string): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+export interface DownloadMediaStreamProgress {
+  taskId?: string;
+  line?: string;
+  progress?: number;
 }
 
 export interface DownloadMediaStreamOptions {
@@ -55,46 +207,52 @@ export interface DownloadMediaStreamOptions {
   outputDir?: string;
   filename?: string;
   formatId?: string;
-  concurrentFragments?: number;
+  rangeProxyTarget?: string;
+  onProgress?: (payload: DownloadMediaStreamProgress) => void;
+}
+
+function normalizeRangeProxyTarget(rawTarget?: string): string | undefined {
+  if (!rawTarget || typeof rawTarget !== 'string') return undefined;
+  const trimmed = rawTarget.trim();
+  if (!trimmed) return undefined;
+  try {
+    const parsed = new URL(trimmed);
+    const streamMatch = parsed.pathname.match(/\/stream\/([^/?#]+)/);
+    if (streamMatch?.[1]) {
+      return streamMatch[1];
+    }
+  } catch {
+    // Already a bare token
+  }
+  return trimmed;
 }
 
 export async function downloadMediaStream(options: DownloadMediaStreamOptions): Promise<{ code: number; stdout: string; stderr: string }> {
-  const { url, outputDir, filename, formatId, concurrentFragments = 16 } = options;
-  const args = [
-    '-N', String(concurrentFragments),
-    '--no-warnings',
-    '--extractor-args', 'youtube:player_client=default',
-  ];
-
-  if (isNodeAvailable()) {
-    args.push('--js-runtimes', 'node');
+  const { url, outputDir, filename, formatId, rangeProxyTarget, onProgress } = options;
+  if (!isSafeHttpUrl(url)) {
+    throw new Error('Invalid stream URL: only HTTP/HTTPS URLs are supported.');
   }
+  assertTauriRuntime();
 
-  if (formatId) {
-    args.push('-f', formatId);
-  }
+  const safeFilename = filename && filename.trim() ? decodeFilename(filename) : undefined;
+  const normalizedProxyToken = normalizeRangeProxyTarget(rangeProxyTarget);
+  const taskId = createSidecarTaskId('ytdlp');
 
-  if (outputDir && filename) {
-    const cleanDir = outputDir.replace(/[\\/]+$/, '');
-    args.push('-o', `${cleanDir}/${filename}`);
-  } else if (outputDir) {
-    args.push('-P', outputDir);
-  } else if (filename) {
-    args.push('-o', filename);
-  }
-
-  args.push('--', url);
-
+  let unlisten: (() => void) | undefined;
   try {
-    let output;
-    try {
-      const command = Command.sidecar('bin/pdm-yt-dlp', args);
-      output = await command.execute();
-    } catch (sidecarErr) {
-      console.warn("[yt-dlp] Sidecar execution failed, trying system yt-dlp:", sidecarErr);
-      const command = Command.create('system-ytdlp', args);
-      output = await command.execute();
-    }
+    unlisten = await listen<DownloadMediaStreamProgress>('ytdlp-download-progress', (event) => {
+      if (event.payload?.taskId !== taskId) return;
+      onProgress?.(event.payload);
+    });
+
+    const output = await invoke<{ code: number; stdout: string; stderr: string }>('ytdlp_download_media_stream', {
+      taskId,
+      streamUrl: url.trim(),
+      outputDir,
+      filename: safeFilename,
+      formatId,
+      rangeProxyTarget: normalizedProxyToken,
+    });
 
     if (output.code !== 0) {
       throw new Error(`yt-dlp download failed with code ${output.code}: ${output.stderr}`);
@@ -102,12 +260,16 @@ export async function downloadMediaStream(options: DownloadMediaStreamOptions): 
 
     return {
       code: output.code ?? 0,
-      stdout: output.stdout,
-      stderr: output.stderr
+      stdout: output.stdout ?? '',
+      stderr: output.stderr ?? '',
     };
   } catch (error) {
     console.error("[yt-dlp] downloadMediaStream failed:", error);
     throw error;
+  } finally {
+    if (unlisten) {
+      unlisten();
+    }
   }
 }
 
@@ -116,51 +278,25 @@ export const ytdlpClient = {
    * Extracts direct video stream URLs and metadata from a given URL using yt-dlp.
    */
   async extractVideoInfo(videoUrl: string): Promise<YtDlpVideoInfo> {
-    console.log(`[yt-dlp] Extracting info for ${videoUrl}...`);
-    
-    // Build arguments. We use -J to dump JSON and not download the file itself here.
-    const args = [
-      '-f', 'bestvideo[protocol^=http][ext=mp4]+bestaudio[protocol^=http][ext=m4a]/bestvideo[protocol^=http]+bestaudio[protocol^=http]/best[protocol^=http]/best',
-      '-J',
-      '--no-warnings',
-      '--extractor-args',
-      'youtube:player_client=default', // Let yt-dlp pick the best unblocked client (Android/iOS)
-    ];
-
-    if (isNodeAvailable()) {
-      args.push('--js-runtimes', 'node');
+    if (!isSafeHttpUrl(videoUrl)) {
+      throw new Error('Invalid video URL: only HTTP/HTTPS URLs are supported.');
     }
+    assertTauriRuntime();
 
-    args.push('--', videoUrl);
-
-    // If cookies are provided, we should ideally write them to a temp file and pass --cookies
-    // But yt-dlp also accepts --cookies-from-browser (e.g. chrome) which is great for local apps.
-    // For now, if we have raw cookie string, yt-dlp doesn't accept a raw string arg easily.
-    // So we'll rely on the player_client arg which solves 90% of the issues.
+    console.log(`[yt-dlp] Extracting info for ${videoUrl}...`);
 
     try {
-      let output;
-      try {
-        const command = Command.sidecar('bin/pdm-yt-dlp', args);
-        output = await command.execute();
-      } catch (sidecarErr) {
-        console.warn("[yt-dlp] Sidecar execution failed, trying system yt-dlp:", sidecarErr);
-        const command = Command.create('system-ytdlp', args);
-        output = await command.execute();
-      }
+      const stdout = await invoke<string>('ytdlp_extract_info', {
+        videoUrl: videoUrl.trim(),
+      });
 
-      if (output.code !== 0) {
-        throw new Error(`yt-dlp exited with code ${output.code}: ${output.stderr}`);
-      }
-
-      const data = JSON.parse(output.stdout);
+      const data = JSON.parse(stdout);
 
       let availableFormats: YtDlpFormat[] = [];
       if (data.formats && Array.isArray(data.formats)) {
-        // Find best audio that is direct HTTP
-        const bestAudio = data.formats
-          .filter((f: RawFormat) => f.acodec !== 'none' && f.vcodec === 'none' && isDirectHttp(f))
-          .sort((a: RawFormat, b: RawFormat) => (b.abr || 0) - (a.abr || 0))[0];
+        const groupedAudioTracks = groupAudioTracksByLanguage(data.formats as RawFormat[]);
+        const primaryAudioTrack = groupedAudioTracks[0];
+        const totalAudioFileSize = groupedAudioTracks.reduce((sum, t) => sum + (t.fileSize || 0), 0);
 
         availableFormats = data.formats
           .filter((f: RawFormat) => f.vcodec !== 'none' && f.url && isDirectHttp(f))
@@ -168,16 +304,30 @@ export const ytdlpClient = {
             const hasAudio = f.acodec !== 'none';
             // We force mp4 container for muxed results
             const finalExt = !hasAudio ? 'mp4' : (f.ext || 'mp4');
-            
+            const rawHttpHeaders = f.http_headers || data.http_headers;
+            const sanitizedHeaders =
+              rawHttpHeaders && typeof rawHttpHeaders === 'object'
+                ? sanitizeHeaderRecord(rawHttpHeaders as Record<string, unknown>)
+                : undefined;
+            const httpHeaders =
+              sanitizedHeaders && Object.keys(sanitizedHeaders).length > 0
+                ? sanitizedHeaders
+                : undefined;
+            const videoFileSize = getRawFormatSize(f);
+            const combinedFileSize = videoFileSize + (!hasAudio ? totalAudioFileSize : 0);
+
             return {
               format_id: f.format_id || 'unknown',
               ext: finalExt,
               resolution: f.resolution || f.format_note || (f.width ? `${f.width}x${f.height}` : 'Unknown'),
               width: f.width,
               height: f.height,
-              fileSize: (f.filesize || f.filesize_approx || 0) + (!hasAudio && bestAudio ? (bestAudio.filesize || bestAudio.filesize_approx || 0) : 0),
+              fileSize: combinedFileSize,
+              ...(!hasAudio ? { videoFileSize } : {}),
               url: f.url!,
-              audioUrl: !hasAudio && bestAudio ? bestAudio.url : undefined
+              audioUrl: !hasAudio && primaryAudioTrack ? primaryAudioTrack.url : undefined,
+              ...(!hasAudio && groupedAudioTracks.length > 0 ? { audioTracks: groupedAudioTracks } : {}),
+              ...(httpHeaders ? { httpHeaders } : {}),
             };
           });
           

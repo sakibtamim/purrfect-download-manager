@@ -17,16 +17,34 @@ export interface StagedDownload {
   checksum?: DetectedChecksum;
 }
 
+export interface MuxAudioTrackMeta {
+  gid: string;
+  language?: string;   // ISO-639-2/T code (e.g., 'hin', 'eng')
+  label?: string;      // Human-readable title (e.g., 'Hindi', 'English')
+  isDefault?: boolean;
+}
+
+export interface AudioDownloadInput {
+  url: string;
+  ext?: string;
+  language?: string;   // ISO-639-2/T or normalized base code
+  label?: string;
+  isDefault?: boolean;
+}
+
 export interface PendingMux {
   videoGid: string;
-  audioGid: string;
+  audioGid: string;                 // Primary audio GID (backward-compatible)
+  audioTracks?: MuxAudioTrackMeta[]; // Ordered 1..N audio tracks
   finalFilename: string;
   status: 'waiting' | 'muxing' | 'error';
+  progress?: number;
 }
 
 export interface DownloadMetadata {
   sourceUrl?: string;
   title?: string;
+  downloadUrl?: string;
 }
 
 export type SettingsState = SettingsSlice;

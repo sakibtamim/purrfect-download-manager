@@ -1,12 +1,14 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { ytdlpClient, downloadMediaStream, isDirectHttp, RawFormat } from './ytdlpClient';
-import { Command } from '@tauri-apps/plugin-shell';
+import { ytdlpClient, downloadMediaStream, isDirectHttp, groupAudioTracksByLanguage, RawFormat } from './ytdlpClient';
+import { invoke } from '@tauri-apps/api/core';
+import { listen } from '@tauri-apps/api/event';
 
-vi.mock('@tauri-apps/plugin-shell', () => ({
-  Command: {
-    sidecar: vi.fn(),
-    create: vi.fn(),
-  },
+vi.mock('@tauri-apps/api/core', () => ({
+  invoke: vi.fn(),
+}));
+
+vi.mock('@tauri-apps/api/event', () => ({
+  listen: vi.fn(),
 }));
 
 describe('isDirectHttp', () => {
@@ -123,9 +125,7 @@ describe('ytdlpClient.extractVideoInfo', () => {
       stderr: '',
     };
 
-    (Command.sidecar as unknown as ReturnType<typeof vi.fn>).mockReturnValue({
-      execute: vi.fn().mockResolvedValue(mockOutput),
-    });
+    vi.mocked(invoke).mockResolvedValue(mockOutput.stdout);
 
     const info = await ytdlpClient.extractVideoInfo('https://www.youtube.com/watch?v=mock');
 
@@ -144,65 +144,375 @@ describe('ytdlpClient.extractVideoInfo', () => {
     expect(format137?.audioUrl).not.toContain('.m3u8');
   });
 
-  it('passes --js-runtimes node to yt-dlp arguments to solve YouTube n cipher challenge', async () => {
+  it('prioritizes original / non-dubbed audio over higher-bitrate auto-dubbed audio', async () => {
     const mockOutput = {
       code: 0,
       stdout: JSON.stringify({
-        title: 'Test',
-        url: 'https://example.com/video.mp4',
-        formats: [],
+        title: 'Multi-language Audio Video',
+        formats: [
+          // Video only stream (1080p)
+          {
+            format_id: '137',
+            resolution: '1920x1080',
+            width: 1920,
+            height: 1080,
+            vcodec: 'avc1.640028',
+            acodec: 'none',
+            protocol: 'https',
+            url: 'https://video.example.com/137.mp4',
+            filesize: 300 * 1024 * 1024,
+          },
+          // Foreign auto-dubbed audio with higher bitrate (e.g. Malayalam 175 kbps, language_preference -10)
+          {
+            format_id: '251-dubbed-ml',
+            format_note: 'medium, dubbed',
+            vcodec: 'none',
+            acodec: 'opus',
+            abr: 175,
+            language: 'ml',
+            language_preference: -10,
+            protocol: 'https',
+            url: 'https://audio.example.com/foreign-dubbed.opus',
+            filesize: 25 * 1024 * 1024,
+          },
+          // Original English audio with lower bitrate (137 kbps, language_preference 0)
+          {
+            format_id: '251-original-en',
+            format_note: 'medium, original',
+            vcodec: 'none',
+            acodec: 'opus',
+            abr: 137,
+            language: 'en',
+            language_preference: 0,
+            protocol: 'https',
+            url: 'https://audio.example.com/original-en.opus',
+            filesize: 20 * 1024 * 1024,
+          },
+        ],
       }),
       stderr: '',
     };
 
-    const sidecarSpy = (Command.sidecar as unknown as ReturnType<typeof vi.fn>).mockReturnValue({
-      execute: vi.fn().mockResolvedValue(mockOutput),
+    vi.mocked(invoke).mockResolvedValue(mockOutput.stdout);
+
+    const info = await ytdlpClient.extractVideoInfo('https://www.youtube.com/watch?v=F_DVcBW3KAg');
+    const format137 = info.formats.find(f => f.format_id === '137');
+    expect(format137).toBeDefined();
+    expect(format137?.audioUrl).toBe('https://audio.example.com/original-en.opus');
+    expect(format137?.audioUrl).not.toBe('https://audio.example.com/foreign-dubbed.opus');
+  });
+
+  it('rejects non-HTTP(S) URLs before invoking ytdlp_extract_info', async () => {
+    await expect(ytdlpClient.extractVideoInfo('file:///etc/passwd')).rejects.toThrow(/HTTP\/HTTPS/i);
+    await expect(ytdlpClient.extractVideoInfo('javascript:alert(1)')).rejects.toThrow(/HTTP\/HTTPS/i);
+    expect(invoke).not.toHaveBeenCalled();
+  });
+
+  it('invokes ytdlp_extract_info with trimmed videoUrl', async () => {
+    vi.mocked(invoke).mockResolvedValue(
+      JSON.stringify({
+        title: 'Test',
+        url: 'https://example.com/video.mp4',
+        formats: [],
+      })
+    );
+
+    const info = await ytdlpClient.extractVideoInfo('  https://www.youtube.com/watch?v=cipher-test  ');
+
+    expect(info.title).toBe('Test');
+    expect(info.url).toBe('https://example.com/video.mp4');
+    expect(invoke).toHaveBeenCalledWith('ytdlp_extract_info', {
+      videoUrl: 'https://www.youtube.com/watch?v=cipher-test',
     });
-
-    await ytdlpClient.extractVideoInfo('https://www.youtube.com/watch?v=cipher-test');
-
-    expect(sidecarSpy).toHaveBeenCalled();
-    const passedArgs = sidecarSpy.mock.calls[sidecarSpy.mock.calls.length - 1][1] as string[];
-    expect(passedArgs).toContain('--js-runtimes');
-    expect(passedArgs[passedArgs.indexOf('--js-runtimes') + 1]).toBe('node');
   });
 });
 
 describe('ytdlpClient.downloadMediaStream', () => {
   beforeEach(() => {
-    vi.restoreAllMocks();
+    vi.clearAllMocks();
   });
 
-  it('invokes pdm-yt-dlp with -N 16 concurrent fragments and --js-runtimes node', async () => {
-    const mockOutput = {
-      code: 0,
-      stdout: '[download] 100% of 50.00MiB in 00:01',
-      stderr: '',
-    };
-
-    const sidecarSpy = (Command.sidecar as unknown as ReturnType<typeof vi.fn>).mockReturnValue({
-      execute: vi.fn().mockResolvedValue(mockOutput),
+  it('invokes ytdlp_download_media_stream, sanitizes filename, listens by taskId, and cleans up unlisten', async () => {
+    const unlistenSpy = vi.fn();
+    let registeredCallback: ((event: { payload: { taskId?: string; progress?: number } }) => void) | null = null;
+    vi.mocked(listen).mockImplementation(async (_eventName, cb) => {
+      registeredCallback = cb as (event: { payload: { taskId?: string; progress?: number } }) => void;
+      return unlistenSpy;
     });
 
+    vi.mocked(invoke).mockImplementation(async (_cmd, args) => {
+      const payload = args as { taskId: string };
+      registeredCallback?.({ payload: { taskId: 'other-task', progress: 10 } });
+      registeredCallback?.({ payload: { taskId: payload.taskId, progress: 55 } });
+      return {
+        code: 0,
+        stdout: '[download] 100% of 50.00MiB in 00:01',
+        stderr: '',
+      };
+    });
+
+    const onProgress = vi.fn();
     const result = await downloadMediaStream({
       url: 'https://www.youtube.com/watch?v=stream-test',
       outputDir: '/downloads',
-      filename: 'my-video.mp4',
+      filename: '../../--my-video.mp4',
       formatId: '137+140',
-      concurrentFragments: 16,
+      rangeProxyTarget: 'http://127.0.0.1:54321/stream/tok',
+      onProgress,
     });
 
     expect(result.code).toBe(0);
-    expect(sidecarSpy).toHaveBeenCalled();
-    const passedArgs = sidecarSpy.mock.calls[0][1] as string[];
-    expect(passedArgs).toContain('-N');
-    expect(passedArgs[passedArgs.indexOf('-N') + 1]).toBe('16');
-    expect(passedArgs).toContain('--js-runtimes');
-    expect(passedArgs[passedArgs.indexOf('--js-runtimes') + 1]).toBe('node');
-    expect(passedArgs).toContain('-f');
-    expect(passedArgs[passedArgs.indexOf('-f') + 1]).toBe('137+140');
-    expect(passedArgs).toContain('-o');
-    expect(passedArgs[passedArgs.indexOf('-o') + 1]).toBe('/downloads/my-video.mp4');
-    expect(passedArgs).toContain('https://www.youtube.com/watch?v=stream-test');
+    expect(listen).toHaveBeenCalledWith('ytdlp-download-progress', expect.any(Function));
+    expect(invoke).toHaveBeenCalledWith('ytdlp_download_media_stream', {
+      taskId: expect.any(String),
+      streamUrl: 'https://www.youtube.com/watch?v=stream-test',
+      outputDir: '/downloads',
+      filename: 'my-video.mp4',
+      formatId: '137+140',
+      rangeProxyTarget: 'tok',
+    });
+    expect(onProgress).toHaveBeenCalledTimes(1);
+    expect(onProgress).toHaveBeenCalledWith(expect.objectContaining({ progress: 55 }));
+    expect(unlistenSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('passes trimmed bare rangeProxyTarget token and undefined when blank', async () => {
+    vi.mocked(listen).mockResolvedValue(vi.fn());
+    vi.mocked(invoke).mockResolvedValue({ code: 0, stdout: 'ok', stderr: '' });
+
+    const res1 = await downloadMediaStream({
+      url: 'https://www.youtube.com/watch?v=bare-tok',
+      rangeProxyTarget: '  bare-token-123  ',
+    });
+    expect(res1.code).toBe(0);
+    expect(invoke).toHaveBeenLastCalledWith('ytdlp_download_media_stream', {
+      taskId: expect.any(String),
+      streamUrl: 'https://www.youtube.com/watch?v=bare-tok',
+      outputDir: undefined,
+      filename: undefined,
+      formatId: undefined,
+      rangeProxyTarget: 'bare-token-123',
+    });
+
+    const res2 = await downloadMediaStream({
+      url: 'https://www.youtube.com/watch?v=empty-tok',
+      rangeProxyTarget: '   ',
+    });
+    expect(res2.code).toBe(0);
+    expect(invoke).toHaveBeenLastCalledWith('ytdlp_download_media_stream', {
+      taskId: expect.any(String),
+      streamUrl: 'https://www.youtube.com/watch?v=empty-tok',
+      outputDir: undefined,
+      filename: undefined,
+      formatId: undefined,
+      rangeProxyTarget: undefined,
+    });
+  });
+
+  it('cleans up ytdlp-download-progress listener in finally when invoke rejects', async () => {
+    const unlistenSpy = vi.fn();
+    vi.mocked(listen).mockResolvedValue(unlistenSpy);
+    vi.mocked(invoke).mockRejectedValue(new Error('sidecar failed'));
+
+    await expect(
+      downloadMediaStream({
+        url: 'https://www.youtube.com/watch?v=fail-test',
+        outputDir: '/downloads',
+      })
+    ).rejects.toThrow('sidecar failed');
+    expect(unlistenSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('sanitizes format or top-level http_headers against CRLF and spoofing headers', async () => {
+    const mockOutput = {
+      code: 0,
+      stdout: JSON.stringify({
+        title: 'Header Test',
+        http_headers: { 'User-Agent': 'yt-dlp-top-ua\r\n', Host: 'evil.com' },
+        formats: [
+          {
+            format_id: '137',
+            resolution: '1920x1080',
+            width: 1920,
+            height: 1080,
+            vcodec: 'avc1',
+            acodec: 'mp4a',
+            protocol: 'https',
+            url: 'https://rr1.googlevideo.com/videoplayback?itag=137',
+            filesize: 1024,
+            http_headers: { 'User-Agent': 'yt-dlp-format-ua\n', Accept: '*/*', 'Content-Length': '999' },
+          },
+          {
+            format_id: '22',
+            resolution: '1280x720',
+            width: 1280,
+            height: 720,
+            vcodec: 'avc1',
+            acodec: 'mp4a',
+            protocol: 'https',
+            url: 'https://rr1.googlevideo.com/videoplayback?itag=22',
+            filesize: 512,
+          },
+        ],
+      }),
+      stderr: '',
+    };
+
+    vi.mocked(invoke).mockResolvedValue(mockOutput.stdout);
+
+    const info = await ytdlpClient.extractVideoInfo('https://www.youtube.com/watch?v=hdr');
+    const f137 = info.formats.find(f => f.format_id === '137');
+    const f22 = info.formats.find(f => f.format_id === '22');
+
+    expect(f137?.httpHeaders).toEqual({ 'User-Agent': 'yt-dlp-format-ua', Accept: '*/*' });
+    expect(f22?.httpHeaders).toEqual({ 'User-Agent': 'yt-dlp-top-ua' });
+  });
+});
+
+describe('multi-language audio track discovery & grouping', () => {
+  beforeEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('groups best stream per language, preferring m4a/aac over opus and original over dubbed', () => {
+    const rawFormats: RawFormat[] = [
+      {
+        format_id: '251-hi',
+        ext: 'webm',
+        vcodec: 'none',
+        acodec: 'opus',
+        abr: 160,
+        language: 'hi-IN',
+        language_preference: 10,
+        format_note: 'medium, original',
+        protocol: 'https',
+        url: 'https://audio.example.com/hi.opus',
+        filesize: 20_000_000,
+      },
+      {
+        format_id: '140-hi',
+        ext: 'm4a',
+        vcodec: 'none',
+        acodec: 'mp4a.40.2',
+        abr: 128,
+        language: 'hi',
+        language_preference: 10,
+        format_note: 'medium, original',
+        protocol: 'https',
+        url: 'https://audio.example.com/hi.m4a',
+        filesize: 15_000_000,
+      },
+      {
+        format_id: '140-en-dubbed',
+        ext: 'm4a',
+        vcodec: 'none',
+        acodec: 'mp4a.40.2',
+        abr: 128,
+        language: 'en-US',
+        language_preference: -10,
+        format_note: 'medium, dubbed',
+        protocol: 'https',
+        url: 'https://audio.example.com/en-dubbed.m4a',
+        filesize: 14_000_000,
+      },
+      {
+        format_id: '251-bn',
+        ext: 'webm',
+        vcodec: 'none',
+        acodec: 'opus',
+        abr: 130,
+        language: 'bn',
+        language_preference: 0,
+        format_note: 'medium',
+        protocol: 'https',
+        url: 'https://audio.example.com/bn.opus',
+        filesize: 16_000_000,
+      },
+    ];
+
+    const tracks = groupAudioTracksByLanguage(rawFormats);
+    expect(tracks).toHaveLength(3);
+
+    // Primary track is Hindi (language_preference 10, original), picking m4a over opus
+    expect(tracks[0]).toMatchObject({
+      format_id: '140-hi',
+      url: 'https://audio.example.com/hi.m4a',
+      ext: 'm4a',
+      language: 'hi',
+      iso639_2: 'hin',
+      label: 'Hindi',
+      isDefault: true,
+    });
+
+    // Bengali (language_preference 0) comes before dubbed English (-10)
+    expect(tracks[1]).toMatchObject({
+      format_id: '251-bn',
+      language: 'bn',
+      iso639_2: 'ben',
+      label: 'Bengali',
+      isDefault: false,
+    });
+
+    // Dubbed English is last
+    expect(tracks[2]).toMatchObject({
+      format_id: '140-en-dubbed',
+      language: 'en',
+      iso639_2: 'eng',
+      label: 'English',
+      isDefault: false,
+      isDubbed: true,
+    });
+  });
+
+  it('extractVideoInfo preserves Hindi single-track metadata and multi-track total byte sizes', async () => {
+    const mockOutput = {
+      code: 0,
+      stdout: JSON.stringify({
+        title: 'The Roundup (Hindi)',
+        formats: [
+          {
+            format_id: '137',
+            resolution: '1920x1080',
+            width: 1920,
+            height: 1080,
+            vcodec: 'avc1.640028',
+            acodec: 'none',
+            protocol: 'https',
+            url: 'https://video.example.com/137.mp4',
+            filesize: 500_000_000,
+          },
+          {
+            format_id: '140-hi',
+            ext: 'm4a',
+            vcodec: 'none',
+            acodec: 'mp4a.40.2',
+            abr: 128,
+            language: 'hi',
+            language_preference: 0,
+            protocol: 'https',
+            url: 'https://audio.example.com/140-hi.m4a',
+            filesize: 50_000_000,
+          },
+        ],
+      }),
+      stderr: '',
+    };
+
+    vi.mocked(invoke).mockResolvedValue(mockOutput.stdout);
+
+    const info = await ytdlpClient.extractVideoInfo('https://www.youtube.com/watch?v=roundup-hi');
+    const f137 = info.formats.find((f) => f.format_id === '137');
+
+    expect(f137).toBeDefined();
+    expect(f137?.videoFileSize).toBe(500_000_000);
+    expect(f137?.fileSize).toBe(550_000_000);
+    expect(f137?.audioUrl).toBe('https://audio.example.com/140-hi.m4a');
+    expect(f137?.audioTracks).toHaveLength(1);
+    expect(f137?.audioTracks?.[0]).toMatchObject({
+      language: 'hi',
+      iso639_2: 'hin',
+      label: 'Hindi',
+      isDefault: true,
+    });
   });
 });

@@ -34,56 +34,120 @@ const sidecarTargets = [
   }
 ];
 
-function downloadFile(url, destPath) {
+const MAX_REDIRECTS = 5;
+
+function parseCliArgs(argv) {
+  let forceUpdate = false;
+  let filterPattern = '';
+
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === '--update' || arg === '--force') {
+      forceUpdate = true;
+      const next = argv[i + 1];
+      if (next && !next.startsWith('-')) {
+        filterPattern = next.trim().toLowerCase();
+        i++;
+      }
+    } else if (arg.startsWith('--update=') || arg.startsWith('--force=')) {
+      forceUpdate = true;
+      filterPattern = arg.split('=').slice(1).join('=').trim().toLowerCase();
+    } else if (!arg.startsWith('-') && !filterPattern) {
+      filterPattern = arg.trim().toLowerCase();
+    }
+  }
+
+  return { forceUpdate, filterPattern };
+}
+
+function downloadFile(url, destPath, { force = false } = {}) {
   return new Promise((resolve, reject) => {
-    if (fs.existsSync(destPath)) {
+    if (!force && fs.existsSync(destPath)) {
       console.log(`[SKIP] ${path.basename(destPath)} already exists.`);
       return resolve();
     }
 
-    console.log(`[DOWNLOADING] ${url} -> ${path.basename(destPath)}`);
-    const file = fs.createWriteStream(destPath);
-    
-    https.get(url, function responseHandler(res) {
-      if (res.statusCode === 301 || res.statusCode === 302) {
-        return https.get(res.headers.location, responseHandler).on('error', reject);
-      }
-      
-      if (res.statusCode !== 200) {
-        fs.unlink(destPath, () => {});
-        return reject(new Error(`Status Code: ${res.statusCode}`));
-      }
+    const tmpPath = `${destPath}.tmp.${process.pid}`;
+    if (fs.existsSync(tmpPath)) {
+      fs.unlinkSync(tmpPath);
+    }
 
-      res.pipe(file);
-      file.on('finish', () => {
-        file.close();
-        if (!destPath.endsWith('.exe')) {
-          fs.chmodSync(destPath, 0o755);
+    console.log(`[DOWNLOADING] ${url} -> ${path.basename(destPath)}`);
+
+    const requestUrl = (targetUrl, redirectsLeft) => {
+      https.get(targetUrl, (res) => {
+        if ([301, 302, 303, 307, 308].includes(res.statusCode) && res.headers.location) {
+          res.resume();
+          if (redirectsLeft <= 0) {
+            return reject(new Error(`Too many redirects while downloading ${url}`));
+          }
+          const nextUrl = new URL(res.headers.location, targetUrl).toString();
+          return requestUrl(nextUrl, redirectsLeft - 1);
         }
-        resolve();
+
+        if (res.statusCode !== 200) {
+          res.resume();
+          return reject(new Error(`Status Code: ${res.statusCode}`));
+        }
+
+        const file = fs.createWriteStream(tmpPath);
+        let settled = false;
+
+        const fail = (err) => {
+          if (settled) return;
+          settled = true;
+          file.destroy();
+          fs.unlink(tmpPath, () => {});
+          reject(err);
+        };
+
+        file.on('error', fail);
+        res.on('error', fail);
+        res.pipe(file);
+
+        file.on('finish', () => {
+          file.close((closeErr) => {
+            if (settled) return;
+            if (closeErr) {
+              return fail(closeErr);
+            }
+            try {
+              if (!destPath.endsWith('.exe')) {
+                fs.chmodSync(tmpPath, 0o755);
+              }
+              fs.renameSync(tmpPath, destPath);
+              settled = true;
+              resolve();
+            } catch (renameErr) {
+              fail(renameErr);
+            }
+          });
+        });
+      }).on('error', (err) => {
+        fs.unlink(tmpPath, () => {});
+        reject(err);
       });
-    }).on('error', (err) => {
-      fs.unlink(destPath, () => {});
-      reject(err);
-    });
+    };
+
+    requestUrl(url, MAX_REDIRECTS);
   });
 }
 
-function processTarget(target) {
+function processTarget(target, { force = false } = {}) {
   const destPath = path.join(binDir, target.name);
-  if (fs.existsSync(destPath)) {
+  if (!force && fs.existsSync(destPath)) {
     console.log(`[SKIP] ${target.name} already exists.`);
     return Promise.resolve();
   }
 
   if (!target.archive) {
-    return downloadFile(target.url, destPath).then(() => {
+    return downloadFile(target.url, destPath, { force }).then(() => {
       console.log(`[DONE] ${target.name}`);
     });
   }
 
   const tempArchive = path.join(binDir, 'temp_' + target.name + path.extname(target.url));
-  return downloadFile(target.url, tempArchive).then(() => {
+  return downloadFile(target.url, tempArchive, { force: true }).then(() => {
     console.log(`[EXTRACTING] ${target.name}`);
     try {
       if (target.url.endsWith('.tar.gz')) {
@@ -114,7 +178,8 @@ function processTarget(target) {
 }
 
 async function main() {
-  console.log("Setting up Tauri sidecars for Linux...");
+  const { forceUpdate, filterPattern } = parseCliArgs(process.argv.slice(2));
+  console.log(`Setting up Tauri sidecars for Linux...${forceUpdate ? ' (update mode)' : ''}`);
   const platform = process.platform;
   const arch = process.arch;
 
@@ -129,8 +194,15 @@ async function main() {
     if (!target.name.includes(targetTriple)) {
       continue;
     }
+    if (
+      filterPattern &&
+      !target.name.toLowerCase().includes(filterPattern) &&
+      !target.url.toLowerCase().includes(filterPattern)
+    ) {
+      continue;
+    }
     try {
-      await processTarget(target);
+      await processTarget(target, { force: forceUpdate });
     } catch (e) {
       console.error(`Failed to setup ${target.name}:`, e.message);
     }
@@ -145,14 +217,26 @@ async function main() {
       { src: `pdm-yt-dlp-${targetTriple}`, dest: 'pdm-yt-dlp' }
     ];
     for (const m of mappings) {
+      if (
+        filterPattern &&
+        !m.src.toLowerCase().includes(filterPattern) &&
+        !m.dest.toLowerCase().includes(filterPattern)
+      ) {
+        continue;
+      }
       const srcPath = path.join(binDir, m.src);
       const destPath = path.join(targetDebugDir, m.dest);
+      const tmpDestPath = `${destPath}.tmp.${process.pid}`;
       if (fs.existsSync(srcPath)) {
         try {
-          fs.copyFileSync(srcPath, destPath);
-          fs.chmodSync(destPath, 0o755);
+          fs.copyFileSync(srcPath, tmpDestPath);
+          fs.chmodSync(tmpDestPath, 0o755);
+          fs.renameSync(tmpDestPath, destPath);
           console.log(`[MIRROR] ${m.dest} copied to target/debug`);
         } catch (err) {
+          if (fs.existsSync(tmpDestPath)) {
+            fs.unlinkSync(tmpDestPath);
+          }
           if (err.code === 'ETXTBSY') {
             console.log(`[INFO] ${m.dest} is currently running in target/debug (skipped active process).`);
           } else {

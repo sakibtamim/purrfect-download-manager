@@ -1,17 +1,27 @@
 "use client";
 
-import { useState } from "react";
+import { useState, useCallback, useRef } from "react";
 import { useAppStore } from "@/store";
 import { Aria2Download } from "@/lib/aria2Client";
+import { DownloadContextMenu } from "@/components/download-context-menu";
+import { DeleteDownloadDialog } from "@/components/delete-download-dialog";
 import { Card, CardContent } from "@/components/ui/card";
 import { Progress } from "@/components/ui/progress";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Play, Pause, X, FolderOpen, File, RefreshCw, Trash2 } from "lucide-react";
-import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, DialogFooter } from "@/components/ui/dialog";
-import { open } from "@tauri-apps/plugin-shell";
-import { invoke } from "@tauri-apps/api/core";
-import { formatSpeed, decodeFilename } from "@/lib/utils";
+import { cn, formatSpeed } from "@/lib/utils";
+import {
+  copyTextToClipboard,
+  formatAddedAt,
+  formatBytes,
+  formatEta,
+  getDownloadByteMetrics,
+  getDownloadFileName,
+  getDownloadFilePath,
+  openDownloadFile,
+  revealDownloadInFolder,
+} from "@/lib/downloadUiHelpers";
 
 export function DownloadCard({ download }: { download: Aria2Download }) {
   const isPlayfulMode = useAppStore((state) => state.isPlayfulMode);
@@ -21,49 +31,49 @@ export function DownloadCard({ download }: { download: Aria2Download }) {
   const pauseDownload = useAppStore((state) => state.pauseDownload);
   const resumeDownload = useAppStore((state) => state.resumeDownload);
   const cancelDownload = useAppStore((state) => state.cancelDownload);
-  const addDownload = useAppStore((state) => state.addDownload);
   const deleteDownload = useAppStore((state) => state.deleteDownload);
+  const redownload = useAppStore((state) => state.redownload);
 
   const [isDeleteDialogOpen, setIsDeleteDialogOpen] = useState(false);
-  const [deleteLocalFile, setDeleteLocalFile] = useState(false);
+  const [isRedownloading, setIsRedownloading] = useState(false);
+  const isRedownloadingRef = useRef(false);
+  const [contextMenuPos, setContextMenuPos] = useState<{ x: number; y: number } | null>(null);
   const isMuxing = (download.status as string) === "muxing";
 
-  const handleDelete = async () => {
-    const shouldDelete = deleteLocalFile;
-    setIsDeleteDialogOpen(false);
-    setDeleteLocalFile(false);
+  const handleCloseContextMenu = useCallback(() => {
+    setContextMenuPos(null);
+  }, []);
+
+  const handleRedownload = useCallback(async () => {
+    if (isRedownloadingRef.current) return;
+    isRedownloadingRef.current = true;
+    setIsRedownloading(true);
+    try {
+      await redownload(download.gid);
+    } finally {
+      isRedownloadingRef.current = false;
+      setIsRedownloading(false);
+    }
+  }, [download.gid, redownload]);
+
+  const handleDelete = async (shouldDelete: boolean) => {
+    if (isSelected) {
+      setSelectedDownload(null);
+    }
     await deleteDownload(download.gid, shouldDelete);
   };
 
-  const rawTotal = parseInt(download.totalLength, 10);
-  const rawCompleted = parseInt(download.completedLength, 10);
-  // Fallback to per-file lengths for session-restored paused downloads where top-level values are 0
-  const fileTotal = download.files[0] ? parseInt(download.files[0].length, 10) : 0;
-  const fileCompleted = download.files[0] ? parseInt(download.files[0].completedLength, 10) : 0;
-  const totalLength = rawTotal > 0 ? rawTotal : fileTotal;
-  const completedLength = rawCompleted > 0 ? rawCompleted : fileCompleted;
-  const progress = totalLength > 0 ? (completedLength / totalLength) * 100 : 0;
-  
-  const speed = parseInt(download.downloadSpeed, 10);
-  const formatBytes = (bytes: number) => {
-    if (bytes === 0) return "0 B";
-    const k = 1024;
-    const sizes = ['B', 'KB', 'MB', 'GB'];
-    const i = Math.floor(Math.log(bytes) / Math.log(k));
-    return parseFloat((bytes / Math.pow(k, i)).toFixed(2)) + ' ' + sizes[i];
-  };
+  const { totalLength, completedLength } = getDownloadByteMetrics(download);
+  const progress = isMuxing
+    ? (download.muxProgress ?? 0)
+    : (totalLength > 0 ? (completedLength / totalLength) * 100 : 0);
 
-  const formatAddedAt = (timestamp?: number) => {
-    if (!timestamp) return "";
-    const date = new Date(timestamp);
-    const today = new Date();
-    if (date.toDateString() === today.toDateString()) {
-      return date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-    }
-    return date.toLocaleDateString();
-  };
+  const speed = parseInt(download.downloadSpeed, 10) || 0;
 
   const getStatusText = () => {
+    if (download.fileMissing) {
+      return isPlayfulMode ? "Where did it go? 🐾 (Missing)" : "File Missing";
+    }
     if (isPlayfulMode) {
       switch (download.status) {
         case "muxing": return "Merging your catch... 🎬";
@@ -77,7 +87,7 @@ export function DownloadCard({ download }: { download: Aria2Download }) {
       }
     } else {
       switch (download.status) {
-        case "muxing": return "Merging Audio & Video... 🎬";
+        case "muxing": return isMuxing && download.muxProgress !== undefined ? `Merging Audio & Video (${download.muxProgress}%)... 🎬` : "Merging Audio & Video... 🎬";
         case "active": return "Downloading";
         case "paused": return "Paused";
         case "complete": return "Completed";
@@ -89,24 +99,14 @@ export function DownloadCard({ download }: { download: Aria2Download }) {
     }
   };
 
-  const getETA = () => {
-    if (download.status !== "active" || speed === 0) return null;
-    const remainingBytes = totalLength - completedLength;
-    if (remainingBytes <= 0) return null;
-    
-    const seconds = Math.floor(remainingBytes / speed);
-    if (!isFinite(seconds)) return null;
-    
-    const h = Math.floor(seconds / 3600);
-    const m = Math.floor((seconds % 3600) / 60);
-    const s = seconds % 60;
-    
-    if (h > 0) return `${h}h ${m}m left`;
-    if (m > 0) return `${m}m ${s}s left`;
-    return `${s}s left`;
-  };
+  const etaLabel = download.status === "active"
+    ? formatEta(totalLength - completedLength, speed, "left")
+    : null;
 
   const getStatusColor = () => {
+    if (download.fileMissing) {
+      return "bg-amber-500/10 text-amber-600 dark:text-amber-400 border-amber-500/20";
+    }
     switch (download.status) {
       case "muxing":
       case "active": return "bg-primary/10 text-primary border-primary/20";
@@ -119,6 +119,9 @@ export function DownloadCard({ download }: { download: Aria2Download }) {
   };
 
   const getLeftBorderColor = () => {
+    if (download.fileMissing) {
+      return "border-l-amber-500";
+    }
     switch (download.status) {
       case "muxing":
       case "active": return "border-l-primary";
@@ -131,15 +134,19 @@ export function DownloadCard({ download }: { download: Aria2Download }) {
   };
 
   // Derive filename from path
-  const filePath = download.files[0]?.path || "Unknown File";
-  const rawName = filePath.includes('/') ? filePath.split('/').pop() : filePath.split('\\').pop() || "Unknown File";
-  const fileName = decodeFilename(rawName);
+  const filePath = getDownloadFilePath(download);
+  const fileName = getDownloadFileName(download);
 
   return (
     <Card 
       role="button"
       tabIndex={0}
       onClick={() => setSelectedDownload(isSelected ? null : download.gid)}
+      onContextMenu={(e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        setContextMenuPos({ x: e.clientX, y: e.clientY });
+      }}
       onKeyDown={(e) => {
         if (e.key === 'Enter' || e.key === ' ') {
           e.preventDefault();
@@ -170,7 +177,7 @@ export function DownloadCard({ download }: { download: Aria2Download }) {
                     <>
                       <span className="text-xs text-muted-foreground/40">•</span>
                       <span className="text-[11px] text-muted-foreground" title={new Date(download.addedAt).toLocaleString()}>
-                        {formatAddedAt(download.addedAt)}
+                        {formatAddedAt(download.addedAt, { dateOnly: true })}
                       </span>
                     </>
                   )}
@@ -195,32 +202,40 @@ export function DownloadCard({ download }: { download: Aria2Download }) {
                 </Button>
               )}
               {download.status === "complete" && (
-                <Button 
-                  variant="ghost" 
-                  size="icon-xs" 
-                  className="h-7 w-7 text-muted-foreground hover:text-primary hover:bg-primary/10" 
-                  title="Open Folder" 
-                  aria-label="Open download folder"
-                  onClick={async (e) => {
-                    e.stopPropagation();
-                    const filePath = download.files[0]?.path;
-                    if (filePath) {
-                      try {
-                        await invoke('reveal_in_folder', { path: filePath });
-                      } catch (err) {
-                        console.error("Reveal in folder failed:", err);
-                        if (download.dir) open(download.dir).catch(console.error);
-                      }
-                    } else if (download.dir) {
-                      open(download.dir).catch(console.error);
-                    }
-                  }}
-                >
-                  <FolderOpen className="h-3.5 w-3.5" />
-                </Button>
+                download.fileMissing ? (
+                  <Button 
+                    disabled={isRedownloading}
+                    variant="ghost" 
+                    size="icon-xs" 
+                    className="h-7 w-7 text-amber-500 hover:text-amber-400 hover:bg-amber-500/10" 
+                    title="Redownload missing file" 
+                    aria-label="Redownload missing file"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      void handleRedownload();
+                    }}
+                  >
+                    <RefreshCw className={cn("h-3.5 w-3.5", isRedownloading && "animate-spin")} />
+                  </Button>
+                ) : (
+                  <Button 
+                    variant="ghost" 
+                    size="icon-xs" 
+                    className="h-7 w-7 text-muted-foreground hover:text-primary hover:bg-primary/10" 
+                    title="Open Folder" 
+                    aria-label="Open download folder"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      void revealDownloadInFolder(filePath, download.dir);
+                    }}
+                  >
+                    <FolderOpen className="h-3.5 w-3.5" />
+                  </Button>
+                )
               )}
               {(download.status === "error" || download.status === "removed") && (
                 <Button 
+                  disabled={isRedownloading}
                   variant="ghost" 
                   size="icon-xs" 
                   className="h-7 w-7 text-muted-foreground hover:text-emerald-500 dark:hover:text-emerald-400 hover:bg-emerald-500/10" 
@@ -228,14 +243,10 @@ export function DownloadCard({ download }: { download: Aria2Download }) {
                   aria-label="Retry download"
                   onClick={(e) => {
                     e.stopPropagation();
-                    const uri = download.files[0]?.uris[0]?.uri;
-                    if (uri) {
-                      addDownload(uri);
-                      cancelDownload(download.gid); // Removes the failed record
-                    }
+                    void handleRedownload();
                   }}
                 >
-                  <RefreshCw className="h-3.5 w-3.5" />
+                  <RefreshCw className={cn("h-3.5 w-3.5", isRedownloading && "animate-spin")} />
                 </Button>
               )}
               <Button 
@@ -246,7 +257,6 @@ export function DownloadCard({ download }: { download: Aria2Download }) {
                 aria-label="Remove download"
                 onClick={(e) => {
                   e.stopPropagation();
-                  setDeleteLocalFile(false);
                   setIsDeleteDialogOpen(true);
                 }}
               >
@@ -259,10 +269,10 @@ export function DownloadCard({ download }: { download: Aria2Download }) {
             <div className="space-y-1.5">
               <div className="flex justify-between text-xs text-muted-foreground">
                 <div className="flex items-center gap-2">
-                  <span>{download.status === "active" ? formatSpeed(speed, speedUnit) : download.status === "muxing" ? "Merging..." : '--'}</span>
-                  {download.status === "active" && speed > 0 && (
+                  <span>{download.status === "active" ? formatSpeed(speed, speedUnit) : download.status === "muxing" ? `Merging ${download.muxProgress ?? 0}%` : '--'}</span>
+                  {download.status === "active" && speed > 0 && etaLabel && (
                     <span className="text-muted-foreground/60">
-                      • {getETA()}
+                      • {etaLabel}
                     </span>
                   )}
                 </div>
@@ -274,46 +284,27 @@ export function DownloadCard({ download }: { download: Aria2Download }) {
         </div>
       </CardContent>
 
-      <Dialog
+      <DeleteDownloadDialog
         open={isDeleteDialogOpen}
-        onOpenChange={(open) => {
-          setIsDeleteDialogOpen(open);
-          if (!open) setDeleteLocalFile(false);
-        }}
-      >
-        <DialogContent onClick={(e) => e.stopPropagation()}>
-          <DialogHeader>
-            <DialogTitle>Remove Download</DialogTitle>
-            <DialogDescription>
-              Are you sure you want to remove this download from the list?
-            </DialogDescription>
-          </DialogHeader>
-          <div className="flex items-center space-x-2 py-4">
-            <input 
-              type="checkbox" 
-              id={`delete-local-${download.gid}`}
-              checked={deleteLocalFile}
-              onChange={(e) => setDeleteLocalFile(e.target.checked)}
-              className="h-4 w-4 rounded border-gray-300 text-primary focus:ring-primary"
-            />
-            <label htmlFor={`delete-local-${download.gid}`} className="text-sm font-medium leading-none peer-disabled:cursor-not-allowed peer-disabled:opacity-70">
-              Also remove the downloaded file from local disk
-            </label>
-          </div>
-          <DialogFooter>
-            <Button
-              variant="outline"
-              onClick={() => {
-                setIsDeleteDialogOpen(false);
-                setDeleteLocalFile(false);
-              }}
-            >
-              Cancel
-            </Button>
-            <Button variant="destructive" onClick={handleDelete}>Remove</Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+        onOpenChange={setIsDeleteDialogOpen}
+        onConfirm={handleDelete}
+        checkboxId={`delete-local-${download.gid}`}
+      />
+
+      <DownloadContextMenu
+        download={download}
+        position={contextMenuPos}
+        onClose={handleCloseContextMenu}
+        isRedownloading={isRedownloading}
+        onPause={(gid) => !isMuxing && pauseDownload(gid)}
+        onResume={(gid) => !isMuxing && resumeDownload(gid)}
+        onOpenFile={(path) => void openDownloadFile(path)}
+        onOpenFolder={(path) => void revealDownloadInFolder(path, download.dir)}
+        onRedownload={() => void handleRedownload()}
+        onViewDetails={(gid) => setSelectedDownload(gid)}
+        onCopyPath={(path) => void copyTextToClipboard(path)}
+        onDelete={() => setIsDeleteDialogOpen(true)}
+      />
     </Card>
   );
 }

@@ -44,8 +44,15 @@ const allIssues = JSON.parse(issuesJson);
 console.log(`✅ Fetched ${epics.length} Epics and ${allIssues.length} Issues.`);
 
 // Map Epics
+const MAX_EPICS_MAP_ENTRIES = 1000;
 const epicsMap = new Map();
 epics.forEach((epic) => {
+  if (epicsMap.size >= MAX_EPICS_MAP_ENTRIES) {
+    const oldestKey = epicsMap.keys().next().value;
+    if (oldestKey !== undefined) {
+      epicsMap.delete(oldestKey);
+    }
+  }
   epicsMap.set(epic.number, {
     ...epic,
     children: [],

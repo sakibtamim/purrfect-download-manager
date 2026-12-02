@@ -3,6 +3,7 @@
 import { useMemo } from "react";
 import { useActiveDownloads, useCompletedDownloads, useFailedDownloads } from "@/store/selectors/downloadSelectors";
 import { DownloadListView } from "@/components/download-list-view";
+import { dedupeDownloadsByGid } from "@/lib/downloadUiHelpers";
 import { List } from "lucide-react";
 
 export default function AllDownloads() {
@@ -10,9 +11,10 @@ export default function AllDownloads() {
   const completedDownloads = useCompletedDownloads();
   const failedDownloads = useFailedDownloads();
 
-  const allDownloads = useMemo(() => {
-    return [...activeDownloads, ...completedDownloads, ...failedDownloads];
-  }, [activeDownloads, completedDownloads, failedDownloads]);
+  const allDownloads = useMemo(
+    () => dedupeDownloadsByGid([...activeDownloads, ...completedDownloads, ...failedDownloads]),
+    [activeDownloads, completedDownloads, failedDownloads]
+  );
 
   return (
     <DownloadListView

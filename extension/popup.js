@@ -17,11 +17,20 @@ document.addEventListener("DOMContentLoaded", async () => {
   // Handle open app button
   openAppBtn.addEventListener("click", async () => {
     for (let port = 6801; port <= 6810; port++) {
+      let timeoutId;
       try {
-        const res = await fetch(`http://127.0.0.1:${port}/show`, { method: "GET" });
+        const controller = new AbortController();
+        timeoutId = setTimeout(() => controller.abort(), 2000);
+        const res = await fetch(`http://127.0.0.1:${port}/show`, {
+          method: "GET",
+          headers: { "X-PDM-Client": "purrfect-extension" },
+          signal: controller.signal,
+        });
         if (res.ok) break;
       } catch {
         // Ignore if it's not running
+      } finally {
+        if (timeoutId) clearTimeout(timeoutId);
       }
     }
     window.close();
