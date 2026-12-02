@@ -44,7 +44,8 @@ struct ValidatedFfmpegAudio {
     is_default: bool,
 }
 
-struct StreamingOutput {
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SidecarExecOutput {
     code: i32,
     stdout: String,
     stderr: String,
@@ -375,24 +376,53 @@ pub(crate) fn sanitize_ffmpeg_label(label: Option<&str>) -> String {
         .to_string()
 }
 
-pub(crate) fn build_ytdlp_extract_args(validated_url: &str) -> Vec<String> {
-    vec![
+fn has_node_on_path() -> bool {
+    let Some(path_var) = std::env::var_os("PATH") else {
+        return false;
+    };
+    #[cfg(windows)]
+    let bin_names = ["node.exe", "node.cmd", "node"];
+    #[cfg(not(windows))]
+    let bin_names = ["node"];
+
+    std::env::split_paths(&path_var).any(|dir| {
+        bin_names
+            .iter()
+            .any(|name| dir.join(name).is_file())
+    })
+}
+
+pub(crate) fn build_ytdlp_extract_args_with_node(
+    validated_url: &str,
+    include_node_runtime: bool,
+) -> Vec<String> {
+    let mut args = vec![
         "-f".to_string(),
         "bestvideo+bestaudio/best".to_string(),
         "-J".to_string(),
         "--no-warnings".to_string(),
         "--extractor-args".to_string(),
         "youtube:player_client=default".to_string(),
-        "--".to_string(),
-        validated_url.to_string(),
-    ]
+    ];
+    if include_node_runtime {
+        args.push("--js-runtimes".to_string());
+        args.push("node".to_string());
+    }
+    args.push("--".to_string());
+    args.push(validated_url.to_string());
+    args
 }
 
-pub(crate) fn build_ytdlp_download_args(
+pub(crate) fn build_ytdlp_extract_args(validated_url: &str) -> Vec<String> {
+    build_ytdlp_extract_args_with_node(validated_url, has_node_on_path())
+}
+
+pub(crate) fn build_ytdlp_download_args_with_node(
     validated_stream_url: &str,
     output_dir: &Path,
     safe_filename: &str,
     format_id: Option<&str>,
+    include_node_runtime: bool,
 ) -> Vec<String> {
     let mut args = vec![
         "-N".to_string(),
@@ -401,6 +431,10 @@ pub(crate) fn build_ytdlp_download_args(
         "--extractor-args".to_string(),
         "youtube:player_client=default".to_string(),
     ];
+    if include_node_runtime {
+        args.push("--js-runtimes".to_string());
+        args.push("node".to_string());
+    }
     if let Some(fid) = format_id {
         args.push("-f".to_string());
         args.push(fid.to_string());
@@ -411,6 +445,21 @@ pub(crate) fn build_ytdlp_download_args(
     args.push("--".to_string());
     args.push(validated_stream_url.to_string());
     args
+}
+
+pub(crate) fn build_ytdlp_download_args(
+    validated_stream_url: &str,
+    output_dir: &Path,
+    safe_filename: &str,
+    format_id: Option<&str>,
+) -> Vec<String> {
+    build_ytdlp_download_args_with_node(
+        validated_stream_url,
+        output_dir,
+        safe_filename,
+        format_id,
+        has_node_on_path(),
+    )
 }
 
 fn build_ffmpeg_mux_args(
@@ -502,35 +551,112 @@ fn append_bounded_line(buf: &mut String, line: &str) {
     }
 }
 
-async fn run_sidecar_streaming(
-    app: &tauri::AppHandle,
-    sidecar_name: &str,
-    fallback_cmd: &str,
-    args: &[String],
-    task_id: &str,
-    progress_event: &str,
-) -> Result<StreamingOutput, String> {
-    let sidecar_spawn = app
-        .shell()
-        .sidecar(sidecar_name)
-        .and_then(|cmd| cmd.args(args).spawn());
+fn should_fallback_to_system_ytdlp(sidecar_res: &Result<SidecarExecOutput, String>) -> bool {
+    match sidecar_res {
+        Ok(out) => out.code != 0,
+        Err(_) => true,
+    }
+}
 
-    let (mut rx, _child) = match sidecar_spawn {
-        Ok(spawned) => spawned,
-        Err(sidecar_err) => {
-            log::warn!(
-                "Sidecar '{}' spawn failed ({}), falling back to system '{}'",
-                sidecar_name,
-                sidecar_err,
-                fallback_cmd
-            );
-            app.shell()
-                .command(fallback_cmd)
-                .args(args)
-                .spawn()
-                .map_err(|e| format!("Failed to spawn {}: {}", fallback_cmd, e))?
+fn format_ytdlp_failure_message(
+    sidecar_res: &Result<SidecarExecOutput, String>,
+    system_res: &Result<SidecarExecOutput, String>,
+) -> String {
+    let describe_attempt = |label: &str, res: &Result<SidecarExecOutput, String>| -> String {
+        match res {
+            Ok(out) => {
+                let err_detail = out.stderr.trim();
+                if err_detail.is_empty() {
+                    format!("{} exited with code {}", label, out.code)
+                } else {
+                    format!("{} exited with code {}: {}", label, out.code, err_detail)
+                }
+            }
+            Err(err) => format!("{} failed: {}", label, err),
         }
     };
+
+    match (sidecar_res, system_res) {
+        (Ok(side), Ok(sys)) => {
+            let side_err = side.stderr.trim();
+            let sys_err = sys.stderr.trim();
+            if sys_err.is_empty() && !side_err.is_empty() {
+                format!(
+                    "yt-dlp failed (sidecar code {}: {}; system code {})",
+                    side.code, side_err, sys.code
+                )
+            } else if side_err.is_empty() || side_err == sys_err {
+                format!("yt-dlp exited with code {}: {}", sys.code, sys_err)
+            } else {
+                format!(
+                    "yt-dlp exited with code {}: {} (bundled sidecar code {}: {})",
+                    sys.code, sys_err, side.code, side_err
+                )
+            }
+        }
+        (Ok(side), Err(sys_err)) => {
+            let side_err = side.stderr.trim();
+            if side_err.is_empty() {
+                format!(
+                    "yt-dlp sidecar exited with code {} and system fallback failed: {}",
+                    side.code, sys_err
+                )
+            } else {
+                format!(
+                    "yt-dlp exited with code {}: {} (system fallback unavailable: {})",
+                    side.code, side_err, sys_err
+                )
+            }
+        }
+        (Err(_), Ok(sys)) => describe_attempt("yt-dlp", &Ok(sys.clone())),
+        (Err(side_err), Err(sys_err)) => format!(
+            "Failed to execute yt-dlp (sidecar: {}; system: {})",
+            side_err, sys_err
+        ),
+    }
+}
+
+fn select_ytdlp_outcome(
+    sidecar_res: Result<SidecarExecOutput, String>,
+    system_res: Option<Result<SidecarExecOutput, String>>,
+) -> Result<SidecarExecOutput, String> {
+    if let Ok(ref out) = sidecar_res {
+        if out.code == 0 {
+            return sidecar_res;
+        }
+    }
+
+    let Some(sys_res) = system_res else {
+        return match sidecar_res {
+            Ok(out) => Err(format!(
+                "yt-dlp exited with code {}: {}",
+                out.code,
+                out.stderr.trim()
+            )),
+            Err(err) => Err(err),
+        };
+    };
+
+    if let Ok(ref sys_out) = sys_res {
+        if sys_out.code == 0 {
+            return sys_res;
+        }
+    }
+
+    Err(format_ytdlp_failure_message(&sidecar_res, &sys_res))
+}
+
+async fn run_command_streaming_once(
+    app: &tauri::AppHandle,
+    cmd_res: Result<tauri_plugin_shell::process::Command, tauri_plugin_shell::Error>,
+    label: &str,
+    task_id: &str,
+    progress_event: &str,
+) -> Result<SidecarExecOutput, String> {
+    let cmd = cmd_res.map_err(|e| format!("Failed to create {} command: {}", label, e))?;
+    let (mut rx, _child) = cmd
+        .spawn()
+        .map_err(|e| format!("Failed to spawn {}: {}", label, e))?;
 
     let mut stdout = String::new();
     let mut stderr = String::new();
@@ -573,14 +699,93 @@ async fn run_sidecar_streaming(
     }
 
     match terminated_code {
-        Some(code) => Ok(StreamingOutput {
+        Some(code) => Ok(SidecarExecOutput {
             code,
             stdout,
             stderr,
         }),
-        None => Err(proc_error.unwrap_or_else(|| {
-            format!("{} exited without termination status", fallback_cmd)
-        })),
+        None => Err(proc_error.unwrap_or_else(|| format!("{} exited without termination status", label))),
+    }
+}
+
+async fn run_command_buffered_once(
+    cmd_res: Result<tauri_plugin_shell::process::Command, tauri_plugin_shell::Error>,
+    label: &str,
+) -> Result<SidecarExecOutput, String> {
+    let cmd = cmd_res.map_err(|e| format!("Failed to create {} command: {}", label, e))?;
+    let output = cmd
+        .output()
+        .await
+        .map_err(|e| format!("Failed to execute {}: {}", label, e))?;
+    Ok(SidecarExecOutput {
+        code: output.status.code().unwrap_or(1),
+        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+    })
+}
+
+async fn run_ytdlp_with_fallback(
+    app: &tauri::AppHandle,
+    args: &[String],
+    streaming_progress: Option<(&str, &str)>,
+) -> Result<SidecarExecOutput, String> {
+    let sidecar_cmd = app.shell().sidecar("pdm-yt-dlp").map(|cmd| cmd.args(args));
+    let sidecar_res = match streaming_progress {
+        Some((task_id, progress_event)) => {
+            run_command_streaming_once(app, sidecar_cmd, "pdm-yt-dlp", task_id, progress_event)
+                .await
+        }
+        None => run_command_buffered_once(sidecar_cmd, "pdm-yt-dlp").await,
+    };
+
+    if !should_fallback_to_system_ytdlp(&sidecar_res) {
+        return select_ytdlp_outcome(sidecar_res, None);
+    }
+
+    match &sidecar_res {
+        Ok(out) => log::warn!(
+            "Sidecar 'pdm-yt-dlp' exited with code {}, falling back to system 'yt-dlp'",
+            out.code
+        ),
+        Err(err) => log::warn!(
+            "Sidecar 'pdm-yt-dlp' failed ({}), falling back to system 'yt-dlp'",
+            err
+        ),
+    }
+
+    let system_cmd = Ok(app.shell().command("yt-dlp").args(args));
+    let system_res = match streaming_progress {
+        Some((task_id, progress_event)) => {
+            run_command_streaming_once(app, system_cmd, "yt-dlp", task_id, progress_event).await
+        }
+        None => run_command_buffered_once(system_cmd, "yt-dlp").await,
+    };
+
+    select_ytdlp_outcome(sidecar_res, Some(system_res))
+}
+
+async fn run_sidecar_streaming(
+    app: &tauri::AppHandle,
+    sidecar_name: &str,
+    fallback_cmd: &str,
+    args: &[String],
+    task_id: &str,
+    progress_event: &str,
+) -> Result<SidecarExecOutput, String> {
+    let sidecar_cmd = app.shell().sidecar(sidecar_name).map(|cmd| cmd.args(args));
+    match run_command_streaming_once(app, sidecar_cmd, sidecar_name, task_id, progress_event).await
+    {
+        Ok(out) => Ok(out),
+        Err(sidecar_err) => {
+            log::warn!(
+                "Sidecar '{}' spawn failed ({}), falling back to system '{}'",
+                sidecar_name,
+                sidecar_err,
+                fallback_cmd
+            );
+            let fallback = Ok(app.shell().command(fallback_cmd).args(args));
+            run_command_streaming_once(app, fallback, fallback_cmd, task_id, progress_event).await
+        }
     }
 }
 
@@ -591,38 +796,8 @@ pub async fn ytdlp_extract_info(
 ) -> Result<String, String> {
     let parsed = is_public_http_url(&video_url)?;
     let args = build_ytdlp_extract_args(parsed.as_str());
-
-    let sidecar_res = match app.shell().sidecar("pdm-yt-dlp") {
-        Ok(cmd) => cmd.args(&args).output().await,
-        Err(e) => Err(e),
-    };
-
-    let output = match sidecar_res {
-        Ok(out) => out,
-        Err(sidecar_err) => {
-            log::warn!(
-                "Sidecar 'pdm-yt-dlp' failed ({}), falling back to system 'yt-dlp'",
-                sidecar_err
-            );
-            app.shell()
-                .command("yt-dlp")
-                .args(&args)
-                .output()
-                .await
-                .map_err(|e| format!("Failed to execute yt-dlp: {}", e))?
-        }
-    };
-
-    if output.status.success() {
-        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
-    } else {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        Err(format!(
-            "yt-dlp exited with code {:?}: {}",
-            output.status.code(),
-            stderr.trim()
-        ))
-    }
+    let output = run_ytdlp_with_fallback(&app, &args, None).await?;
+    Ok(output.stdout)
 }
 
 #[tauri::command]
@@ -665,13 +840,10 @@ pub async fn ytdlp_download_media_stream(
         validated_format_id.as_deref(),
     );
 
-    let out = run_sidecar_streaming(
+    let out = run_ytdlp_with_fallback(
         &app,
-        "pdm-yt-dlp",
-        "yt-dlp",
         &args,
-        &validated_task_id,
-        "ytdlp-download-progress",
+        Some((&validated_task_id, "ytdlp-download-progress")),
     )
     .await?;
 
@@ -902,5 +1074,80 @@ mod tests {
         assert!(args.contains(&"title=Spanish".to_string()));
 
         let _ = fs::remove_dir_all(temp_dir);
+    }
+
+    #[test]
+    fn test_ytdlp_fallback_decision_and_outcome_selection() {
+        let sidecar_ok = Ok(SidecarExecOutput {
+            code: 0,
+            stdout: "{\"id\":\"ok\"}".to_string(),
+            stderr: String::new(),
+        });
+        assert!(!should_fallback_to_system_ytdlp(&sidecar_ok));
+        assert_eq!(select_ytdlp_outcome(sidecar_ok.clone(), None), sidecar_ok);
+
+        // Non-zero sidecar exit triggers fallback, and system success wins
+        let sidecar_nonzero = Ok(SidecarExecOutput {
+            code: 1,
+            stdout: String::new(),
+            stderr: "ERROR: Signature extraction failed".to_string(),
+        });
+        assert!(should_fallback_to_system_ytdlp(&sidecar_nonzero));
+        let sys_ok = Ok(SidecarExecOutput {
+            code: 0,
+            stdout: "{\"id\":\"sys\"}".to_string(),
+            stderr: String::new(),
+        });
+        assert_eq!(
+            select_ytdlp_outcome(sidecar_nonzero.clone(), Some(sys_ok.clone())),
+            sys_ok
+        );
+
+        // Spawn error also triggers fallback
+        let sidecar_spawn_err: Result<SidecarExecOutput, String> =
+            Err("sidecar missing".to_string());
+        assert!(should_fallback_to_system_ytdlp(&sidecar_spawn_err));
+        assert_eq!(
+            select_ytdlp_outcome(sidecar_spawn_err.clone(), Some(sys_ok.clone())),
+            sys_ok
+        );
+
+        // When both fail, informative combined error is returned
+        let sys_nonzero = Ok(SidecarExecOutput {
+            code: 2,
+            stdout: String::new(),
+            stderr: "ERROR: Video unavailable".to_string(),
+        });
+        let err_both_nonzero =
+            select_ytdlp_outcome(sidecar_nonzero.clone(), Some(sys_nonzero)).unwrap_err();
+        assert!(err_both_nonzero.contains("Video unavailable"));
+        assert!(err_both_nonzero.contains("Signature extraction failed"));
+
+        let err_sys_missing = select_ytdlp_outcome(
+            sidecar_nonzero,
+            Some(Err("Failed to spawn yt-dlp: NotFound".to_string())),
+        )
+        .unwrap_err();
+        assert!(err_sys_missing.contains("Signature extraction failed"));
+        assert!(err_sys_missing.contains("NotFound"));
+
+        // Node runtime arg inclusion
+        let with_node =
+            build_ytdlp_extract_args_with_node("https://www.youtube.com/watch?v=1", true);
+        assert!(with_node.windows(2).any(|w| w == ["--js-runtimes", "node"]));
+        let without_node =
+            build_ytdlp_extract_args_with_node("https://www.youtube.com/watch?v=1", false);
+        assert!(!without_node.iter().any(|a| a == "--js-runtimes"));
+
+        let dl_with_node = build_ytdlp_download_args_with_node(
+            "https://example.com/v.mp4",
+            Path::new("/tmp/dl"),
+            "out.mp4",
+            Some("137"),
+            true,
+        );
+        assert!(dl_with_node
+            .windows(2)
+            .any(|w| w == ["--js-runtimes", "node"]));
     }
 }

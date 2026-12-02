@@ -432,6 +432,9 @@ fn find_available_port(start: u16, end: u16) -> Option<u16> {
     (start..=end).find(|&port| std::net::TcpListener::bind(("127.0.0.1", port)).is_ok())
 }
 
+const MAX_EXTENSION_HTTP_WORKERS: usize = 8;
+const MAX_CORS_REQUEST_HEADERS_BYTES: usize = 256;
+
 fn bind_extension_http_server(start: u16, end: u16, reserved_aria2_port: u16) -> Option<Server> {
     if start > end {
         return None;
@@ -445,6 +448,440 @@ fn bind_extension_http_server(start: u16, end: u16, reserved_aria2_port: u16) ->
         }
     }
     None
+}
+
+fn is_valid_uuid_hex_hyphen(s: &str) -> bool {
+    if s.len() != 36 {
+        return false;
+    }
+    s.bytes().enumerate().all(|(idx, b)| {
+        if matches!(idx, 8 | 13 | 18 | 23) {
+            b == b'-'
+        } else {
+            b.is_ascii_hexdigit()
+        }
+    })
+}
+
+fn is_allowed_extension_origin(origin: &str, allowed_ids: Option<&[String]>) -> bool {
+    if origin.is_empty() || origin.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return false;
+    }
+
+    let ext_id = if let Some(id) = origin.strip_prefix("chrome-extension://") {
+        if id.len() == 32 && id.bytes().all(|b| matches!(b, b'a'..=b'p')) {
+            id
+        } else {
+            return false;
+        }
+    } else if let Some(uuid) = origin
+        .strip_prefix("moz-extension://")
+        .or_else(|| origin.strip_prefix("safari-web-extension://"))
+    {
+        if is_valid_uuid_hex_hyphen(uuid) {
+            uuid
+        } else {
+            return false;
+        }
+    } else {
+        return false;
+    };
+
+    if let Some(ids) = allowed_ids {
+        let non_empty: Vec<&str> = ids.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
+        if !non_empty.is_empty() {
+            return non_empty.iter().any(|id| id.eq_ignore_ascii_case(ext_id));
+        }
+    }
+
+    true
+}
+
+fn is_allowed_extension_host_value(host_header: Option<&str>, bound_port: u16) -> bool {
+    let Some(raw) = host_header.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let expected_ip = format!("127.0.0.1:{}", bound_port);
+    let expected_name = format!("localhost:{}", bound_port);
+    raw.eq_ignore_ascii_case(&expected_ip) || raw.eq_ignore_ascii_case(&expected_name)
+}
+
+fn is_allowed_extension_host(request: &tiny_http::Request, bound_port: u16) -> bool {
+    let mut hosts = request
+        .headers()
+        .iter()
+        .filter(|h| h.field.as_str().as_str().eq_ignore_ascii_case("Host"));
+    let Some(first) = hosts.next() else {
+        return false;
+    };
+    if hosts.next().is_some() {
+        return false;
+    }
+    is_allowed_extension_host_value(Some(first.value.as_str()), bound_port)
+}
+
+fn is_allowed_extension_sec_fetch_site_value(val: &str) -> bool {
+    let lower = val.trim().to_ascii_lowercase();
+    lower == "none" || lower == "same-origin"
+}
+
+fn is_allowed_extension_sec_fetch_site(request: &tiny_http::Request) -> bool {
+    request
+        .headers()
+        .iter()
+        .filter(|h| h.field.as_str().as_str().eq_ignore_ascii_case("Sec-Fetch-Site"))
+        .all(|h| is_allowed_extension_sec_fetch_site_value(h.value.as_str()))
+}
+
+fn is_allowed_show_request(
+    origin: Option<&str>,
+    sec_fetch_site: Option<&str>,
+    sec_fetch_mode: Option<&str>,
+    has_referer: bool,
+    allowed_ids: Option<&[String]>,
+) -> bool {
+    if let Some(orig) = origin {
+        return is_allowed_extension_origin(orig, allowed_ids);
+    }
+    if has_referer {
+        return false;
+    }
+    if let Some(sfs) = sec_fetch_site {
+        if !sfs.trim().eq_ignore_ascii_case("none") {
+            return false;
+        }
+    }
+    if let Some(sfm) = sec_fetch_mode {
+        if sfm.trim().eq_ignore_ascii_case("navigate") {
+            return false;
+        }
+    }
+    true
+}
+
+fn sanitize_cors_request_headers(raw: Option<&str>) -> String {
+    let Some(input) = raw else {
+        return "Content-Type".to_string();
+    };
+    let mut allowed = Vec::new();
+    let mut total_bytes = 0usize;
+    for part in input.split(',') {
+        let token = part.trim();
+        if token.is_empty()
+            || token.bytes().any(|b| b < 0x20 || b == 0x7f)
+            || !token
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        {
+            continue;
+        }
+        if allowed
+            .iter()
+            .any(|existing: &String| existing.eq_ignore_ascii_case(token))
+        {
+            continue;
+        }
+        let added_len = token.len() + if allowed.is_empty() { 0 } else { 2 };
+        if total_bytes + added_len > MAX_CORS_REQUEST_HEADERS_BYTES {
+            break;
+        }
+        total_bytes += added_len;
+        allowed.push(token.to_string());
+    }
+    if allowed.is_empty() {
+        "Content-Type".to_string()
+    } else {
+        allowed.join(", ")
+    }
+}
+
+fn respond_extension_text(
+    request: tiny_http::Request,
+    status: u16,
+    body: &str,
+    cors_origin: Option<&str>,
+) {
+    let mut resp = Response::from_string(body).with_status_code(tiny_http::StatusCode(status));
+    if let Ok(h) = Header::from_bytes(&b"X-Content-Type-Options"[..], &b"nosniff"[..]) {
+        resp.add_header(h);
+    }
+    if let Some(o) = cors_origin {
+        if let Ok(h) = Header::from_bytes(&b"Access-Control-Allow-Origin"[..], o.as_bytes()) {
+            resp.add_header(h);
+        }
+    }
+    let _ = request.respond(resp);
+}
+
+fn read_allowed_extension_ids(app_handle: &tauri::AppHandle) -> Option<Vec<String>> {
+    app_handle
+        .store("settings.json")
+        .ok()
+        .and_then(|store| store.get("allowedExtensionIds"))
+        .and_then(|val| val.as_array().cloned())
+        .map(|arr| {
+            arr.into_iter()
+                .filter_map(|v| v.as_str().map(|s| s.trim().to_string()))
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+}
+
+fn handle_extension_http_request(
+    mut request: tiny_http::Request,
+    bound_port: u16,
+    app_handle: &tauri::AppHandle,
+) {
+    if !is_allowed_extension_host(&request, bound_port) {
+        respond_extension_text(request, 403, "Forbidden", None);
+        return;
+    }
+
+    if !is_allowed_extension_sec_fetch_site(&request) {
+        respond_extension_text(request, 403, "Forbidden", None);
+        return;
+    }
+
+    let find_header = |name: &str| -> Option<String> {
+        request
+            .headers()
+            .iter()
+            .find(|h| h.field.as_str().as_str().eq_ignore_ascii_case(name))
+            .map(|h| h.value.as_str().to_string())
+    };
+
+    if request.method().as_str() == "GET" && request.url() == "/health" {
+        respond_extension_text(request, 200, "OK", Some("*"));
+        return;
+    }
+
+    let origin = find_header("Origin");
+    let allowed_ids = read_allowed_extension_ids(app_handle);
+
+    if request.method().as_str() == "GET" && request.url() == "/show" {
+        let sec_fetch_site = find_header("Sec-Fetch-Site");
+        let sec_fetch_mode = find_header("Sec-Fetch-Mode");
+        let has_referer = find_header("Referer").is_some();
+
+        if !is_allowed_show_request(
+            origin.as_deref(),
+            sec_fetch_site.as_deref(),
+            sec_fetch_mode.as_deref(),
+            has_referer,
+            allowed_ids.as_deref(),
+        ) {
+            respond_extension_text(request, 403, "Forbidden", None);
+            return;
+        }
+
+        activate_app_window(app_handle);
+        let cors_origin = origin
+            .as_deref()
+            .filter(|o| is_allowed_extension_origin(o, allowed_ids.as_deref()));
+        respond_extension_text(request, 200, "OK", cors_origin);
+        return;
+    }
+
+    let Some(ref orig_str) = origin else {
+        respond_extension_text(request, 403, "Forbidden", None);
+        return;
+    };
+    if !is_allowed_extension_origin(orig_str, allowed_ids.as_deref()) {
+        respond_extension_text(request, 403, "Forbidden", None);
+        return;
+    }
+
+    if request.method().as_str() == "OPTIONS" {
+        let mut response = Response::empty(204);
+        if let Ok(h) = Header::from_bytes(&b"X-Content-Type-Options"[..], &b"nosniff"[..]) {
+            response.add_header(h);
+        }
+        if let Ok(h) = Header::from_bytes(&b"Access-Control-Allow-Origin"[..], orig_str.as_bytes())
+        {
+            response.add_header(h);
+        }
+        if let Ok(h) = Header::from_bytes(
+            &b"Access-Control-Allow-Methods"[..],
+            &b"POST, GET, OPTIONS"[..],
+        ) {
+            response.add_header(h);
+        }
+        let req_headers = find_header("Access-Control-Request-Headers");
+        let sanitized_headers = sanitize_cors_request_headers(req_headers.as_deref());
+        if let Ok(h) = Header::from_bytes(
+            &b"Access-Control-Allow-Headers"[..],
+            sanitized_headers.as_bytes(),
+        ) {
+            response.add_header(h);
+        }
+        if let Ok(h) = Header::from_bytes(&b"Access-Control-Max-Age"[..], &b"86400"[..]) {
+            response.add_header(h);
+        }
+        let _ = request.respond(response);
+        return;
+    }
+
+    if request.method().as_str() == "POST" && request.url() == "/download" {
+        use std::io::Read;
+        let mut content = String::new();
+        // Bound payload reading to 1 MB to prevent memory exhaustion / OOM
+        let _ = request
+            .as_reader()
+            .take(1024 * 1024)
+            .read_to_string(&mut content);
+
+        if let Ok(json) = serde_json::from_str::<Value>(&content) {
+            activate_app_window(app_handle);
+            let _ = app_handle.emit("browser-download", json);
+        }
+
+        respond_extension_text(request, 200, "OK", Some(orig_str));
+    } else {
+        respond_extension_text(request, 404, "Not Found", None);
+    }
+}
+
+fn try_acquire_extension_slot(active: &std::sync::atomic::AtomicUsize) -> bool {
+    use std::sync::atomic::Ordering;
+    let mut current = active.load(Ordering::Acquire);
+    loop {
+        if current >= MAX_EXTENSION_HTTP_WORKERS {
+            return false;
+        }
+        match active.compare_exchange_weak(
+            current,
+            current + 1,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => return true,
+            Err(observed) => current = observed,
+        }
+    }
+}
+
+struct ExtensionSlotGuard(Arc<std::sync::atomic::AtomicUsize>);
+
+impl Drop for ExtensionSlotGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+fn run_extension_http_server(server: Server, bound_port: u16, app_handle: tauri::AppHandle) {
+    use std::collections::VecDeque;
+    use std::sync::{atomic::AtomicUsize, Condvar, Mutex};
+
+    struct QueueState {
+        queue: VecDeque<tiny_http::Request>,
+        active_workers: usize,
+        idle_workers: usize,
+        shutdown: bool,
+    }
+
+    let pool = Arc::new((
+        Mutex::new(QueueState {
+            queue: VecDeque::new(),
+            active_workers: 0,
+            idle_workers: 0,
+            shutdown: false,
+        }),
+        Condvar::new(),
+    ));
+    let active_requests = Arc::new(AtomicUsize::new(0));
+
+    for request in server.incoming_requests() {
+        if !try_acquire_extension_slot(&active_requests) {
+            respond_extension_text(request, 503, "Service Unavailable", None);
+            continue;
+        }
+
+        let (lock, cvar) = &*pool;
+        let need_spawn = {
+            let Ok(mut guard) = lock.lock() else {
+                active_requests.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+                respond_extension_text(request, 503, "Service Unavailable", None);
+                continue;
+            };
+            guard.queue.push_back(request);
+            if guard.idle_workers == 0 && guard.active_workers < MAX_EXTENSION_HTTP_WORKERS {
+                guard.active_workers += 1;
+                true
+            } else {
+                cvar.notify_one();
+                false
+            }
+        };
+
+        if need_spawn {
+            let worker_pool = Arc::clone(&pool);
+            let worker_active = Arc::clone(&active_requests);
+            let worker_app = app_handle.clone();
+            if let Err(err) = thread::Builder::new()
+                .name("pdm-ext-http-worker".to_string())
+                .spawn(move || {
+                    let (wlock, wcvar) = &*worker_pool;
+                    loop {
+                        let maybe_req = {
+                            let Ok(mut guard) = wlock.lock() else {
+                                return;
+                            };
+                            loop {
+                                if let Some(req) = guard.queue.pop_front() {
+                                    break Some(req);
+                                }
+                                if guard.shutdown {
+                                    guard.active_workers = guard.active_workers.saturating_sub(1);
+                                    break None;
+                                }
+                                guard.idle_workers += 1;
+                                let (next_guard, wait_res) = match wcvar
+                                    .wait_timeout(guard, std::time::Duration::from_secs(5))
+                                {
+                                    Ok(res) => res,
+                                    Err(poisoned) => poisoned.into_inner(),
+                                };
+                                guard = next_guard;
+                                guard.idle_workers = guard.idle_workers.saturating_sub(1);
+                                if let Some(req) = guard.queue.pop_front() {
+                                    break Some(req);
+                                }
+                                if guard.shutdown || wait_res.timed_out() {
+                                    guard.active_workers = guard.active_workers.saturating_sub(1);
+                                    break None;
+                                }
+                            }
+                        };
+                        let Some(req) = maybe_req else {
+                            break;
+                        };
+                        let _slot_guard = ExtensionSlotGuard(Arc::clone(&worker_active));
+                        handle_extension_http_request(req, bound_port, &worker_app);
+                    }
+                })
+            {
+                log::warn!("Failed to spawn extension HTTP worker: {}", err);
+                let mut popped = None;
+                if let Ok(mut guard) = lock.lock() {
+                    guard.active_workers = guard.active_workers.saturating_sub(1);
+                    if guard.active_workers == 0 {
+                        popped = guard.queue.pop_back();
+                    } else {
+                        cvar.notify_one();
+                    }
+                }
+                if let Some(req) = popped {
+                    active_requests.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+                    respond_extension_text(req, 503, "Service Unavailable", None);
+                }
+            }
+        }
+    }
+
+    if let Ok(mut guard) = pool.0.lock() {
+        guard.shutdown = true;
+        pool.1.notify_all();
+    };
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2005,7 +2442,9 @@ pub fn run() {
             .unwrap_or(true);
 
         if close_to_tray {
-            window.hide().unwrap();
+            if let Err(err) = window.hide() {
+                log::warn!("Failed to hide window on close: {}", err);
+            }
             api.prevent_close();
         } else {
             app.exit(0);
@@ -2100,8 +2539,14 @@ pub fn run() {
           &quit_i
       ])?;
       
-      let _tray = TrayIconBuilder::with_id("main")
-        .icon(app.default_window_icon().unwrap().clone())
+      let mut tray_builder = TrayIconBuilder::with_id("main");
+      if let Some(icon) = app.default_window_icon() {
+          tray_builder = tray_builder.icon(icon.clone());
+      } else {
+          log::warn!("Default window icon unavailable; building tray icon without explicit icon");
+      }
+
+      let _tray = tray_builder
         .menu(&menu)
         .on_menu_event({
             let start_on_boot_i = start_on_boot_i.clone();
@@ -2222,14 +2667,31 @@ pub fn run() {
           let download_dir = app.handle().path().download_dir().unwrap_or_default();
           let dir_arg = format!("--dir={}", download_dir.to_string_lossy());
 
-          let app_local_data_dir = app.handle().path().app_local_data_dir().unwrap();
+          let app_local_data_dir = app.handle().path().app_local_data_dir().map_err(|err| {
+              log::error!("Failed to resolve app_local_data_dir: {}", err);
+              std::io::Error::other(err.to_string())
+          })?;
           if !app_local_data_dir.exists() {
-              fs::create_dir_all(&app_local_data_dir).unwrap();
+              fs::create_dir_all(&app_local_data_dir).map_err(|err| {
+                  log::error!(
+                      "Failed to create app_local_data_dir '{}': {}",
+                      app_local_data_dir.display(),
+                      err
+                  );
+                  err
+              })?;
           }
           
           let session_file = app_local_data_dir.join("session.txt");
           if !session_file.exists() {
-              fs::File::create(&session_file).unwrap();
+              fs::File::create(&session_file).map_err(|err| {
+                  log::error!(
+                      "Failed to create aria2 session file '{}': {}",
+                      session_file.display(),
+                      err
+                  );
+                  err
+              })?;
           }
           let session_arg = format!("--save-session={}", session_file.to_string_lossy());
           let input_file_arg = format!("--input-file={}", session_file.to_string_lossy());
@@ -2334,121 +2796,12 @@ pub fn run() {
                   return;
               }
           };
-
-          for mut request in server.incoming_requests() {
-              let origin = request.headers().iter()
-                  .find(|h| h.field.as_str().as_str().eq_ignore_ascii_case("Origin"))
-                  .map(|h| h.value.as_str().to_string());
-
-              // Handle harmless read-only health check with permissive CORS
-              if request.method().as_str() == "GET" && request.url() == "/health" {
-                  let mut resp = Response::from_string("OK");
-                  if let Ok(h) = Header::from_bytes(&b"Access-Control-Allow-Origin"[..], &b"*"[..]) {
-                      resp.add_header(h);
-                  }
-                  let _ = request.respond(resp);
-                  continue;
-              }
-
-              let is_web_origin = origin.as_deref()
-                  .map(|o| o.starts_with("http://") || o.starts_with("https://")) // agyis: no-mutant
-                  .unwrap_or(false); // agyis: no-mutant
-
-              let is_valid_extension_origin = origin.as_deref()
-                  .map(|o| o.starts_with("chrome-extension://") || o.starts_with("moz-extension://") || o.starts_with("safari-web-extension://")) // agyis: no-mutant
-                  .unwrap_or(false); // agyis: no-mutant
-
-              // Block all requests from web pages (evil.com) on non-health endpoints to prevent focus stealing and CSRF
-              if is_web_origin {
-                  let _ = request.respond(Response::from_string("Forbidden").with_status_code(403));
-                  continue;
-              }
-
-              // /show: Allowed for extensions or local CLI scripts (no Origin header)
-              if request.method().as_str() == "GET" && request.url() == "/show" { // agyis: no-mutant
-                  #[cfg(target_os = "linux")]
-                  activate_linux_window(&app_handle);
-
-                  #[cfg(not(target_os = "linux"))]
-                  if let Some(window) = app_handle.get_webview_window("main") {
-                      let _ = window.unminimize();
-                      let _ = window.show();
-                      let _ = window.set_focus();
-                  }
-
-                  let mut resp = Response::from_string("OK");
-                  if let Some(ref o) = origin {
-                      if is_valid_extension_origin {
-                          if let Ok(h) = Header::from_bytes(&b"Access-Control-Allow-Origin"[..], o.as_bytes()) {
-                              resp.add_header(h); // agyis: no-mutant
-                          }
-                      }
-                  }
-                  let _ = request.respond(resp);
-                  continue;
-              }
-
-              // Sensitive endpoints (/download, OPTIONS) require explicit extension origin
-              if !is_valid_extension_origin {
-                  let _ = request.respond(Response::from_string("Forbidden").with_status_code(403));
-                  continue;
-              }
-
-              if request.method().as_str() == "OPTIONS" {
-                  let mut response = Response::empty(204);
-                  if let Some(ref o) = origin {
-                      if let Ok(h) = Header::from_bytes(&b"Access-Control-Allow-Origin"[..], o.as_bytes()) {
-                          response.add_header(h);
-                      }
-                  }
-                  if let Ok(h) = Header::from_bytes(&b"Access-Control-Allow-Methods"[..], &b"POST, GET, OPTIONS"[..]) {
-                      response.add_header(h);
-                  }
-                  let req_headers = request.headers().iter()
-                      .find(|h| h.field.as_str().as_str().eq_ignore_ascii_case("Access-Control-Request-Headers"))
-                      .map(|h| h.value.as_str().to_string())
-                      .unwrap_or_else(|| "Content-Type, Authorization, *".to_string());
-                  if let Ok(h) = Header::from_bytes(&b"Access-Control-Allow-Headers"[..], req_headers.as_bytes()) {
-                      response.add_header(h);
-                  }
-                  if let Ok(h) = Header::from_bytes(&b"Access-Control-Max-Age"[..], &b"86400"[..]) {
-                      response.add_header(h);
-                  }
-                  let _ = request.respond(response);
-                  continue;
-              }
-
-              if request.method().as_str() == "POST" && request.url() == "/download" {
-                  use std::io::Read;
-                  let mut content = String::new();
-                  // Bound payload reading to 1 MB to prevent memory exhaustion / OOM
-                  let _ = request.as_reader().take(1024 * 1024).read_to_string(&mut content);
-                  
-                  if let Ok(json) = serde_json::from_str::<Value>(&content) {
-                      #[cfg(target_os = "linux")]
-                      activate_linux_window(&app_handle);
-
-                      #[cfg(not(target_os = "linux"))]
-                      if let Some(window) = app_handle.get_webview_window("main") {
-                          let _ = window.unminimize();
-                          let _ = window.show();
-                          let _ = window.set_always_on_top(false);
-                          let _ = window.set_focus();
-                      }
-                      let _ = app_handle.emit("browser-download", json);
-                  }
-                  
-                  let mut response = Response::from_string("OK");
-                  if let Some(ref o) = origin {
-                      if let Ok(h) = Header::from_bytes(&b"Access-Control-Allow-Origin"[..], o.as_bytes()) {
-                          response.add_header(h);
-                      }
-                  }
-                  let _ = request.respond(response);
-              } else {
-                  let _ = request.respond(Response::from_string("Not Found").with_status_code(404));
-              }
-          }
+          let bound_port = server
+              .server_addr()
+              .to_ip()
+              .map(|addr| addr.port())
+              .unwrap_or(0);
+          run_extension_http_server(server, bound_port, app_handle);
       });
       
       Ok(())
@@ -3467,5 +3820,68 @@ mod tests {
         .is_none());
 
         let _ = fs::remove_dir_all(temp_dir);
+    }
+
+    #[test]
+    fn test_extension_http_origin_host_sec_fetch_and_cors_hardening() {
+        // Strictly formatted extension origins
+        let chrome_ok = "chrome-extension://abcdefghijklmnopabcdefghijklmnop";
+        let moz_ok = "moz-extension://12345678-1234-5678-9abc-def012345678";
+        let safari_ok = "safari-web-extension://ABCDEF12-3456-7890-ABCD-EF1234567890";
+
+        assert!(is_allowed_extension_origin(chrome_ok, None));
+        assert!(is_allowed_extension_origin(moz_ok, None));
+        assert!(is_allowed_extension_origin(safari_ok, None));
+
+        // Malformed / web origins rejected
+        assert!(!is_allowed_extension_origin("https://evil.example", None));
+        assert!(!is_allowed_extension_origin("http://127.0.0.1:6801", None));
+        assert!(!is_allowed_extension_origin("chrome-extension://short", None));
+        assert!(!is_allowed_extension_origin("chrome-extension://zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz", None));
+        assert!(!is_allowed_extension_origin("chrome-extension://abcdefghijklmnopabcdefghijklmnop/popup.html", None));
+        assert!(!is_allowed_extension_origin("moz-extension://not-a-uuid", None));
+
+        // Optional allowedExtensionIds filtering
+        let allowlist = vec!["abcdefghijklmnopabcdefghijklmnop".to_string()];
+        assert!(is_allowed_extension_origin(chrome_ok, Some(&allowlist)));
+        assert!(!is_allowed_extension_origin(moz_ok, Some(&allowlist)));
+        assert!(is_allowed_extension_origin(moz_ok, Some(&[])));
+
+        // Host header validation
+        assert!(is_allowed_extension_host_value(Some("127.0.0.1:6801"), 6801));
+        assert!(is_allowed_extension_host_value(Some("localhost:6801"), 6801));
+        assert!(!is_allowed_extension_host_value(Some("evil.example:6801"), 6801));
+        assert!(!is_allowed_extension_host_value(Some("127.0.0.1:6802"), 6801));
+        assert!(!is_allowed_extension_host_value(None, 6801));
+
+        // Sec-Fetch-Site validation
+        assert!(is_allowed_extension_sec_fetch_site_value("none"));
+        assert!(is_allowed_extension_sec_fetch_site_value("same-origin"));
+        assert!(!is_allowed_extension_sec_fetch_site_value("cross-site"));
+        assert!(!is_allowed_extension_sec_fetch_site_value("same-site"));
+
+        // /show authorization (extension popup + local CLI allowed, web navigations/referers blocked)
+        assert!(is_allowed_show_request(Some(chrome_ok), None, None, false, None));
+        assert!(!is_allowed_show_request(Some("https://evil.com"), None, None, false, None));
+        assert!(is_allowed_show_request(None, None, None, false, None));
+        assert!(!is_allowed_show_request(None, None, None, true, None));
+        assert!(!is_allowed_show_request(None, Some("cross-site"), None, false, None));
+        assert!(!is_allowed_show_request(None, None, Some("navigate"), false, None));
+
+        // CORS Access-Control-Request-Headers sanitization
+        assert_eq!(sanitize_cors_request_headers(None), "Content-Type");
+        assert_eq!(
+            sanitize_cors_request_headers(Some("Content-Type, X-Custom_1, bad\r\nheader, *")),
+            "Content-Type, X-Custom_1"
+        );
+        assert_eq!(
+            sanitize_cors_request_headers(Some("evil\r\nInjected: 1")),
+            "Content-Type"
+        );
+        let long_headers = (0..40)
+            .map(|i| format!("X-Header-{}", i))
+            .collect::<Vec<_>>()
+            .join(", ");
+        assert!(sanitize_cors_request_headers(Some(&long_headers)).len() <= MAX_CORS_REQUEST_HEADERS_BYTES);
     }
 }
