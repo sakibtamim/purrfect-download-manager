@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef } from "react";
 import { useRouter, usePathname } from "next/navigation";
 import { useAppStore } from "@/store";
 import type { AudioDownloadInput, StagedDownload } from "@/store/types";
@@ -12,7 +12,8 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Badge } from "@/components/ui/badge";
 import { FolderOpen, Folder, HardDrive, CheckCircle2, ChevronDown, ChevronRight, ShieldCheck, ShieldAlert, Shield, Check } from "lucide-react";
-import { type ChecksumAlgorithm, type DetectedChecksum, type SystemDrive, validateChecksum, decodeFilename, parseContentDispositionFilename, formatDriveSpace, resolveSafeDriveDownloadPath, cn } from "@/lib/utils";
+import { type ChecksumAlgorithm, type DetectedChecksum, type SystemDrive, validateChecksum, decodeFilename, parseContentDispositionFilename, formatDriveSpace, resolveSafeDriveDownloadPath, isPublicHttpUrl, sanitizeHeaderLines, sanitizeHeaderRecord, cn } from "@/lib/utils";
+import { formatBytes } from "@/lib/downloadUiHelpers";
 import { type YtDlpFormat } from "@/lib/ytdlpClient";
 
 export function formatResolutionLabel(format: YtDlpFormat): string {
@@ -60,7 +61,7 @@ export function mergeFormatHeaders(
   baseHeaders: string[] = [],
   formatHttpHeaders?: Record<string, string>
 ): string[] {
-  const headers = [...baseHeaders];
+  const headers = sanitizeHeaderLines(baseHeaders);
   if (!formatHttpHeaders) {
     return headers;
   }
@@ -69,9 +70,10 @@ export function mergeFormatHeaders(
       .map(h => h.split(':')[0]?.trim().toLowerCase())
       .filter(Boolean)
   );
-  for (const [key, value] of Object.entries(formatHttpHeaders)) {
-    const normalizedKey = key?.trim().toLowerCase();
-    if (normalizedKey && value && !existingNames.has(normalizedKey)) {
+  const sanitizedFormatHeaders = sanitizeHeaderRecord(formatHttpHeaders);
+  for (const [key, value] of Object.entries(sanitizedFormatHeaders)) {
+    const normalizedKey = key.toLowerCase();
+    if (!existingNames.has(normalizedKey)) {
       headers.push(`${key}: ${value}`);
       existingNames.add(normalizedKey);
     }
@@ -91,13 +93,24 @@ export function computeFormatTotalBytes(format?: YtDlpFormat, selectedAudioUrls?
     return 0;
   }
   if (format.videoFileSize !== undefined && format.audioTracks && format.audioTracks.length > 0) {
-    const selectedSet = new Set(selectedAudioUrls ?? getDefaultSelectedAudioUrls(format));
-    const audioBytes = format.audioTracks
-      .filter((track) => selectedSet.has(track.url))
-      .reduce((sum, track) => sum + (track.fileSize || 0), 0);
-    return format.videoFileSize + audioBytes;
+    if (format.videoFileSize > 0) {
+      const selectedSet = new Set(selectedAudioUrls ?? getDefaultSelectedAudioUrls(format));
+      const audioBytes = format.audioTracks
+        .filter((track) => selectedSet.has(track.url))
+        .reduce((sum, track) => sum + (track.fileSize || 0), 0);
+      return format.videoFileSize + audioBytes;
+    }
+    const totalAudioBytes = format.audioTracks.reduce((sum, track) => sum + (track.fileSize || 0), 0);
+    return (format.fileSize || 0) > totalAudioBytes ? (format.fileSize || 0) : 0;
   }
   return format.fileSize || 0;
+}
+
+export function isConfirmSubmitDisabled(
+  securityStatus: 'scanning' | 'safe' | 'unsafe' | 'no-key' | 'error',
+  isSubmitting: boolean
+): boolean {
+  return securityStatus === 'unsafe' || securityStatus === 'scanning' || isSubmitting;
 }
 
 export function reconcileSelectedAudioUrls(
@@ -127,9 +140,10 @@ export function resolveInitialDownloadSelection(staged: {
   url: string;
   fileSize?: number;
   mediaFormats?: YtDlpFormat[];
-}): { selectedUrl: string; displaySize: string } {
+}): { selectedUrl: string; selectedFormatId: string; displaySize: string } {
   const topFormat = staged.mediaFormats && staged.mediaFormats.length > 0 ? staged.mediaFormats[0] : null;
   const selectedUrl = topFormat ? topFormat.url : staged.url;
+  const selectedFormatId = topFormat ? topFormat.format_id : "";
   const topFormatBytes = topFormat
     ? computeFormatTotalBytes(topFormat, getDefaultSelectedAudioUrls(topFormat))
     : 0;
@@ -141,7 +155,7 @@ export function resolveInitialDownloadSelection(staged: {
   } else {
     displaySize = "Unknown size";
   }
-  return { selectedUrl, displaySize };
+  return { selectedUrl, selectedFormatId, displaySize };
 }
 
 function getInitialFilename(stagedDownload: StagedDownload): string {
@@ -170,7 +184,7 @@ function ConfirmDownloadDialogContent({ stagedDownload, onClose }: ConfirmDownlo
   const addDownload = useAppStore((state) => state.addDownload);
   const defaultDownloadDir = useAppStore((state) => state.defaultDownloadDir);
 
-  const { selectedUrl, displaySize: initialSize } = resolveInitialDownloadSelection(stagedDownload);
+  const { selectedFormatId: initialFormatId, displaySize: initialSize } = resolveInitialDownloadSelection(stagedDownload);
   const initialName = getInitialFilename(stagedDownload);
   const initialChecksum = stagedDownload.checksum && typeof stagedDownload.checksum === 'object'
     ? (stagedDownload.checksum as DetectedChecksum)
@@ -187,7 +201,9 @@ function ConfirmDownloadDialogContent({ stagedDownload, onClose }: ConfirmDownlo
     return useAppStore.getState().safeBrowsingApiKey ? 'scanning' : 'no-key';
   });
   const [threatDetails, setThreatDetails] = useState<string>('');
-  const [selectedFormatUrl, setSelectedFormatUrl] = useState<string>(selectedUrl);
+  const [selectedFormatId, setSelectedFormatId] = useState<string>(initialFormatId);
+  const [isSubmitting, setIsSubmitting] = useState(false);
+  const isSubmittingRef = useRef(false);
   const [selectedAudioUrls, setSelectedAudioUrls] = useState<string[]>(() =>
     getDefaultSelectedAudioUrls(stagedDownload.mediaFormats?.[0])
   );
@@ -220,25 +236,25 @@ function ConfirmDownloadDialogContent({ stagedDownload, onClose }: ConfirmDownlo
   }, []);
 
   useEffect(() => {
-    if ((!stagedDownload.fileSize || stagedDownload.fileSize <= 0) && (!stagedDownload.mediaFormats || stagedDownload.mediaFormats.length === 0)) {
-      tauriFetch(stagedDownload.url, { method: "HEAD" })
+    const controller = new AbortController();
+    let active = true;
+
+    if (
+      (!stagedDownload.fileSize || stagedDownload.fileSize <= 0) &&
+      (!stagedDownload.mediaFormats || stagedDownload.mediaFormats.length === 0) &&
+      isPublicHttpUrl(stagedDownload.url)
+    ) {
+      tauriFetch(stagedDownload.url, { method: "HEAD", signal: controller.signal })
         .then(res => {
+          if (!active || !res.ok) return;
           const sizeHeader = res.headers.get("content-length");
           if (sizeHeader) {
             const bytes = parseInt(sizeHeader, 10);
-            if (!isNaN(bytes)) {
-              if (bytes > 1024 * 1024 * 1024) {
-                setDisplaySize(`${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`);
-              } else if (bytes > 1024 * 1024) {
-                setDisplaySize(`${(bytes / (1024 * 1024)).toFixed(2)} MB`);
-              } else if (bytes > 1024) {
-                setDisplaySize(`${(bytes / 1024).toFixed(2)} KB`);
-              } else {
-                setDisplaySize(`${bytes} B`);
-              }
+            if (!isNaN(bytes) && bytes > 0) {
+              setDisplaySize(formatBytes(bytes));
             }
           }
-          
+
           const dispHeader = res.headers.get("content-disposition");
           if (dispHeader) {
             const parsedName = parseContentDispositionFilename(dispHeader);
@@ -247,14 +263,21 @@ function ConfirmDownloadDialogContent({ stagedDownload, onClose }: ConfirmDownlo
             }
           }
         })
-        .catch(e => console.warn("Failed to fetch HEAD metadata:", e));
+        .catch(e => {
+          if (!active || controller.signal.aborted) return;
+          console.warn("Failed to fetch HEAD metadata:", e);
+        });
     }
 
     const apiKey = useAppStore.getState().safeBrowsingApiKey;
     if (apiKey) {
-      tauriFetch(`https://safebrowsing.googleapis.com/v4/threatMatches:find?key=${apiKey}`, {
+      tauriFetch("https://safebrowsing.googleapis.com/v4/threatMatches:find", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        signal: controller.signal,
+        headers: {
+          "Content-Type": "application/json",
+          "X-Goog-Api-Key": apiKey,
+        },
         body: JSON.stringify({
           client: { clientId: "purrfect-download-manager", clientVersion: "1.0.0" },
           threatInfo: {
@@ -267,12 +290,14 @@ function ConfirmDownloadDialogContent({ stagedDownload, onClose }: ConfirmDownlo
       })
       .then(async res => {
         const data = await res.json();
+        if (!active) return null;
         if (!res.ok || data.error) {
           throw new Error(data.error?.message || `API Error ${res.status}`);
         }
         return data;
       })
       .then(data => {
+        if (!active || !data) return;
         if (data.matches && data.matches.length > 0) {
           setSecurityStatus('unsafe');
           setThreatDetails(data.matches[0].threatType);
@@ -281,11 +306,17 @@ function ConfirmDownloadDialogContent({ stagedDownload, onClose }: ConfirmDownlo
         }
       })
       .catch(e => {
+        if (!active || controller.signal.aborted) return;
         console.warn("Security scan failed:", e);
         setSecurityStatus('error');
-        setThreatDetails(e.message || 'Scan failed');
+        setThreatDetails(e instanceof Error ? e.message : 'Scan failed');
       });
     }
+
+    return () => {
+      active = false;
+      controller.abort();
+    };
   }, [stagedDownload.url, stagedDownload.fileSize, stagedDownload.mediaFormats]);
 
   useEffect(() => {
@@ -301,7 +332,8 @@ function ConfirmDownloadDialogContent({ stagedDownload, onClose }: ConfirmDownlo
     return () => { active = false; };
   }, [rawFilename, saveDir, isUserEditedFilename]);
 
-  const selectedFormat = stagedDownload.mediaFormats?.find(f => f.url === selectedFormatUrl);
+  const selectedFormat = stagedDownload.mediaFormats?.find(f => f.format_id === selectedFormatId);
+  const selectedFormatUrl = selectedFormat?.url || stagedDownload.url;
   const availableAudioTracks = selectedFormat?.audioTracks || [];
   const allAudioSelected =
     availableAudioTracks.length > 0 &&
@@ -345,11 +377,11 @@ function ConfirmDownloadDialogContent({ stagedDownload, onClose }: ConfirmDownlo
   };
 
   const handleFormatChange = (e: React.ChangeEvent<HTMLSelectElement>) => {
-    const url = e.target.value;
-    const prevFormat = stagedDownload.mediaFormats?.find(f => f.url === selectedFormatUrl);
-    setSelectedFormatUrl(url);
+    const formatId = e.target.value;
+    const prevFormat = stagedDownload.mediaFormats?.find(f => f.format_id === selectedFormatId);
+    setSelectedFormatId(formatId);
     if (stagedDownload.mediaFormats) {
-      const format = stagedDownload.mediaFormats.find(f => f.url === url);
+      const format = stagedDownload.mediaFormats.find(f => f.format_id === formatId);
       if (format) {
         let baseName = rawFilename;
         const lastDot = baseName.lastIndexOf('.');
@@ -382,10 +414,14 @@ function ConfirmDownloadDialogContent({ stagedDownload, onClose }: ConfirmDownlo
   };
 
   const handleConfirm = async () => {
-    const selectedFormat = stagedDownload.mediaFormats?.find(f => f.url === selectedFormatUrl);
-    const urlToDownload = selectedFormatUrl || stagedDownload.url;
+    if (isSubmittingRef.current || isConfirmSubmitDisabled(securityStatus, isSubmitting)) {
+      return;
+    }
+
+    const currentFormat = stagedDownload.mediaFormats?.find(f => f.format_id === selectedFormatId);
+    const urlToDownload = currentFormat?.url || stagedDownload.url;
     const finalDir = saveDir || "";
-    const audioUrl = selectedFormat?.audioUrl;
+    const audioUrl = currentFormat?.audioUrl;
 
     if (checksumDigest) {
       const c: DetectedChecksum = {
@@ -398,54 +434,70 @@ function ConfirmDownloadDialogContent({ stagedDownload, onClose }: ConfirmDownlo
         return;
       }
     }
-    
+
     const finalChecksum = checksumDigest ? { algorithm: checksumAlgorithm, digest: checksumDigest, source: checksumSource || "manual" } as DetectedChecksum : undefined;
 
-    if (selectedFormat) {
-      const headers = mergeFormatHeaders(stagedDownload.headers || [], selectedFormat.httpHeaders);
-      const selectedSet = new Set(selectedAudioUrls);
-      const selectedTracks = selectedFormat.audioTracks?.length
-        ? selectedFormat.audioTracks.filter((track) => selectedSet.has(track.url))
-        : [];
-      const effectiveTracks = selectedTracks.length > 0
-        ? selectedTracks
-        : selectedFormat.audioTracks?.length
-          ? [selectedFormat.audioTracks[0]]
+    isSubmittingRef.current = true;
+    setIsSubmitting(true);
+    try {
+      if (currentFormat) {
+        const headers = mergeFormatHeaders(stagedDownload.headers || [], currentFormat.httpHeaders);
+        const selectedSet = new Set(selectedAudioUrls);
+        const selectedTracks = currentFormat.audioTracks?.length
+          ? currentFormat.audioTracks.filter((track) => selectedSet.has(track.url))
           : [];
-      const audioInputs: AudioDownloadInput[] | undefined = effectiveTracks.length > 0
-        ? effectiveTracks.map((track, idx) => ({
-            url: track.url,
-            ext: track.ext,
-            language: track.iso639_2,
-            label: track.label,
-            isDefault: effectiveTracks.length === 1
-              ? true
-              : track.isDefault || (idx === 0 && !effectiveTracks.some((t) => t.isDefault)),
-          }))
-        : undefined;
-      const effectiveAudioUrl = effectiveTracks[0]?.url ?? audioUrl;
-      const computedBytes = computeFormatTotalBytes(selectedFormat, effectiveTracks.map((t) => t.url));
-      await addDownload(
-        urlToDownload,
-        headers,
-        finalDir,
-        displayFilename,
-        effectiveAudioUrl,
-        finalChecksum,
-        stagedDownload.sourceUrl,
-        computedBytes || selectedFormat.fileSize || stagedDownload.fileSize,
-        audioInputs
-      );
-    } else {
-      await addDownload(urlToDownload, stagedDownload.headers || [], finalDir, displayFilename, undefined, finalChecksum, stagedDownload.sourceUrl, stagedDownload.fileSize);
-    }
-    onClose();
-    if (pathname === '/grabber' || stagedDownload.sourceUrl) {
-      try {
-        router.push('/');
-      } catch (err) {
-        console.warn("Navigation to / failed:", err);
+        const effectiveTracks = selectedTracks.length > 0
+          ? selectedTracks
+          : currentFormat.audioTracks?.length
+            ? [currentFormat.audioTracks[0]]
+            : [];
+        const audioInputs: AudioDownloadInput[] | undefined = effectiveTracks.length > 0
+          ? effectiveTracks.map((track, idx) => ({
+              url: track.url,
+              ext: track.ext,
+              language: track.iso639_2,
+              label: track.label,
+              isDefault: effectiveTracks.length === 1
+                ? true
+                : track.isDefault || (idx === 0 && !effectiveTracks.some((t) => t.isDefault)),
+            }))
+          : undefined;
+        const effectiveAudioUrl = effectiveTracks[0]?.url ?? audioUrl;
+        const computedBytes = computeFormatTotalBytes(currentFormat, effectiveTracks.map((t) => t.url));
+        await addDownload(
+          urlToDownload,
+          headers,
+          finalDir,
+          displayFilename,
+          effectiveAudioUrl,
+          finalChecksum,
+          stagedDownload.sourceUrl,
+          computedBytes || currentFormat.fileSize || stagedDownload.fileSize,
+          audioInputs
+        );
+      } else {
+        await addDownload(
+          urlToDownload,
+          sanitizeHeaderLines(stagedDownload.headers || []),
+          finalDir,
+          displayFilename,
+          undefined,
+          finalChecksum,
+          stagedDownload.sourceUrl,
+          stagedDownload.fileSize
+        );
       }
+      onClose();
+      if (pathname === '/grabber' || stagedDownload.sourceUrl) {
+        try {
+          router.push('/');
+        } catch (err) {
+          console.warn("Navigation to / failed:", err);
+        }
+      }
+    } finally {
+      isSubmittingRef.current = false;
+      setIsSubmitting(false);
     }
   };
 
@@ -514,13 +566,13 @@ function ConfirmDownloadDialogContent({ stagedDownload, onClose }: ConfirmDownlo
               <div className="relative">
                 <select 
                   id="staged-quality"
-                  value={selectedFormatUrl}
+                  value={selectedFormatId}
                   onChange={handleFormatChange}
                   style={{ colorScheme: 'dark' }}
                   className="w-full appearance-none bg-background border border-border text-foreground rounded-md px-3 py-1.5 pr-8 text-sm focus:ring-1 focus:ring-primary outline-none cursor-pointer h-9"
                 >
                   {stagedDownload.mediaFormats.map(format => (
-                    <option key={format.format_id} value={format.url} className="bg-card text-foreground py-1">
+                    <option key={format.format_id} value={format.format_id} className="bg-card text-foreground py-1">
                       {formatResolutionLabel(format)}
                     </option>
                   ))}
@@ -769,14 +821,14 @@ function ConfirmDownloadDialogContent({ stagedDownload, onClose }: ConfirmDownlo
           </Button>
           <Button 
             size="sm"
-            onClick={handleConfirm} 
-            disabled={securityStatus === 'unsafe'}
+            onClick={() => void handleConfirm()} 
+            disabled={isConfirmSubmitDisabled(securityStatus, isSubmitting)}
             className={securityStatus === 'unsafe' 
               ? "bg-red-900/50 text-red-500 cursor-not-allowed h-8 text-xs" 
               : "h-8 text-xs font-medium"
             }
           >
-            Start Download
+            {isSubmitting ? "Starting..." : "Start Download"}
           </Button>
         </DialogFooter>
       </DialogContent>

@@ -5,6 +5,7 @@ import {
   DownloadContextMenu,
   clampPosition,
   getDownloadContextMenuActions,
+  getNextMenuFocusIndex,
 } from "./download-context-menu";
 import { Aria2Download } from "@/lib/aria2Client";
 
@@ -116,12 +117,13 @@ describe("DownloadContextMenu - getDownloadContextMenuActions", () => {
     expect(actions.canRedownload).toBe(true);
   });
 
-  it("disables pause/resume/open during muxing", () => {
-    const muxingDownload = { ...baseDownload, status: "muxing" as const, muxProgress: 45 };
+  it("disables pause/resume/open/redownload during muxing", () => {
+    const muxingDownload = { ...baseDownload, status: "muxing" as const, muxProgress: 45, fileMissing: true };
     const actions = getDownloadContextMenuActions(muxingDownload);
     expect(actions.canPause).toBe(false);
     expect(actions.canResume).toBe(false);
     expect(actions.canOpenFile).toBe(false);
+    expect(actions.canRedownload).toBe(false);
   });
 
   it("allows redownload and delete for error/removed downloads", () => {
@@ -287,5 +289,53 @@ describe("DownloadContextMenu - Component Rendering", () => {
     );
     expect(pausedHtml).toContain("Wake Up");
     expect(pausedHtml).toContain("Pounce 🐾");
+  });
+
+  it("hides Pause, Resume, Open File, and Redownload when live download status transitions to muxing", () => {
+    const muxingHtml = renderToStaticMarkup(
+      <DownloadContextMenu
+        download={{ ...baseDownload, status: "muxing" as const, muxProgress: 75 }}
+        position={{ x: 200, y: 200 }}
+        onClose={vi.fn()}
+        isPlayfulMode={false}
+      />
+    );
+    expect(muxingHtml).not.toContain(">Pause<");
+    expect(muxingHtml).not.toContain(">Resume<");
+    expect(muxingHtml).not.toContain("Open File");
+    expect(muxingHtml).not.toContain("Redownload");
+  });
+
+  it("disables Redownload menuitem while isRedownloading is true", () => {
+    const missingDownload = { ...baseDownload, status: "complete" as const, fileMissing: true };
+    const html = renderToStaticMarkup(
+      <DownloadContextMenu
+        download={missingDownload}
+        position={{ x: 200, y: 200 }}
+        onClose={vi.fn()}
+        isPlayfulMode={false}
+        isRedownloading={true}
+      />
+    );
+    expect(html).toContain("Starting...");
+    expect(html).toMatch(/<button[^>]*disabled[^>]*>.*Starting\.\.\./);
+  });
+});
+
+describe("DownloadContextMenu - Keyboard Navigation", () => {
+  it("computes next focus index for ArrowDown, ArrowUp, Home, and End with wrapping", () => {
+    expect(getNextMenuFocusIndex(-1, 4, "ArrowDown")).toBe(0);
+    expect(getNextMenuFocusIndex(0, 4, "ArrowDown")).toBe(1);
+    expect(getNextMenuFocusIndex(3, 4, "ArrowDown")).toBe(0);
+
+    expect(getNextMenuFocusIndex(-1, 4, "ArrowUp")).toBe(3);
+    expect(getNextMenuFocusIndex(0, 4, "ArrowUp")).toBe(3);
+    expect(getNextMenuFocusIndex(2, 4, "ArrowUp")).toBe(1);
+
+    expect(getNextMenuFocusIndex(2, 4, "Home")).toBe(0);
+    expect(getNextMenuFocusIndex(1, 4, "End")).toBe(3);
+
+    expect(getNextMenuFocusIndex(0, 4, "Enter")).toBeNull();
+    expect(getNextMenuFocusIndex(0, 0, "ArrowDown")).toBeNull();
   });
 });

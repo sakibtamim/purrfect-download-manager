@@ -2,6 +2,7 @@
 
 import { useActiveDownloads, useCompletedDownloads, useFailedDownloads } from "@/store/selectors/downloadSelectors";
 import { DownloadListView } from "@/components/download-list-view";
+import { dedupeDownloadsByGid } from "@/lib/downloadUiHelpers";
 import { getFileCategory } from "@/lib/utils";
 import { useParams } from "next/navigation";
 import { Folder } from "lucide-react";
@@ -15,18 +16,14 @@ export function CategoryClient() {
   const completed = useCompletedDownloads();
   const failed = useFailedDownloads();
 
-  const allDownloads = useMemo(() => { // agyis: no-mutant
-    const seen = new Set<string>(); // agyis: no-mutant
-    return [...active, ...completed, ...failed].filter((d) => { // agyis: no-mutant
-      if (!d.gid || seen.has(d.gid)) return false; // agyis: no-mutant
-      seen.add(d.gid); // agyis: no-mutant
-      return true; // agyis: no-mutant
-    }); // agyis: no-mutant
-  }, [active, completed, failed]);
+  const allDownloads = useMemo(
+    () => dedupeDownloadsByGid([...active, ...completed, ...failed]),
+    [active, completed, failed]
+  );
 
   const filteredDownloads = useMemo(() => {
     return allDownloads.filter((d) => {
-      const filePath = d.files[0]?.path || "";
+      const filePath = d.files?.[0]?.path || "";
       const category = getFileCategory(filePath);
       return category === type.toLowerCase();
     });

@@ -1,13 +1,49 @@
-import { describe, it, expect } from 'vitest';
+import React from 'react';
+import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { renderToStaticMarkup } from 'react-dom/server';
+import type { StagedDownload } from '@/store/types';
+import type { YtDlpFormat } from '@/lib/ytdlpClient';
+
+const mockStoreState = vi.hoisted(() => ({
+  stagedDownload: null as StagedDownload | null,
+  clearStagedDownload: vi.fn(),
+  addDownload: vi.fn(),
+  defaultDownloadDir: '/downloads',
+  safeBrowsingApiKey: '',
+  getUniqueFilename: vi.fn(async (n: string) => n),
+}));
+
+vi.mock('@/store', () => ({
+  useAppStore: Object.assign(
+    (selector: (s: typeof mockStoreState) => unknown) => selector(mockStoreState),
+    { getState: () => mockStoreState }
+  ),
+}));
+
+vi.mock('next/navigation', () => ({
+  useRouter: () => ({ push: vi.fn() }),
+  usePathname: () => '/',
+}));
+
+vi.mock('./ui/dialog', () => ({
+  Dialog: ({ children }: { children?: React.ReactNode }) => React.createElement('div', { 'data-mock-dialog': true }, children),
+  DialogContent: ({ children }: { children?: React.ReactNode }) => React.createElement('div', null, children),
+  DialogHeader: ({ children }: { children?: React.ReactNode }) => React.createElement('div', null, children),
+  DialogTitle: ({ children }: { children?: React.ReactNode }) => React.createElement('h2', null, children),
+  DialogDescription: ({ children }: { children?: React.ReactNode }) => React.createElement('p', null, children),
+  DialogFooter: ({ children }: { children?: React.ReactNode }) => React.createElement('div', null, children),
+}));
+
 import {
+  ConfirmDownloadModal,
   formatResolutionLabel,
   resolveInitialDownloadSelection,
   mergeFormatHeaders,
   getDefaultSelectedAudioUrls,
   computeFormatTotalBytes,
   reconcileSelectedAudioUrls,
+  isConfirmSubmitDisabled,
 } from './confirm-download-modal';
-import { YtDlpFormat } from '@/lib/ytdlpClient';
 
 describe('formatResolutionLabel', () => {
   it('formats 4K (2160p) resolutions properly', () => {
@@ -184,6 +220,25 @@ describe('mergeFormatHeaders', () => {
     // Must not mutate base array
     expect(base).toHaveLength(2);
   });
+
+  it('strips CR/LF/NUL characters and drops empty/whitespace-only keys and values', () => {
+    const merged = mergeFormatHeaders(
+      ['X-Base: val\r\nInjected: bad', '   : emptykey', 'BlankVal:   '],
+      {
+        'Referer': 'https://example.com/\r\nX-Evil: 1\0',
+        '   ': 'ignored',
+        'X-Empty': '  \r\n  ',
+        'Host': 'evil.example.com',
+        'X-Clean': 'ok\nvalue',
+      }
+    );
+
+    expect(merged).toEqual([
+      'X-Base: valInjected: bad',
+      'Referer: https://example.com/X-Evil: 1',
+      'X-Clean: okvalue',
+    ]);
+  });
 });
 
 describe('multi-audio selection helpers', () => {
@@ -313,5 +368,85 @@ describe('multi-audio selection helpers', () => {
     expect(
       reconcileSelectedAudioUrls(['https://audio.example.com/hi.m4a'], format1080Multi, unrelatedFormat)
     ).toEqual(['https://audio.example.com/ja.m4a']);
+  });
+
+  it('handles videoFileSize === 0 with audioTracks without falsely reporting audio size as total video size', () => {
+    const unknownVideoSizeFormat: YtDlpFormat = {
+      format_id: '137',
+      ext: 'mp4',
+      resolution: '1920x1080',
+      videoFileSize: 0,
+      fileSize: 25 * 1024 * 1024,
+      url: 'https://video.example.com/1080.mp4',
+      audioTracks: [
+        {
+          format_id: '140-hi',
+          url: 'https://audio.example.com/hi.m4a',
+          ext: 'm4a',
+          fileSize: 25 * 1024 * 1024,
+          language: 'hi',
+          iso639_2: 'hin',
+          label: 'Hindi',
+          isDefault: true,
+        },
+      ],
+    };
+    expect(computeFormatTotalBytes(unknownVideoSizeFormat, ['https://audio.example.com/hi.m4a'])).toBe(0);
+
+    const knownTotalFallback: YtDlpFormat = {
+      ...unknownVideoSizeFormat,
+      fileSize: 150 * 1024 * 1024,
+    };
+    expect(computeFormatTotalBytes(knownTotalFallback, ['https://audio.example.com/hi.m4a'])).toBe(150 * 1024 * 1024);
+  });
+});
+
+describe('ConfirmDownloadModal submission guard & format_id selection', () => {
+  beforeEach(() => {
+    mockStoreState.stagedDownload = null;
+    mockStoreState.safeBrowsingApiKey = '';
+    mockStoreState.defaultDownloadDir = '/downloads';
+  });
+
+  it('blocks submission while securityStatus is scanning, unsafe, or isSubmitting is true', () => {
+    expect(isConfirmSubmitDisabled('scanning', false)).toBe(true);
+    expect(isConfirmSubmitDisabled('unsafe', false)).toBe(true);
+    expect(isConfirmSubmitDisabled('safe', true)).toBe(true);
+    expect(isConfirmSubmitDisabled('no-key', true)).toBe(true);
+    expect(isConfirmSubmitDisabled('safe', false)).toBe(false);
+    expect(isConfirmSubmitDisabled('no-key', false)).toBe(false);
+    expect(isConfirmSubmitDisabled('error', false)).toBe(false);
+  });
+
+  it('disables Start Download while Safe Browsing is scanning and differentiates formats sharing identical URL by format_id', () => {
+    const sharedUrl = 'https://cdn.example.com/shared-video.mp4';
+    mockStoreState.safeBrowsingApiKey = 'test-key-123';
+    mockStoreState.stagedDownload = {
+      url: sharedUrl,
+      headers: [],
+      filename: 'video.mp4',
+      mediaFormats: [
+        {
+          format_id: 'fmt-1080-mp4',
+          ext: 'mp4',
+          resolution: '1920x1080',
+          fileSize: 100 * 1024 * 1024,
+          url: sharedUrl,
+        },
+        {
+          format_id: 'fmt-720-mkv',
+          ext: 'mkv',
+          resolution: '1280x720',
+          fileSize: 50 * 1024 * 1024,
+          url: sharedUrl,
+        },
+      ],
+    };
+
+    const html = renderToStaticMarkup(React.createElement(ConfirmDownloadModal));
+    expect(html).toContain('Scanning...');
+    expect(html).toMatch(/<button[^>]*disabled[^>]*>Start Download<\/button>/);
+    expect(html).toContain('value="fmt-1080-mp4"');
+    expect(html).toContain('value="fmt-720-mkv"');
   });
 });

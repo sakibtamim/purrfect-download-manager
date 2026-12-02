@@ -4,7 +4,7 @@ import { useEffect } from "react";
 import { usePathname } from "next/navigation";
 import { useAppStore } from "@/store";
 import { invoke } from "@tauri-apps/api/core";
-import { formatSpeed } from "@/lib/utils";
+import { formatSpeed, isSafeHttpUrl, sanitizeHeaderLines, type DetectedChecksum } from "@/lib/utils";
 
 export function AppInitializer() {
   const pathname = usePathname();
@@ -84,7 +84,7 @@ export function AppInitializer() {
         }).then(f => {
           if (active) unlistens.push(f); else f();
         }).catch(console.warn);
-      });
+      }).catch(console.warn);
     }
     return () => {
       active = false;
@@ -111,35 +111,59 @@ export function AppInitializer() {
     // Listen for browser integration events
     let unlisten: (() => void) | undefined;
     if (typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window) {
-      import('@tauri-apps/api/event').then(({ listen }) => {
-        listen('browser-download', (event) => {
+      import('@tauri-apps/api/event')
+        .then(({ listen }) => {
+          if (!isRunning) return;
+          return listen('browser-download', (event) => {
             const payload = event.payload as Record<string, unknown>;
-            if (payload && typeof payload.url === 'string') {
-                const headers = [];
-                if (typeof payload.cookies === 'string') headers.push(`Cookie: ${payload.cookies}`);
-                if (typeof payload.referrer === 'string') headers.push(`Referer: ${payload.referrer}`);
-                if (typeof payload.userAgent === 'string') headers.push(`User-Agent: ${payload.userAgent}`);
-                
-                stageDownload({
-                  url: payload.url,
-                  sourceUrl: typeof payload.referrer === 'string' && payload.referrer ? payload.referrer : (typeof payload.url === 'string' ? payload.url : undefined),
-                  headers,
-                  filename: typeof payload.filename === 'string' ? payload.filename : undefined,
-                  fileSize: typeof payload.fileSize === 'number' ? payload.fileSize : undefined,
-                  checksum: typeof payload.checksum === 'object' && payload.checksum !== null ? (payload.checksum as import('@/lib/utils').DetectedChecksum) : undefined
-                });
+            if (!payload || typeof payload.url !== 'string' || !isSafeHttpUrl(payload.url)) {
+              return;
             }
-        }).then(f => unlisten = f).catch(e => console.warn("Tauri event listen failed:", e));
-      });
+            const safeUrl = payload.url.trim();
+            const safeReferrer =
+              typeof payload.referrer === 'string' && isSafeHttpUrl(payload.referrer)
+                ? payload.referrer.trim()
+                : undefined;
+
+            const rawHeaders: string[] = [];
+            if (typeof payload.cookies === 'string') rawHeaders.push(`Cookie: ${payload.cookies}`);
+            if (safeReferrer) rawHeaders.push(`Referer: ${safeReferrer}`);
+            if (typeof payload.userAgent === 'string') rawHeaders.push(`User-Agent: ${payload.userAgent}`);
+            const headers = sanitizeHeaderLines(rawHeaders);
+
+            stageDownload({
+              url: safeUrl,
+              sourceUrl: safeReferrer || safeUrl,
+              headers,
+              filename: typeof payload.filename === 'string' ? payload.filename : undefined,
+              fileSize: typeof payload.fileSize === 'number' ? payload.fileSize : undefined,
+              checksum:
+                typeof payload.checksum === 'object' && payload.checksum !== null
+                  ? (payload.checksum as DetectedChecksum)
+                  : undefined,
+            });
+          }).then((f) => {
+            if (isRunning) {
+              unlisten = f;
+            } else {
+              f();
+            }
+          });
+        })
+        .catch((e) => console.warn("Tauri event listen failed:", e));
     }
 
     // Handle Drag & Drop
     const handleDragOver = (e: DragEvent) => e.preventDefault();
     const handleDrop = (e: DragEvent) => {
       e.preventDefault();
-      const url = e.dataTransfer?.getData('text/plain') || e.dataTransfer?.getData('text/uri-list');
-      if (url && url.trim().startsWith('http')) {
-        stageDownload({ url: url.trim(), headers: [] });
+      const rawDrop = e.dataTransfer?.getData('text/plain') || e.dataTransfer?.getData('text/uri-list') || '';
+      const candidateUrl = rawDrop
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .find((line) => line && !line.startsWith('#'));
+      if (candidateUrl && isSafeHttpUrl(candidateUrl)) {
+        stageDownload({ url: candidateUrl, headers: [] });
       }
     };
     
@@ -158,14 +182,19 @@ export function AppInitializer() {
   // Global WebKit/Browser context menu suppression
   useEffect(() => {
     const handleContextMenu = (e: MouseEvent) => {
-      const target = e.target as HTMLElement | null;
+      const target = e.target instanceof Element
+        ? e.target
+        : e.target instanceof Node
+          ? e.target.parentElement
+          : null;
       if (!target) return;
       const isEditable =
-        target.tagName === "INPUT" ||
-        target.tagName === "TEXTAREA" ||
-        target.isContentEditable ||
-        Boolean(target.closest("input, textarea, [contenteditable='true']"));
-      if (!isEditable) {
+        (target instanceof HTMLElement && target.isContentEditable) ||
+        Boolean(target.closest("[contenteditable]:not([contenteditable='false'])"));
+      const allowNativeMenu =
+        isEditable ||
+        Boolean(target.closest("input, textarea, a[href], .select-all, .select-text, [data-native-contextmenu]"));
+      if (!allowNativeMenu) {
         e.preventDefault();
       }
     };

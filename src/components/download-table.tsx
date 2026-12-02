@@ -1,16 +1,26 @@
 "use client";
 
-import { useState, useMemo } from "react";
+import { useState, useMemo, useCallback, useRef } from "react";
 import { useAppStore } from "@/store";
 import { Aria2Download } from "@/lib/aria2Client";
 import { DownloadContextMenu } from "@/components/download-context-menu";
+import { DeleteDownloadDialog } from "@/components/delete-download-dialog";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Progress } from "@/components/ui/progress";
 import { Play, Pause, X, FolderOpen, File, RefreshCw, Trash2, Film, Music, Archive, Code, FileText, Image as ImageIcon } from "lucide-react";
-import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, DialogFooter } from "@/components/ui/dialog";
-import { invoke } from "@tauri-apps/api/core";
-import { formatSpeed, decodeFilename, cn } from "@/lib/utils";
+import { formatSpeed, cn } from "@/lib/utils";
+import {
+  copyTextToClipboard,
+  dedupeDownloadsByGid,
+  formatBytes,
+  formatEta,
+  getDownloadByteMetrics,
+  getDownloadFileName,
+  getDownloadFilePath,
+  openDownloadFile,
+  revealDownloadInFolder,
+} from "@/lib/downloadUiHelpers";
 
 interface DownloadTableProps {
   downloads: Aria2Download[];
@@ -28,41 +38,52 @@ export function DownloadTable({ downloads }: DownloadTableProps) {
   const redownload = useAppStore((state) => state.redownload);
 
   const [deleteTargetGid, setDeleteTargetGid] = useState<string | null>(null);
-  const [deleteLocalFile, setDeleteLocalFile] = useState(false);
+  const [pendingRedownloads, setPendingRedownloads] = useState<Record<string, boolean>>({});
+  const pendingRedownloadSetRef = useRef<Set<string>>(new Set());
   const [contextMenu, setContextMenu] = useState<{
-    download: Aria2Download;
-    x: number;
-    y: number;
+    gid: string;
+    position: { x: number; y: number };
   } | null>(null);
 
-  const uniqueDownloads = useMemo(() => { // agyis: no-mutant
-    const seen = new Set<string>(); // agyis: no-mutant
-    return downloads.filter((d) => { // agyis: no-mutant
-      if (!d.gid || seen.has(d.gid)) return false; // agyis: no-mutant
-      seen.add(d.gid); // agyis: no-mutant
-      return true; // agyis: no-mutant
-    }); // agyis: no-mutant
-  }, [downloads]);
+  const uniqueDownloads = useMemo(() => dedupeDownloadsByGid(downloads), [downloads]);
 
-  const handleDelete = async () => {
+  const contextMenuDownload = useMemo(() => {
+    if (!contextMenu) return null;
+    return uniqueDownloads.find((d) => d.gid === contextMenu.gid) ?? null;
+  }, [contextMenu, uniqueDownloads]);
+
+  const handleCloseContextMenu = useCallback(() => {
+    setContextMenu(null);
+  }, []);
+
+  const handleRedownload = useCallback(
+    async (gid: string) => {
+      if (pendingRedownloadSetRef.current.has(gid)) return;
+      pendingRedownloadSetRef.current.add(gid);
+      setPendingRedownloads((prev) => ({ ...prev, [gid]: true }));
+      try {
+        await redownload(gid);
+      } finally {
+        pendingRedownloadSetRef.current.delete(gid);
+        setPendingRedownloads((prev) => {
+          const next = { ...prev };
+          delete next[gid];
+          return next;
+        });
+      }
+    },
+    [redownload]
+  );
+
+  const handleDelete = async (shouldDeleteLocal: boolean) => {
     if (deleteTargetGid) {
       if (selectedDownloadId === deleteTargetGid) {
         setSelectedDownload(null);
       }
       const targetGid = deleteTargetGid;
-      const shouldDeleteLocal = deleteLocalFile;
       setDeleteTargetGid(null);
-      setDeleteLocalFile(false);
       await deleteDownload(targetGid, shouldDeleteLocal);
     }
-  };
-
-  const formatBytes = (bytes: number) => {
-    if (bytes === 0) return "0 B";
-    const k = 1024;
-    const sizes = ["B", "KB", "MB", "GB", "TB"];
-    const i = Math.floor(Math.log(bytes) / Math.log(k));
-    return parseFloat((bytes / Math.pow(k, i)).toFixed(1)) + " " + sizes[i];
   };
 
   const getFileIcon = (fileName: string) => {
@@ -139,38 +160,20 @@ export function DownloadTable({ downloads }: DownloadTableProps) {
         </thead>
         <tbody className="divide-y divide-border/60">
           {uniqueDownloads.map((download) => {
-            const filePath = download.files[0]?.path || "Unknown File";
-            const rawName = filePath.includes("/")
-              ? filePath.split("/").pop()
-              : filePath.split("\\").pop() || "Unknown File";
-            const fileName = decodeFilename(rawName);
-
-            const rawTotal = parseInt(download.totalLength, 10);
-            const rawCompleted = parseInt(download.completedLength, 10);
-            const fileTotal = download.files[0] ? parseInt(download.files[0].length, 10) : 0;
-            const fileCompleted = download.files[0] ? parseInt(download.files[0].completedLength, 10) : 0;
-            const totalLength = rawTotal > 0 ? rawTotal : fileTotal;
-            const completedLength = rawCompleted > 0 ? rawCompleted : fileCompleted;
-            const isMuxing = download.status === "muxing";
+            const filePath = getDownloadFilePath(download);
+            const fileName = getDownloadFileName(download);
+            const { totalLength, completedLength } = getDownloadByteMetrics(download);
+            const isMuxing = (download.status as string) === "muxing";
+            const isRedownloading = Boolean(pendingRedownloads[download.gid]);
             const progress = isMuxing
               ? (download.muxProgress ?? 0)
               : (totalLength > 0 ? (completedLength / totalLength) * 100 : 0);
-            const speed = parseInt(download.downloadSpeed, 10);
+            const speed = parseInt(download.downloadSpeed, 10) || 0;
             const isSelected = selectedDownloadId === download.gid;
-
-            let etaStr = "--";
-            if (download.status === "active" && speed > 0 && totalLength > completedLength) {
-              const remainingBytes = totalLength - completedLength;
-              const seconds = Math.floor(remainingBytes / speed);
-              if (isFinite(seconds)) {
-                const h = Math.floor(seconds / 3600);
-                const m = Math.floor((seconds % 3600) / 60);
-                const s = seconds % 60;
-                if (h > 0) etaStr = `${h}h ${m}m`;
-                else if (m > 0) etaStr = `${m}m ${s}s`;
-                else etaStr = `${s}s`;
-              }
-            }
+            const etaStr =
+              download.status === "active"
+                ? formatEta(totalLength - completedLength, speed) || "--"
+                : "--";
 
             return (
               <tr
@@ -181,7 +184,7 @@ export function DownloadTable({ downloads }: DownloadTableProps) {
                 onContextMenu={(e) => {
                   e.preventDefault();
                   e.stopPropagation();
-                  setContextMenu({ download, x: e.clientX, y: e.clientY });
+                  setContextMenu({ gid: download.gid, position: { x: e.clientX, y: e.clientY } });
                 }}
                 onKeyDown={(e) => {
                   if (e.key === "Enter" || e.key === " ") {
@@ -209,10 +212,10 @@ export function DownloadTable({ downloads }: DownloadTableProps) {
 
                 {/* Size */}
                 <td className="py-1.5 px-2.5 w-[80px] text-muted-foreground whitespace-nowrap">
-                  {formatBytes(completedLength)}
+                  {formatBytes(completedLength, 1)}
                   {totalLength > 0 && (
                     <span className="text-muted-foreground/60 text-[11px] block">
-                      of {formatBytes(totalLength)}
+                      of {formatBytes(totalLength, 1)}
                     </span>
                   )}
                 </td>
@@ -307,14 +310,15 @@ export function DownloadTable({ downloads }: DownloadTableProps) {
                       {download.status === "complete" && (
                         download.fileMissing ? (
                           <Button
+                            disabled={isRedownloading}
                             variant="ghost"
                             size="icon-xs"
                             className="h-6 w-6 text-amber-500 hover:text-amber-400 hover:bg-amber-500/10"
                             title="Redownload missing file"
                             aria-label="Redownload missing file"
-                            onClick={() => redownload(download.gid)}
+                            onClick={() => void handleRedownload(download.gid)}
                           >
-                            <RefreshCw className="h-3 w-3" />
+                            <RefreshCw className={cn("h-3 w-3", isRedownloading && "animate-spin")} />
                           </Button>
                         ) : (
                           <Button
@@ -323,19 +327,7 @@ export function DownloadTable({ downloads }: DownloadTableProps) {
                             className="h-6 w-6 text-muted-foreground hover:text-primary hover:bg-primary/10"
                             title="Open Folder"
                             aria-label="Open download folder"
-                            onClick={async () => {
-                              const p = download.files[0]?.path;
-                              if (p) {
-                                try {
-                                  await invoke("reveal_in_folder", { path: p });
-                                } catch (err) {
-                                  console.warn("Reveal in folder failed:", err);
-                                  if (download.dir) invoke("reveal_in_folder", { path: download.dir }).catch(console.error);
-                                }
-                              } else if (download.dir) {
-                                invoke("reveal_in_folder", { path: download.dir }).catch(console.error);
-                              }
-                            }}
+                            onClick={() => void revealDownloadInFolder(filePath, download.dir)}
                           >
                             <FolderOpen className="h-3 w-3" />
                           </Button>
@@ -344,16 +336,15 @@ export function DownloadTable({ downloads }: DownloadTableProps) {
 
                       {(download.status === "error" || download.status === "removed") && (
                         <Button
+                          disabled={isRedownloading}
                           variant="ghost"
                           size="icon-xs"
                           className="h-6 w-6 text-muted-foreground hover:text-emerald-500 hover:bg-emerald-500/10"
                           title="Retry"
                           aria-label="Retry download"
-                          onClick={() => {
-                            void redownload(download.gid);
-                          }}
+                          onClick={() => void handleRedownload(download.gid)}
                         >
-                          <RefreshCw className="h-3 w-3" />
+                          <RefreshCw className={cn("h-3 w-3", isRedownloading && "animate-spin")} />
                         </Button>
                       )}
 
@@ -363,10 +354,7 @@ export function DownloadTable({ downloads }: DownloadTableProps) {
                         className="h-6 w-6 text-muted-foreground hover:text-red-500 hover:bg-red-500/10"
                         title="Delete"
                         aria-label="Delete download"
-                        onClick={() => {
-                          setDeleteLocalFile(false);
-                          setDeleteTargetGid(download.gid);
-                        }}
+                        onClick={() => setDeleteTargetGid(download.gid)}
                       >
                         <Trash2 className="h-3 w-3" />
                       </Button>
@@ -378,82 +366,39 @@ export function DownloadTable({ downloads }: DownloadTableProps) {
           </tbody>
         </table>
 
-      <Dialog
+      <DeleteDownloadDialog
         open={!!deleteTargetGid}
         onOpenChange={(openState) => {
           if (!openState) {
             setDeleteTargetGid(null);
-            setDeleteLocalFile(false);
           }
         }}
-      >
-        <DialogContent onClick={(e) => e.stopPropagation()}>
-          <DialogHeader>
-            <DialogTitle>Remove Download</DialogTitle>
-            <DialogDescription>
-              Are you sure you want to remove this download from the list?
-            </DialogDescription>
-          </DialogHeader>
-          <div className="flex items-center space-x-2 py-4">
-            <input
-              type="checkbox"
-              id="delete-local-table"
-              checked={deleteLocalFile}
-              onChange={(e) => setDeleteLocalFile(e.target.checked)}
-              className="h-4 w-4 rounded border-border text-primary focus:ring-primary"
-            />
-            <label htmlFor="delete-local-table" className="text-sm font-medium text-foreground">
-              Also remove the downloaded file from local disk
-            </label>
-          </div>
-          <DialogFooter>
-            <Button
-              variant="outline"
-              onClick={() => {
-                setDeleteTargetGid(null);
-                setDeleteLocalFile(false);
-              }}
-            >
-              Cancel
-            </Button>
-            <Button variant="destructive" onClick={handleDelete}>Remove</Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+        onConfirm={handleDelete}
+        checkboxId="delete-local-table"
+      />
 
       <DownloadContextMenu
-        download={contextMenu?.download ?? null}
-        position={contextMenu ? { x: contextMenu.x, y: contextMenu.y } : null}
-        onClose={() => setContextMenu(null)}
-        onPause={(gid) => pauseDownload(gid)}
-        onResume={(gid) => resumeDownload(gid)}
-        onOpenFile={async (path) => {
-          try {
-            await invoke("open_file", { path });
-          } catch (err) {
-            console.error("Open file failed:", err);
+        download={contextMenuDownload}
+        position={contextMenu?.position ?? null}
+        onClose={handleCloseContextMenu}
+        isRedownloading={Boolean(contextMenuDownload && pendingRedownloads[contextMenuDownload.gid])}
+        onPause={(gid) => {
+          const dl = uniqueDownloads.find((d) => d.gid === gid);
+          if (dl && (dl.status as string) !== "muxing") {
+            pauseDownload(gid);
           }
         }}
-        onOpenFolder={async (path) => {
-          try {
-            await invoke("reveal_in_folder", { path });
-          } catch {
-            try {
-              await invoke("show_item_in_folder", { path });
-            } catch (err) {
-              console.warn("Reveal in folder failed:", err);
-              const dl = contextMenu?.download;
-              if (dl?.dir) invoke("reveal_in_folder", { path: dl.dir }).catch(console.error);
-            }
+        onResume={(gid) => {
+          const dl = uniqueDownloads.find((d) => d.gid === gid);
+          if (dl && (dl.status as string) !== "muxing") {
+            resumeDownload(gid);
           }
         }}
-        onRedownload={(gid) => redownload(gid)}
+        onOpenFile={(path) => void openDownloadFile(path)}
+        onOpenFolder={(path) => void revealDownloadInFolder(path, contextMenuDownload?.dir)}
+        onRedownload={(gid) => void handleRedownload(gid)}
         onViewDetails={(gid) => setSelectedDownload(gid)}
-        onCopyPath={(path) => {
-          if (typeof navigator !== "undefined" && navigator.clipboard) {
-            navigator.clipboard.writeText(path).catch(console.error);
-          }
-        }}
+        onCopyPath={(path) => void copyTextToClipboard(path)}
         onDelete={(gid) => setDeleteTargetGid(gid)}
       />
     </div>

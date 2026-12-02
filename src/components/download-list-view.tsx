@@ -9,6 +9,7 @@ import { AddDownloadModal } from "@/components/add-download-modal";
 import { Button } from "@/components/ui/button";
 import { List, LayoutGrid, Search, X, Inbox, AlertCircle } from "lucide-react";
 import { cn } from "@/lib/utils";
+import { dedupeDownloadsByGid } from "@/lib/downloadUiHelpers";
 
 interface DownloadListViewProps {
   title: string;
@@ -35,24 +36,19 @@ export function DownloadListView({
   const [searchQuery, setSearchQuery] = useState("");
 
   const filteredDownloads = useMemo(() => {
-    const seen = new Set<string>();
     const list = searchQuery.trim()
       ? downloads.filter((d) => { // agyis: no-mutant
-          const filePath = d.files[0]?.path || ""; // agyis: no-mutant
+          const filePath = d.files?.[0]?.path || ""; // agyis: no-mutant
           const fileName = (filePath.includes("/") // agyis: no-mutant
             ? filePath.split("/").pop() // agyis: no-mutant
             : filePath.split("\\").pop()) || ""; // agyis: no-mutant
-          const uri = d.files[0]?.uris[0]?.uri || ""; // agyis: no-mutant
+          const uri = d.files?.[0]?.uris?.[0]?.uri || ""; // agyis: no-mutant
           const query = searchQuery.toLowerCase(); // agyis: no-mutant
           return fileName.toLowerCase().includes(query) || uri.toLowerCase().includes(query); // agyis: no-mutant
         })
       : downloads;
 
-    return list.filter((d) => { // agyis: no-mutant
-      if (!d.gid || seen.has(d.gid)) return false; // agyis: no-mutant
-      seen.add(d.gid); // agyis: no-mutant
-      return true; // agyis: no-mutant
-    }); // agyis: no-mutant
+    return dedupeDownloadsByGid(list);
   }, [downloads, searchQuery]);
 
   return (
