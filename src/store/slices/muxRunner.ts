@@ -1,0 +1,247 @@
+import { invoke } from '@tauri-apps/api/core';
+import { listen } from '@tauri-apps/api/event';
+import { toIso639_2 } from '@/lib/audioLanguages';
+
+export interface MuxTrackDescriptor {
+  gid: string;
+  language?: string;
+  label?: string;
+  isDefault?: boolean;
+}
+
+export interface MuxTaskDescriptor {
+  videoGid: string;
+  audioGid: string;
+  audioTracks?: MuxTrackDescriptor[];
+  finalFilename: string;
+  status: 'waiting' | 'muxing' | 'error';
+  progress?: number;
+}
+
+export interface CachedMeta {
+  totalLength: string;
+  completedLength: string;
+  addedAt?: number;
+  sourceUrl?: string;
+  downloadUrl?: string;
+  headers?: string[];
+  isCorrupted?: boolean;
+  fileCorrupt?: boolean;
+  title?: string;
+  path?: string;
+  dir?: string;
+  status?: string;
+  fileMissing?: boolean;
+  companionGid?: string;
+  companionAudioGid?: string;
+  companionAudioTracks?: MuxTrackDescriptor[];
+  companionVideoGid?: string;
+  isCompanionAudio?: boolean;
+  audioLanguage?: string;
+  audioLabel?: string;
+  isDefaultAudio?: boolean;
+  muxFinalFilename?: string;
+  files?: { path: string; length: string; completedLength: string; uris: { status: string; uri: string }[] }[];
+}
+
+export interface MuxFfmpegAudioInput {
+  path: string;
+  language?: string;
+  label?: string;
+  isDefault?: boolean;
+}
+
+export interface FfmpegProgressEvent {
+  taskId: string;
+  line: string;
+}
+
+function sanitizeTrackLabel(label?: string): string {
+  if (!label || typeof label !== 'string') return '';
+  return label.replace(/[\r\n\0]/g, '').trim();
+}
+
+/**
+ * Returns the ordered audio track metadata list for a pending mux, falling back to legacy single audioGid.
+ */
+export function getMuxAudioTracks(mux: MuxTaskDescriptor): MuxTrackDescriptor[] {
+  if (mux.audioTracks && mux.audioTracks.length > 0) {
+    return mux.audioTracks;
+  }
+  return mux.audioGid ? [{ gid: mux.audioGid, isDefault: true }] : [];
+}
+
+/**
+ * Returns deduplicated ordered companion audio GIDs for a pending mux.
+ */
+export function getMuxAudioGids(mux: MuxTaskDescriptor): string[] {
+  const seen = new Set<string>();
+  const gids: string[] = [];
+  for (const track of getMuxAudioTracks(mux)) {
+    if (track.gid && !seen.has(track.gid)) {
+      seen.add(track.gid);
+      gids.push(track.gid);
+    }
+  }
+  if (mux.audioGid && !seen.has(mux.audioGid)) {
+    seen.add(mux.audioGid);
+    gids.push(mux.audioGid);
+  }
+  return gids;
+}
+
+/**
+ * Builds FFmpeg arguments for lossless stream-copy muxing with optional ISO-639-2/T language
+ * tags, titles, and default track dispositions across 1..N companion audio streams.
+ */
+export function buildMuxFfmpegArgs(params: {
+  vPath: string;
+  audioInputs: MuxFfmpegAudioInput[];
+  finalPath: string;
+}): string[] {
+  const { vPath, audioInputs, finalPath } = params;
+  const args = [
+    '-nostdin',
+    '-nostats',
+    '-loglevel', 'error',
+    '-y',
+    '-progress', 'pipe:1',
+    '-i', vPath,
+  ];
+
+  for (const input of audioInputs) {
+    args.push('-i', input.path);
+  }
+
+  const hasExplicitMeta =
+    audioInputs.length > 1 ||
+    audioInputs.some((a) => {
+      const iso = a.language ? toIso639_2(a.language) : 'und';
+      return iso !== 'und' || Boolean(sanitizeTrackLabel(a.label));
+    });
+
+  if (!hasExplicitMeta) {
+    args.push('-c:v', 'copy', '-c:a', 'copy', finalPath);
+    return args;
+  }
+
+  args.push('-map', '0:v:0');
+  for (let idx = 0; idx < audioInputs.length; idx++) {
+    args.push('-map', `${idx + 1}:a:0`);
+  }
+
+  args.push('-c:v', 'copy', '-c:a', 'copy');
+
+  const foundDefaultIdx = audioInputs.findIndex((a) => a.isDefault);
+  const defaultIdx = foundDefaultIdx >= 0 ? foundDefaultIdx : 0;
+
+  for (let idx = 0; idx < audioInputs.length; idx++) {
+    const input = audioInputs[idx];
+    args.push(`-disposition:a:${idx}`, idx === defaultIdx ? 'default' : '0');
+    const iso = toIso639_2(input.language);
+    if (iso !== 'und') {
+      args.push(`-metadata:s:a:${idx}`, `language=${iso}`);
+    }
+    const trimmedLabel = sanitizeTrackLabel(input.label);
+    if (trimmedLabel) {
+      args.push(`-metadata:s:a:${idx}`, `title=${trimmedLabel}`);
+    }
+  }
+
+  args.push(finalPath);
+  return args;
+}
+
+/**
+ * Removes mux-specific companion fields from a cached metadata record.
+ */
+export function stripMuxMetaFields(cached: CachedMeta): CachedMeta {
+  const next: CachedMeta = { ...cached };
+  delete next.companionAudioGid;
+  delete next.companionAudioTracks;
+  delete next.companionVideoGid;
+  delete next.isCompanionAudio;
+  delete next.companionGid;
+  delete next.muxFinalFilename;
+  delete next.audioLanguage;
+  delete next.audioLabel;
+  delete next.isDefaultAudio;
+  return next;
+}
+
+/**
+ * Deletes intermediate mux component files and their companion .aria2 control files.
+ */
+export function deleteMuxArtifactPaths(paths: string[], customDir: string | undefined, onErrorLog?: string): void {
+  for (const p of paths) {
+    invoke('delete_downloaded_file', { path: p, customDir }).catch(
+      onErrorLog ? (err) => console.warn(onErrorLog, err) : console.error // agyis: no-mutant
+    );
+    invoke('delete_downloaded_file', { path: `${p}.aria2`, customDir }).catch(
+      onErrorLog
+        ? (err) => console.warn(onErrorLog, err)
+        : (err) => console.warn('Failed to delete mux .aria2 artifact:', err) // agyis: no-mutant
+    );
+  }
+}
+
+function createMuxTaskId(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  return `mux-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+/**
+ * Invokes the Rust `ffmpeg_mux` command while streaming progress from `ffmpeg-progress` events
+ * filtered by a per-invocation taskId, cleaning up the event listener deterministically.
+ */
+export async function runFfmpegMux(params: {
+  vPath: string;
+  audioInputs: MuxFfmpegAudioInput[];
+  finalPath: string;
+  totalBytesToMux: number;
+  onProgress?: (pct: number) => void;
+}): Promise<{ code: number }> {
+  const taskId = createMuxTaskId();
+  const normalizedAudioInputs = params.audioInputs.map((input) => {
+    const iso = toIso639_2(input.language);
+    const cleanLabel = sanitizeTrackLabel(input.label);
+    return {
+      path: input.path,
+      ...(iso !== 'und' ? { language: iso } : {}),
+      ...(cleanLabel ? { label: cleanLabel } : {}),
+      isDefault: Boolean(input.isDefault),
+    };
+  });
+
+  let unlisten: (() => void) | undefined;
+  try {
+    unlisten = await listen<FfmpegProgressEvent>('ffmpeg-progress', (event) => {
+      if (event.payload?.taskId !== taskId) return;
+      const line = event.payload.line;
+      if (typeof line !== 'string') return;
+      const match = line.match(/total_size=(\d+)/);
+      if (match) {
+        const currentBytes = parseInt(match[1], 10);
+        if (!isNaN(currentBytes) && currentBytes > 0 && params.totalBytesToMux > 0) {
+          const pct = Math.min(99, Math.max(0, Math.round((currentBytes / params.totalBytesToMux) * 100)));
+          params.onProgress?.(pct);
+        }
+      }
+    });
+
+    const code = await invoke<number>('ffmpeg_mux', {
+      taskId,
+      vPath: params.vPath,
+      audioInputs: normalizedAudioInputs,
+      finalPath: params.finalPath,
+    });
+
+    return { code: typeof code === 'number' ? code : 1 };
+  } finally {
+    if (unlisten) {
+      unlisten();
+    }
+  }
+}

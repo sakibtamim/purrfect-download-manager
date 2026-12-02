@@ -17,14 +17,24 @@ import { DownloadState, PendingMux, StagedDownload } from '../types';
 import { aria2Client, Aria2Download } from '@/lib/aria2Client';
 import { UserAttentionType } from '@tauri-apps/api/window';
 import { invoke } from '@tauri-apps/api/core';
+import { listen } from '@tauri-apps/api/event';
 import { isPermissionGranted, sendNotification } from '@tauri-apps/plugin-notification';
-import { Command } from '@tauri-apps/plugin-shell';
-import { EventEmitter } from 'events';
+import {
+  MAX_REBOUND_PROXY_GIDS,
+  recordReboundProxyGid,
+  hasReboundProxyGid,
+  getReboundProxyGidCount,
+  clearReboundProxyGids,
+} from './rangeProxyHelpers';
 import fs from 'fs';
 import path from 'path';
 
 vi.mock('@tauri-apps/api/core', () => ({
   invoke: vi.fn().mockResolvedValue(undefined),
+}));
+
+vi.mock('@tauri-apps/api/event', () => ({
+  listen: vi.fn().mockResolvedValue(vi.fn()),
 }));
 
 const mockWindow = {
@@ -1787,6 +1797,13 @@ describe('Persistent completed download rehydration across app restarts', () => 
     });
     await metaStore.save();
 
+    vi.mocked(invoke).mockImplementation((cmd) => {
+      if (cmd === 'ffmpeg_mux') {
+        return new Promise<number>(() => {});
+      }
+      return Promise.resolve(undefined);
+    });
+
     const useTestStore = create<DownloadDataSlice & { pendingMuxes: PendingMux[] }>()((set, get, api) => ({
       ...createDownloadSlice(set, get as () => DownloadState, api as unknown as StoreApi<DownloadState>),
       pendingMuxes: [],
@@ -1801,7 +1818,7 @@ describe('Persistent completed download rehydration across app restarts', () => 
     expect(pendingMuxes[0].status).toBe('muxing');
   });
 
-  it('immediately succeeds and cleans up if finalPath already exists on disk', async () => {
+  it('resolves a unique output path and muxes when finalPath already exists on disk instead of deleting unmuxed streams', async () => {
     const metaStore = await getMetaStore();
     await metaStore.set('premerged-vid', {
       status: 'complete',
@@ -1837,7 +1854,12 @@ describe('Persistent completed download rehydration across app restarts', () => 
       vi.mocked(invoke).mockImplementation(async (cmd, args) => {
         if (cmd === 'check_downloaded_file_exists') {
           const p = (args as { path: string }).path;
-          return p.includes('already-merged.mp4');
+          if (p === '/downloads/already-merged.mp4') return true;
+          if (p === '/downloads/already-merged (1).mp4') return false;
+          return true;
+        }
+        if (cmd === 'ffmpeg_mux') {
+          return 0;
         }
         return undefined;
       });
@@ -1871,13 +1893,20 @@ describe('Persistent completed download rehydration across app restarts', () => 
       }));
 
       await useTestStore.getState().fetchDownloads();
+      await new Promise(r => setTimeout(r, 20));
 
-      // Pending muxes must be empty (cleaned up, no looping)
+      // FFmpeg mux MUST have been invoked with the disambiguated unique output path
+      expect(invoke).toHaveBeenCalledWith('ffmpeg_mux', expect.objectContaining({
+        vPath: '/downloads/premerged.video.mp4',
+        finalPath: '/downloads/already-merged (1).mp4',
+      }));
+
+      // Pending muxes cleaned up after mux completes
       expect(useTestStore.getState().pendingMuxes).toHaveLength(0);
-      // Completed list should have the video with finalPath
+      // Completed list should have the video with the unique finalPath
       const completed = useTestStore.getState().completed;
       expect(completed.some(c => c.gid === 'premerged-vid')).toBe(true);
-      expect(completed.find(c => c.gid === 'premerged-vid')?.files[0].path).toBe('/downloads/already-merged.mp4');
+      expect(completed.find(c => c.gid === 'premerged-vid')?.files[0].path).toBe('/downloads/already-merged (1).mp4');
       // Companion metadata cleaned up
       const vidMeta = await metaStore.get<CachedMeta>('premerged-vid');
       expect(vidMeta?.companionAudioGid).toBeUndefined();
@@ -1964,11 +1993,12 @@ describe('Persistent completed download rehydration across app restarts', () => 
   });
 });
 
-describe('FFmpeg muxing with Unicode filenames and silenced stderr', () => {
+describe('FFmpeg muxing via Rust ffmpeg_mux IPC and progress events', () => {
   beforeEach(() => {
     vi.restoreAllMocks();
     _resetMetaStoreForTesting();
     vi.mocked(invoke).mockResolvedValue(undefined);
+    vi.mocked(listen).mockResolvedValue(vi.fn());
     vi.mocked(isPermissionGranted).mockResolvedValue(true);
     vi.mocked(sendNotification).mockClear();
     vi.spyOn(aria2Client, 'remove').mockResolvedValue('OK');
@@ -1979,22 +2009,7 @@ describe('FFmpeg muxing with Unicode filenames and silenced stderr', () => {
     vi.spyOn(aria2Client, 'getGlobalStat').mockResolvedValue({ downloadSpeed: '0', numActive: '0', numWaiting: '0', numStopped: '0' });
   });
 
-  class MockCommand extends EventEmitter {
-    stdout = new EventEmitter();
-    stderr = new EventEmitter();
-    program: string;
-    args: string[];
-
-    constructor(program: string, args: string[]) {
-      super();
-      this.program = program;
-      this.args = args;
-    }
-
-    spawn = vi.fn().mockResolvedValue({ pid: 1234 });
-  }
-
-  it('passes -nostdin, -nostats, and -loglevel error to ffmpegArgs and does not abort on non-fatal error events with Unicode titles', async () => {
+  it('invokes ffmpeg_mux with Unicode finalPath, tracks taskId-filtered ffmpeg-progress, and cleans up listener', async () => {
     const videoTask: Aria2Download = {
       gid: 'vid-utf8',
       status: 'complete',
@@ -2040,10 +2055,23 @@ describe('FFmpeg muxing with Unicode filenames and silenced stderr', () => {
     });
     await metaStore.save();
 
-    let capturedCommand: MockCommand | null = null;
-    const sidecarSpy = vi.spyOn(Command, 'sidecar').mockImplementation((prog, args) => {
-      capturedCommand = new MockCommand(prog, args as string[]);
-      return capturedCommand as unknown as Command<string>;
+    const unlistenSpy = vi.fn();
+    const progressRef: { cb?: (event: { payload: { taskId: string; line: string } }) => void } = {};
+    vi.mocked(listen).mockImplementation(async (_eventName, cb) => {
+      progressRef.cb = cb as (event: { payload: { taskId: string; line: string } }) => void;
+      return unlistenSpy;
+    });
+
+    let resolveMux!: (code: number) => void;
+    let capturedMuxArgs: Record<string, unknown> | null = null;
+    vi.mocked(invoke).mockImplementation((cmd, args) => {
+      if (cmd === 'ffmpeg_mux') {
+        capturedMuxArgs = args as Record<string, unknown>;
+        return new Promise<number>((res) => {
+          resolveMux = res;
+        });
+      }
+      return Promise.resolve(undefined);
     });
 
     const useTestStore = create<DownloadDataSlice & { pendingMuxes: PendingMux[] }>()((set, get, api) => ({
@@ -2052,50 +2080,34 @@ describe('FFmpeg muxing with Unicode filenames and silenced stderr', () => {
     }));
 
     await useTestStore.getState().fetchDownloads();
+    await new Promise(r => setTimeout(r, 10));
 
-    expect(sidecarSpy).toHaveBeenCalledWith('bin/pdm-ffmpeg', expect.any(Array));
-    expect(capturedCommand).not.toBeNull();
+    expect(listen).toHaveBeenCalledWith('ffmpeg-progress', expect.any(Function));
+    expect(capturedMuxArgs).not.toBeNull();
+    expect(capturedMuxArgs).toEqual({
+      taskId: expect.any(String),
+      vPath: '/downloads/অজ্ঞাতনামা.video.mp4',
+      audioInputs: [{ path: '/downloads/অজ্ঞাতনামা.audio.m4a', isDefault: true }],
+      finalPath: '/downloads/অজ্ঞাতনামা.mp4',
+    });
 
-    const ffmpegArgs = capturedCommand!.args;
-    // Verify required silent arguments
-    expect(ffmpegArgs).toEqual([
-      '-nostdin',
-      '-nostats',
-      '-loglevel', 'error',
-      '-y',
-      '-progress', 'pipe:1',
-      '-i', '/downloads/অজ্ঞাতনামা.video.mp4',
-      '-i', '/downloads/অজ্ঞাতনামা.audio.m4a',
-      '-c:v', 'copy',
-      '-c:a', 'copy',
-      '/downloads/অজ্ঞাতনামা.mp4',
-    ]);
+    const taskId = capturedMuxArgs!.taskId as string;
 
-    // Verify args contains specifically -nostdin, -nostats, -loglevel error
-    expect(ffmpegArgs.slice(0, 4)).toEqual(['-nostdin', '-nostats', '-loglevel', 'error']);
+    // Event for a different taskId must be ignored
+    progressRef.cb?.({ payload: { taskId: 'unrelated-task', line: 'total_size=4000' } });
+    expect(useTestStore.getState().pendingMuxes[0].progress).toBeUndefined();
 
-    // Simulate progress event on stdout
-    capturedCommand!.stdout.emit('data', 'total_size=4000');
+    // Matching taskId updates progress (4000 / 8000 = 50%, 6000 / 8000 = 75%)
+    progressRef.cb?.({ payload: { taskId, line: 'total_size=4000' } });
     expect(useTestStore.getState().pendingMuxes[0].progress).toBe(50);
 
-    // Simulate progress event on stderr
-    capturedCommand!.stderr.emit('data', 'total_size=6000');
+    progressRef.cb?.({ payload: { taskId, line: 'total_size=6000' } });
     expect(useTestStore.getState().pendingMuxes[0].progress).toBe(75);
 
-    // Simulate non-fatal error event (e.g. Tauri stderr multi-byte chunk slicing)
-    capturedCommand!.emit('error', new Error('stream chunk UTF-8 decode error'));
-
-    // Should NOT have aborted or resolved failure prematurely!
-    expect(useTestStore.getState().pendingMuxes).toHaveLength(1);
-    expect(useTestStore.getState().pendingMuxes[0].status).toBe('muxing');
-
-    // Simulate normal FFmpeg process termination
-    capturedCommand!.emit('close', { code: 0 });
-
-    // Allow promise resolution to settle
+    resolveMux(0);
     await new Promise(r => setTimeout(r, 20));
 
-    // Muxing completed successfully
+    expect(unlistenSpy).toHaveBeenCalledTimes(1);
     expect(useTestStore.getState().pendingMuxes).toHaveLength(0);
     const completed = useTestStore.getState().completed;
     expect(completed.some(c => c.gid === 'vid-utf8')).toBe(true);
@@ -2109,9 +2121,9 @@ describe('FFmpeg muxing with Unicode filenames and silenced stderr', () => {
     );
   });
 
-  it('falls back to Command.create(system-ffmpeg) with silent args when sidecar spawn fails', async () => {
+  it('normalizes language codes to ISO-639-2 and strips CR/LF/NUL from track labels before invoking ffmpeg_mux', async () => {
     const videoTask: Aria2Download = {
-      gid: 'vid-fallback',
+      gid: 'vid-sanitize',
       status: 'complete',
       totalLength: '4000',
       completedLength: '4000',
@@ -2120,7 +2132,7 @@ describe('FFmpeg muxing with Unicode filenames and silenced stderr', () => {
       files: [{ path: '/downloads/vid.video.mp4', length: '4000', completedLength: '4000', uris: [] }],
     };
     const audioTask: Aria2Download = {
-      gid: 'aud-fallback',
+      gid: 'aud-sanitize',
       status: 'complete',
       totalLength: '1000',
       completedLength: '1000',
@@ -2132,38 +2144,33 @@ describe('FFmpeg muxing with Unicode filenames and silenced stderr', () => {
     vi.spyOn(aria2Client, 'tellStopped').mockResolvedValue([videoTask, audioTask]);
 
     const metaStore = await getMetaStore();
-    await metaStore.set('vid-fallback', {
+    await metaStore.set('vid-sanitize', {
       status: 'complete',
       totalLength: '4000',
       completedLength: '4000',
       path: '/downloads/vid.video.mp4',
       dir: '/downloads',
-      companionAudioGid: 'aud-fallback',
+      companionAudioGid: 'aud-sanitize',
       muxFinalFilename: 'merged.mp4',
       addedAt: Date.now(),
     });
-    await metaStore.set('aud-fallback', {
+    await metaStore.set('aud-sanitize', {
       status: 'complete',
       totalLength: '1000',
       completedLength: '1000',
       path: '/downloads/aud.audio.m4a',
       dir: '/downloads',
-      companionVideoGid: 'vid-fallback',
+      companionVideoGid: 'vid-sanitize',
       isCompanionAudio: true,
+      audioLanguage: 'hi-IN',
+      audioLabel: 'Hindi\r\nInjected\0',
+      isDefaultAudio: true,
       muxFinalFilename: 'merged.mp4',
       addedAt: Date.now(),
     });
     await metaStore.save();
 
-    const failingSidecarCmd = new MockCommand('bin/pdm-ffmpeg', []);
-    failingSidecarCmd.spawn = vi.fn().mockRejectedValue(new Error('sidecar binary not found'));
-    vi.spyOn(Command, 'sidecar').mockReturnValue(failingSidecarCmd as unknown as Command<string>);
-
-    let fallbackCmd: MockCommand | null = null;
-    const createSpy = vi.spyOn(Command, 'create').mockImplementation((prog, args) => {
-      fallbackCmd = new MockCommand(prog, args as string[]);
-      return fallbackCmd as unknown as Command<string>;
-    });
+    vi.mocked(invoke).mockImplementation(async (cmd) => (cmd === 'ffmpeg_mux' ? 0 : undefined));
 
     const useTestStore = create<DownloadDataSlice & { pendingMuxes: PendingMux[] }>()((set, get, api) => ({
       ...createDownloadSlice(set, get as () => DownloadState, api as unknown as StoreApi<DownloadState>),
@@ -2171,29 +2178,26 @@ describe('FFmpeg muxing with Unicode filenames and silenced stderr', () => {
     }));
 
     await useTestStore.getState().fetchDownloads();
-
-    // Sidecar was attempted
-    expect(failingSidecarCmd.spawn).toHaveBeenCalled();
-
-    // Allow spawn rejection to trigger fallback
     await new Promise(r => setTimeout(r, 20));
 
-    expect(createSpy).toHaveBeenCalledWith('system-ffmpeg', expect.any(Array));
-    expect(fallbackCmd).not.toBeNull();
-    expect(fallbackCmd!.args.slice(0, 4)).toEqual(['-nostdin', '-nostats', '-loglevel', 'error']);
-
-    // Emitting error event on fallback command does not resolve failure prematurely
-    fallbackCmd!.emit('error', new Error('fallback non-fatal error'));
-    expect(useTestStore.getState().pendingMuxes).toHaveLength(1);
-
-    // Close successfully
-    fallbackCmd!.emit('close', { code: 0 });
-    await new Promise(r => setTimeout(r, 20));
-
+    expect(invoke).toHaveBeenCalledWith('ffmpeg_mux', {
+      taskId: expect.any(String),
+      vPath: '/downloads/vid.video.mp4',
+      audioInputs: [
+        {
+          path: '/downloads/aud.audio.m4a',
+          language: 'hin',
+          label: 'HindiInjected',
+          isDefault: true,
+        },
+      ],
+      finalPath: '/downloads/merged.mp4',
+    });
     expect(useTestStore.getState().pendingMuxes).toHaveLength(0);
+    expect(useTestStore.getState().completed.find(c => c.gid === 'vid-sanitize')?.files[0].path).toBe('/downloads/merged.mp4');
   });
 
-  it('handles non-zero exit code on FFmpeg close and purges pending mux state', async () => {
+  it('handles non-zero exit code from ffmpeg_mux and purges pending mux state', async () => {
     const videoTask: Aria2Download = {
       gid: 'vid-fail-code',
       status: 'complete',
@@ -2239,11 +2243,9 @@ describe('FFmpeg muxing with Unicode filenames and silenced stderr', () => {
     });
     await metaStore.save();
 
-    let capturedCommand: MockCommand | null = null;
-    vi.spyOn(Command, 'sidecar').mockImplementation((prog, args) => {
-      capturedCommand = new MockCommand(prog, args as string[]);
-      return capturedCommand as unknown as Command<string>;
-    });
+    const unlistenSpy = vi.fn();
+    vi.mocked(listen).mockResolvedValue(unlistenSpy);
+    vi.mocked(invoke).mockImplementation(async (cmd) => (cmd === 'ffmpeg_mux' ? 1 : undefined));
 
     const useTestStore = create<DownloadDataSlice & { pendingMuxes: PendingMux[] }>()((set, get, api) => ({
       ...createDownloadSlice(set, get as () => DownloadState, api as unknown as StoreApi<DownloadState>),
@@ -2251,21 +2253,15 @@ describe('FFmpeg muxing with Unicode filenames and silenced stderr', () => {
     }));
 
     await useTestStore.getState().fetchDownloads();
-
-    expect(capturedCommand).not.toBeNull();
-    // Simulate stderr error line
-    capturedCommand!.stderr.emit('data', 'Corrupted input stream');
-
-    // Simulate process exiting with code 1
-    capturedCommand!.emit('close', { code: 1 });
     await new Promise(r => setTimeout(r, 20));
 
+    expect(unlistenSpy).toHaveBeenCalledTimes(1);
     expect(useTestStore.getState().pendingMuxes).toHaveLength(0);
     const vidMeta = await metaStore.get<CachedMeta>('vid-fail-code');
     expect(vidMeta?.muxFinalFilename).toBeUndefined();
   });
 
-  it('prevents duplicate FFmpeg spawns when concurrent fetchDownloads() calls run for the same pending mux', async () => {
+  it('prevents duplicate ffmpeg_mux invocations when concurrent fetchDownloads() calls run for the same pending mux', async () => {
     const videoTask: Aria2Download = {
       gid: 'vid-concurrent',
       status: 'complete',
@@ -2311,11 +2307,16 @@ describe('FFmpeg muxing with Unicode filenames and silenced stderr', () => {
     });
     await metaStore.save();
 
-    const capturedCommands: MockCommand[] = [];
-    const sidecarSpy = vi.spyOn(Command, 'sidecar').mockImplementation((prog, args) => {
-      const cmd = new MockCommand(prog, args as string[]);
-      capturedCommands.push(cmd);
-      return cmd as unknown as Command<string>;
+    let resolveMux!: (code: number) => void;
+    let muxInvokeCount = 0;
+    vi.mocked(invoke).mockImplementation((cmd) => {
+      if (cmd === 'ffmpeg_mux') {
+        muxInvokeCount++;
+        return new Promise<number>((res) => {
+          resolveMux = res;
+        });
+      }
+      return Promise.resolve(undefined);
     });
 
     const useTestStore = create<DownloadDataSlice & { pendingMuxes: PendingMux[] }>()((set, get, api) => ({
@@ -2327,15 +2328,14 @@ describe('FFmpeg muxing with Unicode filenames and silenced stderr', () => {
       useTestStore.getState().fetchDownloads(),
       useTestStore.getState().fetchDownloads(),
     ]);
+    await new Promise(r => setTimeout(r, 10));
 
-    expect(sidecarSpy).toHaveBeenCalledTimes(1);
-    expect(capturedCommands).toHaveLength(1);
-    expect(capturedCommands[0].spawn).toHaveBeenCalledTimes(1);
+    expect(muxInvokeCount).toBe(1);
     expect(useTestStore.getState().pendingMuxes[0]?.status).toBe('muxing');
     expect(useTestStore.getState().active.some(a => a.gid === 'vid-concurrent' && a.status === 'muxing')).toBe(true);
     expect(useTestStore.getState().completed.some(c => c.gid === 'vid-concurrent')).toBe(false);
 
-    capturedCommands[0].emit('close', { code: 0 });
+    resolveMux(0);
     await new Promise(r => setTimeout(r, 20));
 
     expect(useTestStore.getState().pendingMuxes).toHaveLength(0);
@@ -2344,60 +2344,59 @@ describe('FFmpeg muxing with Unicode filenames and silenced stderr', () => {
     expect(completed.find(c => c.gid === 'vid-concurrent')?.files[0].path).toBe('/downloads/concurrent.mp4');
   });
 
-  it('falls back once to system-ffmpeg when Command.sidecar throws synchronously and does not retry twice on fallback failure', async () => {
+  it('cleans up listener and pendingMuxes when ffmpeg_mux IPC rejects', async () => {
     const videoTask: Aria2Download = {
-      gid: 'vid-sync-throw',
+      gid: 'vid-ipc-reject',
       status: 'complete',
       totalLength: '4000',
       completedLength: '4000',
       downloadSpeed: '0',
       dir: '/downloads',
-      files: [{ path: '/downloads/sync-throw.video.mp4', length: '4000', completedLength: '4000', uris: [] }],
+      files: [{ path: '/downloads/ipc-reject.video.mp4', length: '4000', completedLength: '4000', uris: [] }],
     };
     const audioTask: Aria2Download = {
-      gid: 'aud-sync-throw',
+      gid: 'aud-ipc-reject',
       status: 'complete',
       totalLength: '1000',
       completedLength: '1000',
       downloadSpeed: '0',
       dir: '/downloads',
-      files: [{ path: '/downloads/sync-throw.audio.m4a', length: '1000', completedLength: '1000', uris: [] }],
+      files: [{ path: '/downloads/ipc-reject.audio.m4a', length: '1000', completedLength: '1000', uris: [] }],
     };
 
     vi.spyOn(aria2Client, 'tellStopped').mockResolvedValue([videoTask, audioTask]);
 
     const metaStore = await getMetaStore();
-    await metaStore.set('vid-sync-throw', {
+    await metaStore.set('vid-ipc-reject', {
       status: 'complete',
       totalLength: '4000',
       completedLength: '4000',
-      path: '/downloads/sync-throw.video.mp4',
+      path: '/downloads/ipc-reject.video.mp4',
       dir: '/downloads',
-      companionAudioGid: 'aud-sync-throw',
-      muxFinalFilename: 'sync-throw.mp4',
+      companionAudioGid: 'aud-ipc-reject',
+      muxFinalFilename: 'ipc-reject.mp4',
       addedAt: Date.now(),
     });
-    await metaStore.set('aud-sync-throw', {
+    await metaStore.set('aud-ipc-reject', {
       status: 'complete',
       totalLength: '1000',
       completedLength: '1000',
-      path: '/downloads/sync-throw.audio.m4a',
+      path: '/downloads/ipc-reject.audio.m4a',
       dir: '/downloads',
-      companionVideoGid: 'vid-sync-throw',
+      companionVideoGid: 'vid-ipc-reject',
       isCompanionAudio: true,
-      muxFinalFilename: 'sync-throw.mp4',
+      muxFinalFilename: 'ipc-reject.mp4',
       addedAt: Date.now(),
     });
     await metaStore.save();
 
-    vi.spyOn(Command, 'sidecar').mockImplementation(() => {
-      throw new Error('sidecar not configured');
-    });
-
-    const createSpy = vi.spyOn(Command, 'create').mockImplementation((prog, args) => {
-      const cmd = new MockCommand(prog, args as string[]);
-      cmd.spawn = vi.fn().mockRejectedValue(new Error('system ffmpeg missing'));
-      return cmd as unknown as Command<string>;
+    const unlistenSpy = vi.fn();
+    vi.mocked(listen).mockResolvedValue(unlistenSpy);
+    vi.mocked(invoke).mockImplementation(async (cmd) => {
+      if (cmd === 'ffmpeg_mux') {
+        throw new Error('ffmpeg sidecar unavailable');
+      }
+      return undefined;
     });
 
     const useTestStore = create<DownloadDataSlice & { pendingMuxes: PendingMux[] }>()((set, get, api) => ({
@@ -2408,38 +2407,32 @@ describe('FFmpeg muxing with Unicode filenames and silenced stderr', () => {
     await useTestStore.getState().fetchDownloads();
     await new Promise(r => setTimeout(r, 20));
 
-    expect(createSpy).toHaveBeenCalledTimes(1);
-    expect(createSpy).toHaveBeenCalledWith('system-ffmpeg', expect.any(Array));
+    expect(unlistenSpy).toHaveBeenCalledTimes(1);
     expect(useTestStore.getState().pendingMuxes).toHaveLength(0);
   });
 
-  it('grants shell:allow-spawn capability for bin/pdm-ffmpeg and system-ffmpeg in Tauri capabilities', () => {
+  it('ensures src-tauri/capabilities/default.json has zero shell:allow-execute or shell:allow-spawn wildcards (args: true)', () => {
     const capPath = path.resolve(process.cwd(), 'src-tauri/capabilities/default.json');
     const raw = fs.readFileSync(capPath, 'utf-8');
     const capabilities = JSON.parse(raw) as {
       permissions: Array<string | { identifier: string; allow?: Array<Record<string, unknown>> }>;
     };
 
-    const spawnPerm = capabilities.permissions.find(
-      (p): p is { identifier: string; allow?: Array<Record<string, unknown>> } =>
-        typeof p === 'object' && p !== null && p.identifier === 'shell:allow-spawn'
-    );
+    const shellWildcardPerms = capabilities.permissions.filter((p) => {
+      if (typeof p === 'string') {
+        return p === 'shell:allow-execute' || p === 'shell:allow-spawn';
+      }
+      if (
+        typeof p === 'object' &&
+        p !== null &&
+        (p.identifier === 'shell:allow-execute' || p.identifier === 'shell:allow-spawn')
+      ) {
+        return !p.allow || p.allow.some((entry) => entry.args === true);
+      }
+      return false;
+    });
 
-    expect(spawnPerm).toBeDefined();
-    expect(spawnPerm?.allow).toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({
-          name: 'bin/pdm-ffmpeg',
-          sidecar: true,
-          args: true,
-        }),
-        expect.objectContaining({
-          name: 'system-ffmpeg',
-          cmd: 'ffmpeg',
-          args: true,
-        }),
-      ])
-    );
+    expect(shellWildcardPerms).toEqual([]);
   });
 });
 
@@ -2837,6 +2830,7 @@ describe('multi-audio stream muxing, language metadata, and lifecycle', () => {
     vi.restoreAllMocks();
     _resetMetaStoreForTesting();
     vi.mocked(invoke).mockResolvedValue(undefined);
+    vi.mocked(listen).mockResolvedValue(vi.fn());
     vi.mocked(isPermissionGranted).mockResolvedValue(true);
     vi.mocked(sendNotification).mockClear();
     vi.spyOn(aria2Client, 'remove').mockResolvedValue('OK');
@@ -2850,21 +2844,6 @@ describe('multi-audio stream muxing, language metadata, and lifecycle', () => {
   afterEach(() => {
     (globalThis as unknown as { window?: unknown }).window = originalWindow;
   });
-
-  class MockCommand extends EventEmitter {
-    stdout = new EventEmitter();
-    stderr = new EventEmitter();
-    program: string;
-    args: string[];
-
-    constructor(program: string, args: string[]) {
-      super();
-      this.program = program;
-      this.args = args;
-    }
-
-    spawn = vi.fn().mockResolvedValue({ pid: 4321 });
-  }
 
   it('buildMuxFfmpegArgs preserves legacy args for untagged single-audio and adds ISO-639-2/T metadata for regional/multi-audio', () => {
     // 1. Legacy untagged single-audio
@@ -3110,10 +3089,16 @@ describe('multi-audio stream muxing, language metadata, and lifecycle', () => {
       },
     ]);
 
-    let capturedCmd: MockCommand | null = null;
-    vi.spyOn(Command, 'sidecar').mockImplementation((prog, args) => {
-      capturedCmd = new MockCommand(prog, args as string[]);
-      return capturedCmd as unknown as Command<string>;
+    let resolveMux!: (code: number) => void;
+    let capturedMuxArgs: Record<string, unknown> | null = null;
+    vi.mocked(invoke).mockImplementation((cmd, args) => {
+      if (cmd === 'ffmpeg_mux') {
+        capturedMuxArgs = args as Record<string, unknown>;
+        return new Promise<number>((res) => {
+          resolveMux = res;
+        });
+      }
+      return Promise.resolve(undefined);
     });
 
     const useTestStore = create<DownloadDataSlice & { pendingMuxes: PendingMux[] }>()((set, get, api) => ({
@@ -3122,25 +3107,18 @@ describe('multi-audio stream muxing, language metadata, and lifecycle', () => {
     }));
 
     await useTestStore.getState().fetchDownloads();
+    await new Promise(r => setTimeout(r, 10));
 
-    expect(capturedCmd).not.toBeNull();
-    expect(capturedCmd!.args).toEqual([
-      '-nostdin', '-nostats', '-loglevel', 'error', '-y', '-progress', 'pipe:1',
-      '-i', '/downloads/Dual.video.mp4',
-      '-i', '/downloads/Dual.audio.0.hin.m4a',
-      '-i', '/downloads/Dual.audio.1.eng.m4a',
-      '-map', '0:v:0',
-      '-map', '1:a:0',
-      '-map', '2:a:0',
-      '-c:v', 'copy', '-c:a', 'copy',
-      '-disposition:a:0', 'default',
-      '-metadata:s:a:0', 'language=hin',
-      '-metadata:s:a:0', 'title=Hindi',
-      '-disposition:a:1', '0',
-      '-metadata:s:a:1', 'language=eng',
-      '-metadata:s:a:1', 'title=English',
-      '/downloads/Dual.mp4',
-    ]);
+    expect(capturedMuxArgs).not.toBeNull();
+    expect(capturedMuxArgs).toEqual({
+      taskId: expect.any(String),
+      vPath: '/downloads/Dual.video.mp4',
+      audioInputs: [
+        { path: '/downloads/Dual.audio.0.hin.m4a', language: 'hin', label: 'Hindi', isDefault: true },
+        { path: '/downloads/Dual.audio.1.eng.m4a', language: 'eng', label: 'English', isDefault: false },
+      ],
+      finalPath: '/downloads/Dual.mp4',
+    });
 
     // While muxing, video is in active with combined totalLength (4000 + 1000 + 1000 = 6000) and audio tracks hidden
     const active = useTestStore.getState().active;
@@ -3149,7 +3127,7 @@ describe('multi-audio stream muxing, language metadata, and lifecycle', () => {
     expect(active[0].totalLength).toBe('6000');
 
     // Complete FFmpeg mux
-    capturedCmd!.emit('close', { code: 0 });
+    resolveMux(0);
     await new Promise(r => setTimeout(r, 20));
 
     expect(useTestStore.getState().pendingMuxes).toHaveLength(0);
@@ -3594,5 +3572,357 @@ describe('multi-audio stream muxing, language metadata, and lifecycle', () => {
 
     await useTestStore.getState().pauseDownload('vid-race');
     expect(warnSpy).toHaveBeenCalledWith('Failed to pause companion audio download', expect.any(Error));
+  });
+});
+
+describe('Phase 2 security, concurrency, and lifecycle hardening', () => {
+  const originalWindow = globalThis.window;
+
+  beforeEach(() => {
+    vi.restoreAllMocks();
+    _resetMetaStoreForTesting();
+    vi.mocked(invoke).mockResolvedValue(undefined);
+    vi.mocked(listen).mockResolvedValue(vi.fn());
+    vi.spyOn(aria2Client, 'remove').mockResolvedValue('OK');
+    vi.spyOn(aria2Client, 'removeDownloadResult').mockResolvedValue('OK');
+    vi.spyOn(aria2Client, 'tellActive').mockResolvedValue([]);
+    vi.spyOn(aria2Client, 'tellWaiting').mockResolvedValue([]);
+    vi.spyOn(aria2Client, 'tellStopped').mockResolvedValue([]);
+    vi.spyOn(aria2Client, 'getGlobalStat').mockResolvedValue({
+      downloadSpeed: '0',
+      numActive: '0',
+      numWaiting: '0',
+      numStopped: '0',
+    });
+  });
+
+  afterEach(() => {
+    (globalThis as unknown as { window?: unknown }).window = originalWindow;
+  });
+
+  it('removes pendingMuxes by composite identity even after immutable updates in cancelDownload and deleteDownload', async () => {
+    const originalMux: PendingMux = {
+      videoGid: 'vid-imm-1',
+      audioGid: 'aud-imm-1',
+      finalFilename: 'Imm.mp4',
+      status: 'waiting',
+    };
+
+    const useTestStore = create<DownloadDataSlice & { pendingMuxes: PendingMux[] }>()((set, get, api) => ({
+      ...createDownloadSlice(set, get as () => DownloadState, api as unknown as StoreApi<DownloadState>),
+      pendingMuxes: [originalMux],
+      active: [
+        {
+          gid: 'vid-imm-1',
+          status: 'active',
+          totalLength: '1000',
+          completedLength: '200',
+          downloadSpeed: '0',
+          dir: '/downloads',
+          files: [{ path: '/downloads/Imm.video.mp4', length: '1000', completedLength: '200', uris: [] }],
+        },
+      ],
+    }));
+
+    // Replace the pendingMux entry with an immutable clone while cancelDownload runs
+    vi.spyOn(aria2Client, 'remove').mockImplementationOnce(async () => {
+      useTestStore.setState({
+        pendingMuxes: [{ ...originalMux, status: 'muxing', progress: 42 }],
+      });
+      return 'OK';
+    });
+
+    await useTestStore.getState().cancelDownload('vid-imm-1');
+    expect(useTestStore.getState().pendingMuxes).toHaveLength(0);
+
+    // Same test for deleteDownload
+    const originalMux2: PendingMux = {
+      videoGid: 'vid-imm-2',
+      audioGid: 'aud-imm-2',
+      finalFilename: 'Imm2.mp4',
+      status: 'waiting',
+    };
+    useTestStore.setState({
+      pendingMuxes: [originalMux2],
+      active: [
+        {
+          gid: 'vid-imm-2',
+          status: 'active',
+          totalLength: '1000',
+          completedLength: '200',
+          downloadSpeed: '0',
+          dir: '/downloads',
+          files: [{ path: '/downloads/Imm2.video.mp4', length: '1000', completedLength: '200', uris: [] }],
+        },
+      ],
+    });
+    vi.spyOn(aria2Client, 'remove').mockImplementationOnce(async () => {
+      useTestStore.setState({
+        pendingMuxes: [{ ...originalMux2, status: 'muxing', progress: 77 }],
+      });
+      return 'OK';
+    });
+
+    await useTestStore.getState().deleteDownload('vid-imm-2', false);
+    expect(useTestStore.getState().pendingMuxes).toHaveLength(0);
+  });
+
+  it('coalesces concurrent fetchDownloads calls and does not resurrect deleted downloads or clobber metadata', async () => {
+    const metaStore = await getMetaStore();
+    await metaStore.set('gid-del', {
+      status: 'complete',
+      totalLength: '1000',
+      completedLength: '1000',
+      title: 'deleted.zip',
+      path: '/downloads/deleted.zip',
+      dir: '/downloads',
+      addedAt: 1000,
+    });
+    await metaStore.save();
+
+    let snapshotCall = 0;
+    let resolveFirstSnapshot!: () => void;
+    const firstSnapshotGate = new Promise<void>((res) => {
+      resolveFirstSnapshot = res;
+    });
+
+    vi.spyOn(aria2Client, 'fetchStatusSnapshot').mockImplementation(async () => {
+      snapshotCall++;
+      if (snapshotCall === 1) {
+        await firstSnapshotGate;
+      }
+      return { active: [], waiting: [], stopped: [], stats: { downloadSpeed: '0', numActive: '0', numWaiting: '0', numStopped: '0' } };
+    });
+
+    const useTestStore = create<DownloadDataSlice>()((set, get, api) =>
+      createDownloadSlice(set, get as () => DownloadState, api as unknown as StoreApi<DownloadState>)
+    );
+
+    const firstFetch = useTestStore.getState().fetchDownloads();
+    // While first fetch is in-flight, delete gid-del and queue a metadata entry for another download
+    const deletePromise = useTestStore.getState().deleteDownload('gid-del', false);
+    useTestStore.setState((s) => ({
+      downloadMetadata: {
+        ...s.downloadMetadata,
+        'gid-added-concurrently': { title: 'fresh.bin', sourceUrl: 'https://example.com/fresh' },
+      },
+    }));
+
+    resolveFirstSnapshot();
+    await Promise.all([firstFetch, deletePromise]);
+
+    expect(snapshotCall).toBe(2);
+    expect(useTestStore.getState().completed.some(d => d.gid === 'gid-del')).toBe(false);
+    expect(useTestStore.getState().downloadMetadata['gid-del']).toBeUndefined();
+    expect(useTestStore.getState().downloadMetadata['gid-added-concurrently']).toEqual({
+      title: 'fresh.bin',
+      sourceUrl: 'https://example.com/fresh',
+    });
+  });
+
+  it('never probes hardcoded /mnt/WDC240/ path during fetchDownloads', async () => {
+    const metaStore = await getMetaStore();
+    await metaStore.set('gid-no-wdc', {
+      status: 'complete',
+      totalLength: '5000',
+      completedLength: '5000',
+      title: 'movie.mkv',
+      dir: '/downloads',
+      addedAt: Date.now(),
+    });
+    await metaStore.save();
+
+    (globalThis as unknown as { window: unknown }).window = { __TAURI_INTERNALS__: {} };
+    const checkedPaths: string[] = [];
+    vi.mocked(invoke).mockImplementation(async (cmd, args) => {
+      if (cmd === 'check_downloaded_file_exists') {
+        checkedPaths.push((args as { path: string }).path);
+        return false;
+      }
+      return undefined;
+    });
+
+    const useTestStore = create<DownloadDataSlice>()((set, get, api) =>
+      createDownloadSlice(set, get as () => DownloadState, api as unknown as StoreApi<DownloadState>)
+    );
+
+    await useTestStore.getState().fetchDownloads();
+    expect(checkedPaths.some(p => p.includes('/mnt/WDC240'))).toBe(false);
+  });
+
+  it('bounds reboundProxyGids to MAX_REBOUND_PROXY_GIDS (500) and prunes on cancel/delete/clearCompleted', async () => {
+    clearReboundProxyGids();
+    for (let i = 0; i < MAX_REBOUND_PROXY_GIDS + 25; i++) {
+      recordReboundProxyGid(`gid-${i}`);
+    }
+    expect(getReboundProxyGidCount()).toBe(MAX_REBOUND_PROXY_GIDS);
+    expect(hasReboundProxyGid('gid-0')).toBe(false);
+    expect(hasReboundProxyGid(`gid-${MAX_REBOUND_PROXY_GIDS + 24}`)).toBe(true);
+
+    const useTestStore = create<DownloadDataSlice>()((set, get, api) => ({
+      ...createDownloadSlice(set, get as () => DownloadState, api as unknown as StoreApi<DownloadState>),
+      completed: [
+        {
+          gid: `gid-${MAX_REBOUND_PROXY_GIDS + 24}`,
+          status: 'complete',
+          totalLength: '100',
+          completedLength: '100',
+          downloadSpeed: '0',
+          dir: '/downloads',
+          files: [],
+        },
+      ],
+    }));
+
+    vi.spyOn(aria2Client, 'purgeDownloadResult').mockResolvedValue('OK');
+    await useTestStore.getState().clearCompletedDownloads();
+    expect(hasReboundProxyGid(`gid-${MAX_REBOUND_PROXY_GIDS + 24}`)).toBe(false);
+
+    recordReboundProxyGid('gid-cancel-prune');
+    await useTestStore.getState().cancelDownload('gid-cancel-prune');
+    expect(hasReboundProxyGid('gid-cancel-prune')).toBe(false);
+
+    recordReboundProxyGid('gid-delete-prune');
+    await useTestStore.getState().deleteDownload('gid-delete-prune', false);
+    expect(hasReboundProxyGid('gid-delete-prune')).toBe(false);
+  });
+
+  it('rejects non-HTTP(S) URLs, sanitizes headers, and rolls back video + prior audio GIDs if a track addUri fails', async () => {
+    const useTestStore = create<DownloadDataSlice>()((set, get, api) =>
+      createDownloadSlice(set, get as () => DownloadState, api as unknown as StoreApi<DownloadState>)
+    );
+
+    await expect(
+      useTestStore.getState().addDownload('javascript:alert(1)', [], '/downloads', 'bad.mp4')
+    ).rejects.toThrow(/HTTP\/HTTPS/i);
+
+    let addCount = 0;
+    vi.spyOn(aria2Client, 'addUri').mockImplementation(async (_uris, options) => {
+      addCount++;
+      if (addCount === 1) {
+        const hdrs = (options as { header?: string[] }).header || [];
+        expect(hdrs).toEqual(['User-Agent: CleanAgent']);
+        return 'vid-rollback';
+      }
+      if (addCount === 2) return 'aud-rollback-0';
+      throw new Error('RPC failure on track 2');
+    });
+
+    const removeSpy = vi.spyOn(aria2Client, 'remove').mockResolvedValue('OK');
+    const removeResultSpy = vi.spyOn(aria2Client, 'removeDownloadResult').mockResolvedValue('OK');
+
+    await expect(
+      useTestStore.getState().addDownload(
+        'https://cdn.example.com/v.mp4',
+        ['User-Agent: CleanAgent\r\n', 'Host: evil.com', 'Connection: close'],
+        '/downloads',
+        'Film.mp4',
+        undefined,
+        undefined,
+        'https://example.com/watch',
+        1000,
+        [
+          { url: 'https://cdn.example.com/a0.m4a', language: 'eng', label: 'English', isDefault: true },
+          { url: 'https://cdn.example.com/a1.m4a', language: 'hin', label: 'Hindi', isDefault: false },
+        ]
+      )
+    ).rejects.toThrow('RPC failure on track 2');
+
+    expect(removeSpy).toHaveBeenCalledWith('vid-rollback');
+    expect(removeSpy).toHaveBeenCalledWith('aud-rollback-0');
+    expect(removeResultSpy).toHaveBeenCalledWith('vid-rollback');
+    expect(removeResultSpy).toHaveBeenCalledWith('aud-rollback-0');
+  });
+
+  it('does not delete unrelated .video.* or .audio.* sibling files when deleting a non-muxed download', async () => {
+    const useTestStore = create<DownloadDataSlice>()((set, get, api) => ({
+      ...createDownloadSlice(set, get as () => DownloadState, api as unknown as StoreApi<DownloadState>),
+      completed: [
+        {
+          gid: 'plain-mp4',
+          status: 'complete',
+          totalLength: '5000',
+          completedLength: '5000',
+          downloadSpeed: '0',
+          dir: '/downloads',
+          files: [{ path: '/downloads/Movie.mp4', length: '5000', completedLength: '5000', uris: [] }],
+        },
+      ],
+    }));
+
+    await useTestStore.getState().deleteDownload('plain-mp4', true);
+
+    const deletedPaths = vi.mocked(invoke).mock.calls
+      .filter(c => c[0] === 'delete_downloaded_file')
+      .map(c => (c[1] as { path: string }).path);
+
+    expect(deletedPaths).toContain('/downloads/Movie.mp4');
+    expect(deletedPaths).toContain('/downloads/Movie.mp4.aria2');
+    expect(deletedPaths).not.toContain('/downloads/Movie.video.mp4');
+    expect(deletedPaths).not.toContain('/downloads/Movie.audio.m4a');
+  });
+
+  it('reserves filenames across concurrent addDownload calls in Tauri mode to prevent output collisions', async () => {
+    await getMetaStore();
+    (globalThis as unknown as { window: unknown }).window = { __TAURI_INTERNALS__: {} };
+
+    vi.mocked(invoke).mockImplementation(async (cmd) => {
+      if (cmd === 'check_downloaded_file_exists') return false;
+      return undefined;
+    });
+
+    const outNames: string[] = [];
+    let addSeq = 0;
+    vi.spyOn(aria2Client, 'addUri').mockImplementation(async (_uris, options) => {
+      addSeq++;
+      outNames.push((options as { out?: string }).out || '');
+      return `gid-conc-${addSeq}`;
+    });
+
+    const useTestStore = create<DownloadDataSlice>()((set, get, api) =>
+      createDownloadSlice(set, get as () => DownloadState, api as unknown as StoreApi<DownloadState>)
+    );
+
+    await Promise.all([
+      useTestStore.getState().addDownload('https://example.com/file.zip', [], '/downloads', 'file.zip'),
+      useTestStore.getState().addDownload('https://example.com/file.zip', [], '/downloads', 'file.zip'),
+    ]);
+
+    expect(outNames.sort()).toEqual(['file (1).zip', 'file.zip']);
+  });
+
+  it('persists dir in metaStore on addDownload for both single and multi-track downloads', async () => {
+    const metaStore = await getMetaStore();
+    let seq = 0;
+    vi.spyOn(aria2Client, 'addUri').mockImplementation(async () => `gid-dir-${++seq}`);
+
+    const useTestStore = create<DownloadDataSlice>()((set, get, api) =>
+      createDownloadSlice(set, get as () => DownloadState, api as unknown as StoreApi<DownloadState>)
+    );
+
+    await useTestStore.getState().addDownload(
+      'https://cdn.example.com/custom.zip',
+      [],
+      '/mnt/ExternalDrive/CustomDownloads',
+      'custom.zip'
+    );
+
+    const singleMeta = await metaStore.get<CachedMeta>('gid-dir-1');
+    expect(singleMeta?.dir).toBe('/mnt/ExternalDrive/CustomDownloads');
+
+    await useTestStore.getState().addDownload(
+      'https://cdn.example.com/video.mp4',
+      [],
+      '/mnt/ExternalDrive/Videos',
+      'CustomVideo.mp4',
+      'https://cdn.example.com/audio.m4a',
+      undefined,
+      'https://www.youtube.com/watch?v=customdir'
+    );
+
+    const vidMeta = await metaStore.get<CachedMeta>('gid-dir-2');
+    const audMeta = await metaStore.get<CachedMeta>('gid-dir-3');
+    expect(vidMeta?.dir).toBe('/mnt/ExternalDrive/Videos');
+    expect(audMeta?.dir).toBe('/mnt/ExternalDrive/Videos');
   });
 });

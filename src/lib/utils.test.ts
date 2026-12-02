@@ -1,5 +1,20 @@
 import { describe, it, expect } from 'vitest';
-import { getFileCategory, validateChecksum, formatChecksum, formatSpeed, decodeFilename, parseContentDispositionFilename, formatDriveSpace, resolveSafeDriveDownloadPath, DetectedChecksum } from './utils';
+import {
+  getFileCategory,
+  validateChecksum,
+  formatChecksum,
+  formatSpeed,
+  decodeFilename,
+  parseContentDispositionFilename,
+  formatDriveSpace,
+  resolveSafeDriveDownloadPath,
+  isSafeHttpUrl,
+  isPublicHttpUrl,
+  isYouTubePageUrl,
+  sanitizeHeaderLines,
+  sanitizeHeaderRecord,
+  DetectedChecksum,
+} from './utils';
 
 describe('getFileCategory', () => {
   it('correctly categorizes software files', () => {
@@ -223,5 +238,110 @@ describe('resolveSafeDriveDownloadPath', () => {
     expect(resolveSafeDriveDownloadPath('/')).toBe('');
   });
 });
+
+describe('decodeFilename CLI/protocol hardening', () => {
+  it('strips ASCII control chars and leading dashes or colons repeatedly', () => {
+    expect(decodeFilename('--flag.mp4')).toBe('flag.mp4');
+    expect(decodeFilename('  -:-:concat:test.mp4')).toBe('concat:test.mp4');
+    expect(decodeFilename(':leading-colon.mkv')).toBe('leading-colon.mkv');
+    expect(decodeFilename('\x00\x1f--hidden\x7f.mp4')).toBe('hidden.mp4');
+    expect(decodeFilename('---:::...')).toBe('Unknown');
+    expect(decodeFilename('..%2F..%2F--override.mp4')).toBe('override.mp4');
+  });
+});
+
+describe('isSafeHttpUrl', () => {
+  it('permits http and https URLs and rejects unsafe schemes', () => {
+    expect(isSafeHttpUrl('  https://example.com/file.zip  ')).toBe(true);
+    expect(isSafeHttpUrl('http://cdn.example.com:8080/a.bin')).toBe(true);
+    expect(isSafeHttpUrl('javascript:alert(1)')).toBe(false);
+    expect(isSafeHttpUrl('data:text/html,<script>alert(1)</script>')).toBe(false);
+    expect(isSafeHttpUrl('file:///etc/passwd')).toBe(false);
+    expect(isSafeHttpUrl('ftp://example.com/file.zip')).toBe(false);
+    expect(isSafeHttpUrl('http_evil://example.com')).toBe(false);
+    expect(isSafeHttpUrl('')).toBe(false);
+  });
+});
+
+describe('isPublicHttpUrl', () => {
+  it('allows public domains and public IP addresses', () => {
+    expect(isPublicHttpUrl('https://example.com/archive.tar.gz')).toBe(true);
+    expect(isPublicHttpUrl('https://8.8.8.8/dns')).toBe(true);
+    expect(isPublicHttpUrl('https://[2606:4700:4700::1111]/')).toBe(true);
+  });
+
+  it('blocks loopback, link-local, RFC1918 private, ULA, and IPv4-mapped IPv6 hosts', () => {
+    expect(isPublicHttpUrl('http://localhost:6800/jsonrpc')).toBe(false);
+    expect(isPublicHttpUrl('http://sub.localhost/test')).toBe(false);
+    expect(isPublicHttpUrl('http://127.0.0.1/test')).toBe(false);
+    expect(isPublicHttpUrl('http://127.255.0.1/test')).toBe(false);
+    expect(isPublicHttpUrl('http://0.0.0.0/test')).toBe(false);
+    expect(isPublicHttpUrl('http://[::1]/test')).toBe(false);
+    expect(isPublicHttpUrl('http://169.254.169.254/latest/meta-data/')).toBe(false);
+    expect(isPublicHttpUrl('http://[fe80::1]/test')).toBe(false);
+    expect(isPublicHttpUrl('http://10.0.0.1/internal')).toBe(false);
+    expect(isPublicHttpUrl('http://172.16.0.5/internal')).toBe(false);
+    expect(isPublicHttpUrl('http://172.31.255.255/internal')).toBe(false);
+    expect(isPublicHttpUrl('http://192.168.1.1/router')).toBe(false);
+    expect(isPublicHttpUrl('http://[fc00::1]/ula')).toBe(false);
+    expect(isPublicHttpUrl('http://[fd12:3456:789a::1]/ula')).toBe(false);
+    expect(isPublicHttpUrl('http://[::ffff:127.0.0.1]/mapped')).toBe(false);
+    expect(isPublicHttpUrl('http://[::ffff:10.0.0.1]/mapped')).toBe(false);
+    expect(isPublicHttpUrl('http://[::ffff:169.254.169.254]/mapped')).toBe(false);
+    expect(isPublicHttpUrl('javascript:alert(1)')).toBe(false);
+  });
+});
+
+describe('isYouTubePageUrl', () => {
+  it('matches youtube.com, subdomains, and youtu.be while rejecting lookalikes', () => {
+    expect(isYouTubePageUrl('https://www.youtube.com/watch?v=123')).toBe(true);
+    expect(isYouTubePageUrl('https://youtube.com/shorts/abc')).toBe(true);
+    expect(isYouTubePageUrl('https://music.youtube.com/watch?v=123')).toBe(true);
+    expect(isYouTubePageUrl('https://youtu.be/123')).toBe(true);
+    expect(isYouTubePageUrl('https://evil.com/?next=youtube.com')).toBe(false);
+    expect(isYouTubePageUrl('https://notyoutube.com/watch?v=123')).toBe(false);
+    expect(isYouTubePageUrl('javascript://youtube.com/%0aalert(1)')).toBe(false);
+  });
+});
+
+describe('sanitizeHeaderLines and sanitizeHeaderRecord', () => {
+  it('strips CR/LF/NUL, drops blank keys/values, and blocks spoofing headers', () => {
+    expect(
+      sanitizeHeaderLines([
+        'User-Agent: Mozilla/5.0\r\n',
+        'Cookie: session=abc\0',
+        'Host: evil.com',
+        'Connection: keep-alive',
+        'Transfer-Encoding: chunked',
+        'Content-Length: 999',
+        '   : empty-key',
+        'X-Empty:   ',
+        'Invalid Header Name: value',
+        'Referer: https://example.com',
+      ])
+    ).toEqual([
+      'User-Agent: Mozilla/5.0',
+      'Cookie: session=abc',
+      'Referer: https://example.com',
+    ]);
+
+    expect(
+      sanitizeHeaderRecord({
+        'User-Agent': 'yt-dlp\r\n',
+        Accept: '*/*',
+        Host: 'attacker.internal',
+        'Content-Length': '42',
+        EmptyVal: '   ',
+        BadType: 123,
+        'Bad\nKey': 'val',
+      })
+    ).toEqual({
+      'User-Agent': 'yt-dlp',
+      Accept: '*/*',
+      BadKey: 'val',
+    });
+  });
+});
+
 
 

@@ -8,7 +8,7 @@ export interface MuxSlice {
   removePendingMux: (mux: PendingMux) => void;
 }
 
-function isSamePendingMux(a: PendingMux, b: PendingMux): boolean {
+export function isSamePendingMux(a: PendingMux, b: PendingMux): boolean {
   if (a.videoGid !== b.videoGid) {
     return false;
   }

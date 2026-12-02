@@ -44,6 +44,7 @@ export interface PendingMux {
 export interface DownloadMetadata {
   sourceUrl?: string;
   title?: string;
+  downloadUrl?: string;
 }
 
 export type SettingsState = SettingsSlice;

@@ -87,8 +87,8 @@ const CANONICAL_BASE_OVERRIDES: Record<string, string> = {
 const ISO_639_2T_TO_BASE: Record<string, string> = (() => {
   const map: Record<string, string> = {};
   for (const [iso1, iso2t] of Object.entries(ISO_639_1_TO_2T)) {
-    if (iso1 in CANONICAL_BASE_OVERRIDES) continue;
-    if (!map[iso2t]) {
+    if (Object.hasOwn(CANONICAL_BASE_OVERRIDES, iso1)) continue;
+    if (!Object.hasOwn(map, iso2t)) {
       map[iso2t] = iso1;
     }
   }
@@ -193,16 +193,16 @@ export function normalizeLanguageBase(rawLang?: string): string {
     return 'und';
   }
 
-  if (subtag in CANONICAL_BASE_OVERRIDES) {
+  if (Object.hasOwn(CANONICAL_BASE_OVERRIDES, subtag)) {
     return CANONICAL_BASE_OVERRIDES[subtag];
   }
 
-  if (subtag in ISO_639_1_TO_2T) {
+  if (Object.hasOwn(ISO_639_1_TO_2T, subtag)) {
     return subtag;
   }
 
-  const mapped2t = ISO_639_2B_TO_2T[subtag] || subtag;
-  if (mapped2t in ISO_639_2T_TO_BASE) {
+  const mapped2t = Object.hasOwn(ISO_639_2B_TO_2T, subtag) ? ISO_639_2B_TO_2T[subtag] : subtag;
+  if (Object.hasOwn(ISO_639_2T_TO_BASE, mapped2t)) {
     return ISO_639_2T_TO_BASE[mapped2t];
   }
 
@@ -223,11 +223,11 @@ export function toIso639_2(rawLang?: string): string {
     return 'und';
   }
 
-  if (base in ISO_639_1_TO_2T) {
+  if (Object.hasOwn(ISO_639_1_TO_2T, base)) {
     return ISO_639_1_TO_2T[base];
   }
 
-  if (base in ISO_639_2B_TO_2T) {
+  if (Object.hasOwn(ISO_639_2B_TO_2T, base)) {
     return ISO_639_2B_TO_2T[base];
   }
 
@@ -258,7 +258,7 @@ function cleanFallbackNote(fallbackNote?: string): string {
 export function getLanguageLabel(rawLang?: string, fallbackNote?: string): string {
   const base = normalizeLanguageBase(rawLang);
   if (base !== 'und') {
-    if (base in LANGUAGE_LABELS) {
+    if (Object.hasOwn(LANGUAGE_LABELS, base)) {
       return LANGUAGE_LABELS[base];
     }
 

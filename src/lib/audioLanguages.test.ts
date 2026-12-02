@@ -94,5 +94,16 @@ describe('audioLanguages', () => {
       expect(getLanguageLabel(undefined, 'Director Commentary (128k opus)')).toBe('Director Commentary');
       expect(getLanguageLabel(undefined, undefined)).toBe('Default Audio');
     });
+
+    it('does not collide with Object.prototype properties such as constructor, __proto__, toString, or valueOf', () => {
+      const protoInputs = ['constructor', 'constructor-US', '__proto__', 'toString', 'valueOf'];
+      for (const input of protoInputs) {
+        expect(normalizeLanguageBase(input)).toBe('und');
+        expect(toIso639_2(input)).toBe('und');
+        const label = getLanguageLabel(input);
+        expect(typeof label).toBe('string');
+        expect(label).toBe('Default Audio');
+      }
+    });
   });
 });

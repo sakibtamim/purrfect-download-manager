@@ -1,5 +1,7 @@
-import { Command } from '@tauri-apps/plugin-shell';
+import { invoke } from '@tauri-apps/api/core';
+import { listen } from '@tauri-apps/api/event';
 import { getLanguageLabel, normalizeLanguageBase, toIso639_2 } from './audioLanguages';
+import { decodeFilename, isSafeHttpUrl, sanitizeHeaderRecord } from './utils';
 
 export interface YtDlpAudioTrack {
   format_id: string;
@@ -63,7 +65,7 @@ export interface RawFormat {
 export const isDirectHttp = (f: RawFormat): boolean => {
   const proto = f.protocol || '';
   const u = f.url || '';
-  return !proto.includes('m3u8') && !u.includes('.m3u8') && !u.includes('/hls_playlist/');
+  return Boolean(u) && isSafeHttpUrl(u) && !proto.includes('m3u8') && !u.includes('.m3u8') && !u.includes('/hls_playlist/');
 };
 
 const isDubbedAudioFormat = (f: RawFormat): boolean => {
@@ -178,10 +180,26 @@ export function groupAudioTracksByLanguage(formats: RawFormat[]): YtDlpAudioTrac
 }
 
 export function isNodeAvailable(): boolean {
-  if (typeof process !== 'undefined' && process.versions?.node) {
-    return true;
+  return typeof process !== 'undefined' && Boolean(process.versions?.node);
+}
+
+function assertTauriRuntime(): void {
+  if (typeof window !== 'undefined' && !('__TAURI_INTERNALS__' in window)) {
+    throw new Error('yt-dlp sidecar commands require the Tauri desktop runtime.');
   }
-  return true;
+}
+
+function createSidecarTaskId(prefix: string): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+export interface DownloadMediaStreamProgress {
+  taskId?: string;
+  line?: string;
+  progress?: number;
 }
 
 export interface DownloadMediaStreamOptions {
@@ -189,46 +207,52 @@ export interface DownloadMediaStreamOptions {
   outputDir?: string;
   filename?: string;
   formatId?: string;
-  concurrentFragments?: number;
+  rangeProxyTarget?: string;
+  onProgress?: (payload: DownloadMediaStreamProgress) => void;
+}
+
+function normalizeRangeProxyTarget(rawTarget?: string): string | undefined {
+  if (!rawTarget || typeof rawTarget !== 'string') return undefined;
+  const trimmed = rawTarget.trim();
+  if (!trimmed) return undefined;
+  try {
+    const parsed = new URL(trimmed);
+    const streamMatch = parsed.pathname.match(/\/stream\/([^/?#]+)/);
+    if (streamMatch?.[1]) {
+      return streamMatch[1];
+    }
+  } catch {
+    // Already a bare token
+  }
+  return trimmed;
 }
 
 export async function downloadMediaStream(options: DownloadMediaStreamOptions): Promise<{ code: number; stdout: string; stderr: string }> {
-  const { url, outputDir, filename, formatId, concurrentFragments = 16 } = options;
-  const args = [
-    '-N', String(concurrentFragments),
-    '--no-warnings',
-    '--extractor-args', 'youtube:player_client=default',
-  ];
-
-  if (isNodeAvailable()) {
-    args.push('--js-runtimes', 'node');
+  const { url, outputDir, filename, formatId, rangeProxyTarget, onProgress } = options;
+  if (!isSafeHttpUrl(url)) {
+    throw new Error('Invalid stream URL: only HTTP/HTTPS URLs are supported.');
   }
+  assertTauriRuntime();
 
-  if (formatId) {
-    args.push('-f', formatId);
-  }
+  const safeFilename = filename && filename.trim() ? decodeFilename(filename) : undefined;
+  const normalizedProxyToken = normalizeRangeProxyTarget(rangeProxyTarget);
+  const taskId = createSidecarTaskId('ytdlp');
 
-  if (outputDir && filename) {
-    const cleanDir = outputDir.replace(/[\\/]+$/, '');
-    args.push('-o', `${cleanDir}/${filename}`);
-  } else if (outputDir) {
-    args.push('-P', outputDir);
-  } else if (filename) {
-    args.push('-o', filename);
-  }
-
-  args.push('--', url);
-
+  let unlisten: (() => void) | undefined;
   try {
-    let output;
-    try {
-      const command = Command.sidecar('bin/pdm-yt-dlp', args);
-      output = await command.execute();
-    } catch (sidecarErr) {
-      console.warn("[yt-dlp] Sidecar execution failed, trying system yt-dlp:", sidecarErr);
-      const command = Command.create('system-ytdlp', args);
-      output = await command.execute();
-    }
+    unlisten = await listen<DownloadMediaStreamProgress>('ytdlp-download-progress', (event) => {
+      if (event.payload?.taskId !== taskId) return;
+      onProgress?.(event.payload);
+    });
+
+    const output = await invoke<{ code: number; stdout: string; stderr: string }>('ytdlp_download_media_stream', {
+      taskId,
+      streamUrl: url.trim(),
+      outputDir,
+      filename: safeFilename,
+      formatId,
+      rangeProxyTarget: normalizedProxyToken,
+    });
 
     if (output.code !== 0) {
       throw new Error(`yt-dlp download failed with code ${output.code}: ${output.stderr}`);
@@ -236,12 +260,16 @@ export async function downloadMediaStream(options: DownloadMediaStreamOptions): 
 
     return {
       code: output.code ?? 0,
-      stdout: output.stdout,
-      stderr: output.stderr
+      stdout: output.stdout ?? '',
+      stderr: output.stderr ?? '',
     };
   } catch (error) {
     console.error("[yt-dlp] downloadMediaStream failed:", error);
     throw error;
+  } finally {
+    if (unlisten) {
+      unlisten();
+    }
   }
 }
 
@@ -250,44 +278,19 @@ export const ytdlpClient = {
    * Extracts direct video stream URLs and metadata from a given URL using yt-dlp.
    */
   async extractVideoInfo(videoUrl: string): Promise<YtDlpVideoInfo> {
-    console.log(`[yt-dlp] Extracting info for ${videoUrl}...`);
-    
-    // Build arguments. We use -J to dump JSON and not download the file itself here.
-    const args = [
-      '-f', 'bestvideo[protocol^=http][ext=mp4]+bestaudio[protocol^=http][ext=m4a]/bestvideo[protocol^=http]+bestaudio[protocol^=http]/best[protocol^=http]/best',
-      '-J',
-      '--no-warnings',
-      '--extractor-args',
-      'youtube:player_client=default', // Let yt-dlp pick the best unblocked client (Android/iOS)
-    ];
-
-    if (isNodeAvailable()) {
-      args.push('--js-runtimes', 'node');
+    if (!isSafeHttpUrl(videoUrl)) {
+      throw new Error('Invalid video URL: only HTTP/HTTPS URLs are supported.');
     }
+    assertTauriRuntime();
 
-    args.push('--', videoUrl);
-
-    // If cookies are provided, we should ideally write them to a temp file and pass --cookies
-    // But yt-dlp also accepts --cookies-from-browser (e.g. chrome) which is great for local apps.
-    // For now, if we have raw cookie string, yt-dlp doesn't accept a raw string arg easily.
-    // So we'll rely on the player_client arg which solves 90% of the issues.
+    console.log(`[yt-dlp] Extracting info for ${videoUrl}...`);
 
     try {
-      let output;
-      try {
-        const command = Command.sidecar('bin/pdm-yt-dlp', args);
-        output = await command.execute();
-      } catch (sidecarErr) {
-        console.warn("[yt-dlp] Sidecar execution failed, trying system yt-dlp:", sidecarErr);
-        const command = Command.create('system-ytdlp', args);
-        output = await command.execute();
-      }
+      const stdout = await invoke<string>('ytdlp_extract_info', {
+        videoUrl: videoUrl.trim(),
+      });
 
-      if (output.code !== 0) {
-        throw new Error(`yt-dlp exited with code ${output.code}: ${output.stderr}`);
-      }
-
-      const data = JSON.parse(output.stdout);
+      const data = JSON.parse(stdout);
 
       let availableFormats: YtDlpFormat[] = [];
       if (data.formats && Array.isArray(data.formats)) {
@@ -302,9 +305,13 @@ export const ytdlpClient = {
             // We force mp4 container for muxed results
             const finalExt = !hasAudio ? 'mp4' : (f.ext || 'mp4');
             const rawHttpHeaders = f.http_headers || data.http_headers;
+            const sanitizedHeaders =
+              rawHttpHeaders && typeof rawHttpHeaders === 'object'
+                ? sanitizeHeaderRecord(rawHttpHeaders as Record<string, unknown>)
+                : undefined;
             const httpHeaders =
-              rawHttpHeaders && typeof rawHttpHeaders === 'object' && Object.keys(rawHttpHeaders).length > 0
-                ? (rawHttpHeaders as Record<string, string>)
+              sanitizedHeaders && Object.keys(sanitizedHeaders).length > 0
+                ? sanitizedHeaders
                 : undefined;
             const videoFileSize = getRawFormatSize(f);
             const combinedFileSize = videoFileSize + (!hasAudio ? totalAudioFileSize : 0);
