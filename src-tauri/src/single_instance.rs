@@ -6,6 +6,71 @@ pub(crate) enum SingleInstanceCommand {
     Show,
     New,
     OpenFolder,
+    Background,
+}
+
+pub(crate) const MAX_PENDING_EXTENSION_EVENTS: usize = 50;
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct PendingExtensionEvent {
+    pub event: String,
+    pub payload: serde_json::Value,
+}
+
+#[derive(Default)]
+struct PendingExtensionEventsInner {
+    ready: bool,
+    queue: std::collections::VecDeque<PendingExtensionEvent>,
+}
+
+#[derive(Default)]
+pub(crate) struct PendingExtensionEventsState {
+    inner: std::sync::Mutex<PendingExtensionEventsInner>,
+}
+
+impl PendingExtensionEventsState {
+    /// Returns `true` when the frontend is ready and the caller should emit immediately.
+    /// Otherwise queues the event (dropping the oldest when full) and returns `false`.
+    pub(crate) fn enqueue_if_not_ready(&self, event: &str, payload: serde_json::Value) -> bool {
+        let Ok(mut guard) = self.inner.lock() else {
+            return true;
+        };
+        if guard.ready {
+            return true;
+        }
+        if guard.queue.len() >= MAX_PENDING_EXTENSION_EVENTS {
+            guard.queue.pop_front();
+        }
+        guard.queue.push_back(PendingExtensionEvent {
+            event: event.to_string(),
+            payload,
+        });
+        false
+    }
+
+    pub(crate) fn mark_ready_and_drain(&self) -> Result<Vec<PendingExtensionEvent>, String> {
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| "Pending extension events lock poisoned".to_string())?;
+        guard.ready = true;
+        Ok(guard.queue.drain(..).collect())
+    }
+}
+
+#[tauri::command]
+pub fn take_pending_extension_events(
+    state: tauri::State<std::sync::Arc<PendingExtensionEventsState>>,
+) -> Result<Vec<PendingExtensionEvent>, String> {
+    state.mark_ready_and_drain()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SingleInstanceIpcMessage {
+    Command(SingleInstanceCommand),
+    ExtDownload(serde_json::Value),
+    ExtDownloadBatch(serde_json::Value),
+    ExtGrabMedia(serde_json::Value),
 }
 
 #[derive(Default)]
@@ -52,6 +117,7 @@ impl SingleInstanceCommand {
             Self::Show => "SHOW",
             Self::New => "NEW",
             Self::OpenFolder => "OPEN_FOLDER",
+            Self::Background => "BACKGROUND",
         }
     }
 
@@ -61,6 +127,7 @@ impl SingleInstanceCommand {
             "SHOW" => Some(Self::Show),
             "NEW" => Some(Self::New),
             "OPEN_FOLDER" => Some(Self::OpenFolder),
+            "BACKGROUND" => Some(Self::Background),
             _ => None,
         }
     }
@@ -83,10 +150,13 @@ where
     S: AsRef<str>,
 {
     let mut cmd = SingleInstanceCommand::Show;
+    let mut background = false;
     let mut iter = args.into_iter();
     while let Some(arg) = iter.next() {
         let s = arg.as_ref();
-        if let Some(val) = s.strip_prefix("--action=") {
+        if s == "--background" {
+            background = true;
+        } else if let Some(val) = s.strip_prefix("--action=") {
             cmd = parse_action_value(val);
         } else if s == "--action" {
             if let Some(next_arg) = iter.next() {
@@ -94,11 +164,18 @@ where
             }
         }
     }
-    cmd
+    if background && cmd == SingleInstanceCommand::Show {
+        SingleInstanceCommand::Background
+    } else {
+        cmd
+    }
 }
 
 #[cfg(unix)]
 const MAX_UNIX_SOCKET_PATH_BYTES: usize = 100;
+
+#[cfg(unix)]
+const MAX_IPC_LINE_BYTES: usize = crate::native_messaging::MAX_NMH_MESSAGE_BYTES + 1024;
 
 #[cfg(unix)]
 fn fits_unix_socket_path(path: &std::path::Path) -> bool {
@@ -441,11 +518,118 @@ pub(crate) fn acquire_or_forward_single_instance(
 }
 
 #[cfg(unix)]
-pub(crate) fn spawn_single_instance_server<F>(
+pub(crate) fn send_ipc_line_to_path(
+    socket_path: &std::path::Path,
+    line: &str,
+) -> Result<Option<String>, String> {
+    use std::io::{Read, Write};
+    use std::net::Shutdown;
+    use std::os::unix::net::UnixStream;
+
+    let trimmed = line.strip_suffix('\n').unwrap_or(line);
+    if trimmed.contains('\n') || trimmed.contains('\r') {
+        return Err("IPC line must not contain embedded newline characters".to_string());
+    }
+    if trimmed.len() + 1 > MAX_IPC_LINE_BYTES {
+        return Err(format!(
+            "IPC line exceeds maximum size of {} bytes",
+            MAX_IPC_LINE_BYTES
+        ));
+    }
+
+    let mut stream = match UnixStream::connect(socket_path) {
+        Ok(s) => s,
+        Err(err)
+            if matches!(
+                err.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+            ) =>
+        {
+            return Ok(None);
+        }
+        Err(err) => {
+            return Err(format!(
+                "Failed to connect to single-instance socket {}: {}",
+                socket_path.display(),
+                err
+            ));
+        }
+    };
+
+    let timeout = Some(std::time::Duration::from_secs(5));
+    let _ = stream.set_read_timeout(timeout);
+    let _ = stream.set_write_timeout(timeout);
+
+    let payload = format!("{}\n", trimmed);
+    stream
+        .write_all(payload.as_bytes())
+        .and_then(|()| stream.flush())
+        .map_err(|err| format!("Failed to write IPC line: {}", err))?;
+    let _ = stream.shutdown(Shutdown::Write);
+
+    let mut resp = [0u8; 256];
+    let mut total = 0usize;
+    loop {
+        if total >= resp.len() {
+            break;
+        }
+        match stream.read(&mut resp[total..]) {
+            Ok(0) => break,
+            Ok(n) => {
+                total += n;
+                if resp[..total].contains(&b'\n') {
+                    break;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(format!("Failed to read IPC response: {}", e)),
+        }
+    }
+
+    Ok(Some(
+        String::from_utf8_lossy(&resp[..total]).trim().to_string(),
+    ))
+}
+
+#[cfg(unix)]
+pub(crate) fn send_ipc_line(line: &str) -> Result<Option<String>, String> {
+    let socket_path = resolve_single_instance_socket_path();
+    send_ipc_line_to_path(&socket_path, line)
+}
+
+#[cfg(unix)]
+fn parse_ipc_line(line: &str) -> Result<Option<SingleInstanceIpcMessage>, ()> {
+    let trimmed = line.trim();
+    if trimmed == "PING" {
+        return Ok(None);
+    }
+    if let Some(cmd) = SingleInstanceCommand::from_wire(trimmed) {
+        return Ok(Some(SingleInstanceIpcMessage::Command(cmd)));
+    }
+    if let Some(raw_json) = trimmed.strip_prefix("EXT_DOWNLOAD ") {
+        let value: serde_json::Value = serde_json::from_str(raw_json).map_err(|_| ())?;
+        let validated = crate::bridge::validate_download_payload_value(&value).map_err(|_| ())?;
+        return Ok(Some(SingleInstanceIpcMessage::ExtDownload(validated)));
+    }
+    if let Some(raw_json) = trimmed.strip_prefix("EXT_DOWNLOAD_BATCH ") {
+        let value: serde_json::Value = serde_json::from_str(raw_json).map_err(|_| ())?;
+        let validated = crate::bridge::validate_batch_download_payload(&value).map_err(|_| ())?;
+        return Ok(Some(SingleInstanceIpcMessage::ExtDownloadBatch(validated)));
+    }
+    if let Some(raw_json) = trimmed.strip_prefix("EXT_GRAB_MEDIA ") {
+        let value: serde_json::Value = serde_json::from_str(raw_json).map_err(|_| ())?;
+        let validated = crate::bridge::validate_grab_media_payload(&value).map_err(|_| ())?;
+        return Ok(Some(SingleInstanceIpcMessage::ExtGrabMedia(validated)));
+    }
+    Err(())
+}
+
+#[cfg(unix)]
+pub(crate) fn spawn_single_instance_ipc_server<F>(
     listener: std::os::unix::net::UnixListener,
-    on_command: F,
+    on_message: F,
 ) where
-    F: Fn(SingleInstanceCommand) + Send + 'static,
+    F: Fn(SingleInstanceIpcMessage) + Send + 'static,
 {
     thread::spawn(move || {
         use std::io::{Read, Write};
@@ -456,32 +640,47 @@ pub(crate) fn spawn_single_instance_server<F>(
                     let _ = stream.set_read_timeout(timeout);
                     let _ = stream.set_write_timeout(timeout);
 
-                    let mut buf = [0u8; 256];
-                    let mut total = 0usize;
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    let mut too_large = false;
                     loop {
-                        if total >= buf.len() {
-                            break;
-                        }
-                        match stream.read(&mut buf[total..]) {
+                        match stream.read(&mut chunk) {
                             Ok(0) => break,
                             Ok(n) => {
-                                total += n;
-                                if buf[..total].contains(&b'\n') {
+                                if buf.len() + n > MAX_IPC_LINE_BYTES {
+                                    too_large = true;
                                     break;
                                 }
+                                if let Some(pos) = chunk[..n].iter().position(|&b| b == b'\n') {
+                                    buf.extend_from_slice(&chunk[..pos]);
+                                    break;
+                                }
+                                buf.extend_from_slice(&chunk[..n]);
                             }
                             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                             Err(_) => break,
                         }
                     }
 
-                    let raw = String::from_utf8_lossy(&buf[..total]);
-                    let first_line = raw.lines().next().unwrap_or("");
-                    if let Some(cmd) = SingleInstanceCommand::from_wire(first_line) {
-                        on_command(cmd);
-                        let _ = stream.write_all(b"OK\n");
-                    } else {
+                    if too_large {
                         let _ = stream.write_all(b"ERR\n");
+                        let _ = stream.flush();
+                        continue;
+                    }
+
+                    let raw = String::from_utf8_lossy(&buf);
+                    let first_line = raw.lines().next().unwrap_or("");
+                    match parse_ipc_line(first_line) {
+                        Ok(None) => {
+                            let _ = stream.write_all(b"PONG\n");
+                        }
+                        Ok(Some(msg)) => {
+                            on_message(msg);
+                            let _ = stream.write_all(b"OK\n");
+                        }
+                        Err(()) => {
+                            let _ = stream.write_all(b"ERR\n");
+                        }
                     }
                     let _ = stream.flush();
                 }
@@ -499,11 +698,25 @@ pub(crate) fn spawn_single_instance_server<F>(
     });
 }
 
+#[cfg(all(unix, test))]
+pub(crate) fn spawn_single_instance_server<F>(
+    listener: std::os::unix::net::UnixListener,
+    on_command: F,
+) where
+    F: Fn(SingleInstanceCommand) + Send + 'static,
+{
+    spawn_single_instance_ipc_server(listener, move |msg| {
+        if let SingleInstanceIpcMessage::Command(cmd) = msg {
+            on_command(cmd);
+        }
+    });
+}
+
 #[cfg(unix)]
 pub(crate) enum SingleInstanceStartup {
     ExitAlreadyRunning,
     Primary {
-        rx: Option<std::sync::mpsc::Receiver<SingleInstanceCommand>>,
+        rx: Option<std::sync::mpsc::Receiver<SingleInstanceIpcMessage>>,
         cleanup_guard: Option<std::sync::Arc<std::sync::Mutex<Option<SingleInstanceCleanupGuard>>>>,
     },
 }
@@ -523,12 +736,12 @@ pub(crate) fn init_single_instance(
         }) => {
             // Start accepting IPC connections immediately before Tauri/WebKit init
             // so concurrent launches never time out waiting for .setup().
-            let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<SingleInstanceCommand>();
-            spawn_single_instance_server(listener, move |cmd| {
-                let _ = cmd_tx.send(cmd);
+            let (msg_tx, msg_rx) = std::sync::mpsc::channel::<SingleInstanceIpcMessage>();
+            spawn_single_instance_ipc_server(listener, move |msg| {
+                let _ = msg_tx.send(msg);
             });
             SingleInstanceStartup::Primary {
-                rx: Some(cmd_rx),
+                rx: Some(msg_rx),
                 cleanup_guard: Some(std::sync::Arc::new(std::sync::Mutex::new(Some(
                     cleanup_guard,
                 )))),
@@ -587,6 +800,26 @@ mod tests {
             SingleInstanceCommand::Show
         );
         assert_eq!(
+            parse_single_instance_command(["purrfect-download-manager", "--background"]),
+            SingleInstanceCommand::Background
+        );
+        assert_eq!(
+            parse_single_instance_command([
+                "purrfect-download-manager",
+                "--background",
+                "--action=show"
+            ]),
+            SingleInstanceCommand::Background
+        );
+        assert_eq!(
+            parse_single_instance_command([
+                "purrfect-download-manager",
+                "--background",
+                "--action=new"
+            ]),
+            SingleInstanceCommand::New
+        );
+        assert_eq!(
             parse_single_instance_command(std::iter::empty::<&str>()),
             SingleInstanceCommand::Show
         );
@@ -598,6 +831,7 @@ mod tests {
             SingleInstanceCommand::Show,
             SingleInstanceCommand::New,
             SingleInstanceCommand::OpenFolder,
+            SingleInstanceCommand::Background,
         ] {
             let wire = cmd.to_wire();
             assert_eq!(SingleInstanceCommand::from_wire(wire), Some(cmd));
@@ -914,5 +1148,133 @@ mod tests {
         drop(guard2);
         assert!(!sock_path.exists());
         let _ = fs::remove_dir_all(temp_dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_ipc_ping_and_ext_commands() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("pdm_test_ipc_ext_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp_dir);
+        fs::create_dir_all(&temp_dir).unwrap();
+        let sock_path = temp_dir.join("pdm.sock");
+
+        // Non-existent socket returns Ok(None)
+        assert_eq!(send_ipc_line_to_path(&sock_path, "PING").unwrap(), None);
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let guard =
+            match acquire_or_forward_single_instance(&sock_path, SingleInstanceCommand::Show)
+                .unwrap()
+            {
+                SingleInstanceAcquireResult::Primary {
+                    listener,
+                    cleanup_guard,
+                } => {
+                    spawn_single_instance_ipc_server(listener, move |msg| {
+                        let _ = tx.send(msg);
+                    });
+                    cleanup_guard
+                }
+                SingleInstanceAcquireResult::ForwardedToExisting => panic!("Expected primary"),
+            };
+
+        assert_eq!(
+            send_ipc_line_to_path(&sock_path, "PING").unwrap(),
+            Some("PONG".to_string())
+        );
+        assert!(rx.try_recv().is_err());
+
+        assert_eq!(
+            send_ipc_line_to_path(
+                &sock_path,
+                r#"EXT_DOWNLOAD {"url":"https://example.com/a.zip"}"#
+            )
+            .unwrap(),
+            Some("OK".to_string())
+        );
+        assert!(matches!(
+            rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap(),
+            SingleInstanceIpcMessage::ExtDownload(_)
+        ));
+
+        assert_eq!(
+            send_ipc_line_to_path(
+                &sock_path,
+                r#"EXT_DOWNLOAD_BATCH {"urls":["https://example.com/1.zip","https://example.com/2.zip"]}"#
+            )
+            .unwrap(),
+            Some("OK".to_string())
+        );
+        assert!(matches!(
+            rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap(),
+            SingleInstanceIpcMessage::ExtDownloadBatch(_)
+        ));
+
+        assert_eq!(
+            send_ipc_line_to_path(
+                &sock_path,
+                r#"EXT_GRAB_MEDIA {"pageUrl":"https://example.com/watch"}"#
+            )
+            .unwrap(),
+            Some("OK".to_string())
+        );
+        assert!(matches!(
+            rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap(),
+            SingleInstanceIpcMessage::ExtGrabMedia(_)
+        ));
+
+        // Invalid JSON / invalid URL rejected cleanly
+        assert_eq!(
+            send_ipc_line_to_path(&sock_path, r#"EXT_DOWNLOAD {"url":"file:///etc/passwd"}"#)
+                .unwrap(),
+            Some("ERR".to_string())
+        );
+        assert!(send_ipc_line_to_path(&sock_path, "PING\nSHOW").is_err());
+
+        drop(guard);
+        let _ = fs::remove_dir_all(temp_dir);
+    }
+
+    #[test]
+    fn test_pending_extension_events_queue_drain_ready_and_cap() {
+        let state = PendingExtensionEventsState::default();
+
+        // Queues events while frontend is not ready
+        assert!(!state.enqueue_if_not_ready(
+            "browser-download",
+            serde_json::json!({ "url": "https://example.com/0.zip" })
+        ));
+        for i in 1..=(MAX_PENDING_EXTENSION_EVENTS + 5) {
+            assert!(!state.enqueue_if_not_ready(
+                "browser-download",
+                serde_json::json!({ "url": format!("https://example.com/{}.zip", i) })
+            ));
+        }
+
+        // First drain marks ready and returns capped oldest-dropped queue
+        let drained = state.mark_ready_and_drain().unwrap();
+        assert_eq!(drained.len(), MAX_PENDING_EXTENSION_EVENTS);
+        assert_eq!(
+            drained[0].payload["url"],
+            serde_json::json!("https://example.com/6.zip")
+        );
+        assert_eq!(
+            drained[MAX_PENDING_EXTENSION_EVENTS - 1].payload["url"],
+            serde_json::json!(format!(
+                "https://example.com/{}.zip",
+                MAX_PENDING_EXTENSION_EVENTS + 5
+            ))
+        );
+
+        // Subsequent drains are empty
+        assert!(state.mark_ready_and_drain().unwrap().is_empty());
+
+        // Once ready, enqueue_if_not_ready returns true for immediate emit
+        assert!(state.enqueue_if_not_ready(
+            "browser-grab-media",
+            serde_json::json!({ "pageUrl": "https://example.com/watch" })
+        ));
+        assert!(state.mark_ready_and_drain().unwrap().is_empty());
     }
 }

@@ -10,7 +10,10 @@ use tauri_plugin_shell::ShellExt;
 use tauri_plugin_store::StoreExt;
 
 use crate::fs_ops::{is_forbidden_download_root, is_sensitive_home_dotdir};
-use crate::single_instance::{SingleInstanceCommand, StartupActionState};
+use crate::single_instance::{
+    PendingExtensionEventsState, SingleInstanceCommand, SingleInstanceIpcMessage,
+    StartupActionState,
+};
 
 #[tauri::command]
 pub fn set_taskbar_progress(
@@ -282,7 +285,79 @@ pub(crate) fn handle_single_instance_command(app: &tauri::AppHandle, cmd: Single
         SingleInstanceCommand::OpenFolder => {
             open_downloads_folder(app);
         }
+        SingleInstanceCommand::Background => {}
     }
+}
+
+#[cfg(unix)]
+fn emit_or_queue_extension_event(app: &tauri::AppHandle, event: &str, payload: serde_json::Value) {
+    if let Some(state) = app.try_state::<std::sync::Arc<PendingExtensionEventsState>>() {
+        if !state.enqueue_if_not_ready(event, payload.clone()) {
+            return;
+        }
+    }
+    let _ = app.emit(event, payload);
+}
+
+#[cfg(unix)]
+pub(crate) fn handle_single_instance_message(
+    app: &tauri::AppHandle,
+    msg: SingleInstanceIpcMessage,
+) {
+    match msg {
+        SingleInstanceIpcMessage::Command(cmd) => handle_single_instance_command(app, cmd),
+        SingleInstanceIpcMessage::ExtDownload(payload) => {
+            emit_or_queue_extension_event(app, "browser-download", payload);
+        }
+        SingleInstanceIpcMessage::ExtDownloadBatch(payload) => {
+            emit_or_queue_extension_event(app, "browser-download-batch", payload);
+        }
+        SingleInstanceIpcMessage::ExtGrabMedia(payload) => {
+            emit_or_queue_extension_event(app, "browser-grab-media", payload);
+        }
+    }
+}
+
+pub(crate) fn validate_progress_gid(gid: &str) -> Result<String, String> {
+    if gid.is_empty() || gid.len() > 64 || !gid.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("Invalid download GID: expected 1 to 64 hexadecimal characters".to_string());
+    }
+    Ok(gid.to_ascii_lowercase())
+}
+
+#[tauri::command]
+pub fn open_progress_window(app: tauri::AppHandle, gid: String) -> Result<(), String> {
+    let gid_lower = validate_progress_gid(&gid)?;
+    let label = format!("progress-{}", gid_lower);
+
+    if let Some(existing) = app.get_webview_window(&label) {
+        let _ = existing.unminimize();
+        let _ = existing.show();
+        let _ = existing.set_focus();
+        return Ok(());
+    }
+
+    let existing_count = app
+        .webview_windows()
+        .keys()
+        .filter(|k| k.starts_with("progress-"))
+        .count();
+    let step = (existing_count % 8) as f64;
+    let pos_x = 120.0 + step * 28.0;
+    let pos_y = 120.0 + step * 28.0;
+
+    let url = tauri::WebviewUrl::App(format!("progress?gid={}", gid_lower).into());
+    tauri::WebviewWindowBuilder::new(&app, &label, url)
+        .title("Download Progress")
+        .inner_size(540.0, 360.0)
+        .min_inner_size(460.0, 320.0)
+        .position(pos_x, pos_y)
+        .resizable(true)
+        .decorations(true)
+        .build()
+        .map_err(|e| format!("Failed to open progress window: {}", e))?;
+
+    Ok(())
 }
 
 #[tauri::command]
@@ -925,5 +1000,24 @@ mod tests {
         assert!(!primary.exists());
 
         let _ = fs::remove_dir_all(temp_dir);
+    }
+
+    #[test]
+    fn test_validate_progress_gid() {
+        assert_eq!(validate_progress_gid("0").unwrap(), "0");
+        assert_eq!(validate_progress_gid("deadbeef").unwrap(), "deadbeef");
+        assert_eq!(
+            validate_progress_gid("ABCDEF0123456789").unwrap(),
+            "abcdef0123456789"
+        );
+        let max_gid = "a".repeat(64);
+        assert_eq!(validate_progress_gid(&max_gid).unwrap(), max_gid);
+
+        assert!(validate_progress_gid("").is_err());
+        assert!(validate_progress_gid(&"a".repeat(65)).is_err());
+        assert!(validate_progress_gid("../main").is_err());
+        assert!(validate_progress_gid("abc-def").is_err());
+        assert!(validate_progress_gid("xyz123").is_err());
+        assert!(validate_progress_gid("abcd ").is_err());
     }
 }

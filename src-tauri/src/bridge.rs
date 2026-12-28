@@ -15,7 +15,7 @@ const BRIDGE_PORT_RANGE: [u16; 2] = [6801, 6810];
 const MAX_BRIDGE_PAYLOAD_BYTES: usize = 1024 * 1024;
 const MAX_BRIDGE_REQUESTS_PER_SEC: usize = 20;
 const MAX_ALLOWED_EXTENSION_IDS: usize = 64;
-const MAX_SECRET_KEY_LEN: usize = 512;
+const MAX_BATCH_DOWNLOAD_URLS: usize = 100;
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct BridgeConfigFile {
@@ -83,17 +83,6 @@ impl BridgeConfigState {
             .map(|mut rl| rl.allow(std::time::Instant::now()))
             .unwrap_or(false)
     }
-}
-
-#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
-struct SecretsFile {
-    #[serde(default)]
-    safe_browsing_api_key: String,
-}
-
-pub(crate) struct SecretsState {
-    path: std::path::PathBuf,
-    inner: std::sync::Mutex<SecretsFile>,
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -330,23 +319,6 @@ pub(crate) fn load_or_init_bridge_config(
     }))
 }
 
-pub(crate) fn load_or_init_secrets(secrets_path: std::path::PathBuf) -> Arc<SecretsState> {
-    let secrets = if secrets_path.exists() {
-        ensure_file_mode_0600(&secrets_path);
-        fs::read_to_string(&secrets_path)
-            .ok()
-            .and_then(|s| serde_json::from_str::<SecretsFile>(&s).ok())
-            .unwrap_or_default()
-    } else {
-        SecretsFile::default()
-    };
-
-    Arc::new(SecretsState {
-        path: secrets_path,
-        inner: std::sync::Mutex::new(secrets),
-    })
-}
-
 #[tauri::command]
 pub fn get_bridge_config(
     state: tauri::State<Arc<BridgeConfigState>>,
@@ -394,44 +366,6 @@ pub fn set_allowed_extension_ids(
     write_secure_file_0600(&state.config_path, &serialized)?;
     *guard = updated;
     Ok(validated)
-}
-
-#[tauri::command]
-pub fn get_safe_browsing_api_key(state: tauri::State<Arc<SecretsState>>) -> Result<String, String> {
-    state
-        .inner
-        .lock()
-        .map(|g| g.safe_browsing_api_key.clone())
-        .map_err(|_| "Secrets lock poisoned".to_string())
-}
-
-#[tauri::command]
-pub fn set_safe_browsing_api_key(
-    state: tauri::State<Arc<SecretsState>>,
-    key: String,
-) -> Result<(), String> {
-    let trimmed = key.trim();
-    if trimmed.len() > MAX_SECRET_KEY_LEN {
-        return Err(format!(
-            "API key exceeds maximum allowed length of {} bytes",
-            MAX_SECRET_KEY_LEN
-        ));
-    }
-    if trimmed.chars().any(|c| c.is_control()) {
-        return Err("API key must not contain control characters".to_string());
-    }
-    let mut guard = state
-        .inner
-        .lock()
-        .map_err(|_| "Secrets lock poisoned".to_string())?;
-    let updated = SecretsFile {
-        safe_browsing_api_key: trimmed.to_string(),
-    };
-    let serialized = serde_json::to_vec_pretty(&updated)
-        .map_err(|e| format!("Failed to serialize secrets: {}", e))?;
-    write_secure_file_0600(&state.path, &serialized)?;
-    *guard = updated;
-    Ok(())
 }
 
 fn bind_extension_http_server(start: u16, end: u16, reserved_aria2_port: u16) -> Option<Server> {
@@ -575,24 +509,137 @@ fn respond_extension_json(
     let _ = request.respond(resp);
 }
 
+fn validate_http_url(raw: &str, field_name: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control()) {
+        return Err(format!("Invalid '{}' field", field_name));
+    }
+    let parsed = tauri_plugin_http::reqwest::Url::parse(trimmed)
+        .map_err(|e| format!("Invalid '{}': {}", field_name, e))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(format!("'{}' must use http or https scheme", field_name));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn validate_optional_metadata_fields(obj: &serde_json::Map<String, Value>) -> Result<(), String> {
+    for field in ["filename", "referrer", "cookies", "userAgent"] {
+        if let Some(val) = obj.get(field) {
+            if val.is_null() {
+                continue;
+            }
+            let Some(s) = val.as_str() else {
+                return Err(format!("Optional field '{}' must be a string", field));
+            };
+            if s.chars().any(|c| c.is_control()) {
+                return Err(format!(
+                    "Optional field '{}' must not contain control characters",
+                    field
+                ));
+            }
+        }
+    }
+    if let Some(val) = obj.get("pageUrl") {
+        if !val.is_null() {
+            let Some(s) = val.as_str() else {
+                return Err("Optional field 'pageUrl' must be a string".to_string());
+            };
+            if !s.trim().is_empty() {
+                validate_http_url(s, "pageUrl")?;
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_download_payload_value(value: &Value) -> Result<Value, String> {
+    let Some(obj) = value.as_object() else {
+        return Err("Payload must be a JSON object".to_string());
+    };
+    let Some(raw_url) = obj.get("url").and_then(|v| v.as_str()) else {
+        return Err("Missing required string field 'url'".to_string());
+    };
+    validate_http_url(raw_url, "url")?;
+    validate_optional_metadata_fields(obj)?;
+    Ok(value.clone())
+}
+
+#[cfg(test)]
 fn validate_bridge_download_payload(content: &str) -> Result<Value, String> {
     let json: Value =
         serde_json::from_str(content).map_err(|e| format!("Invalid JSON payload: {}", e))?;
-    let Some(obj) = json.as_object() else {
+    validate_download_payload_value(&json)
+}
+
+pub(crate) fn validate_batch_download_payload(value: &Value) -> Result<Value, String> {
+    let Some(obj) = value.as_object() else {
         return Err("Payload must be a JSON object".to_string());
     };
-    let Some(raw_url) = obj.get("url").and_then(|v| v.as_str()).map(str::trim) else {
-        return Err("Missing required string field 'url'".to_string());
+    validate_optional_metadata_fields(obj)?;
+    let Some(urls) = obj.get("urls").and_then(Value::as_array) else {
+        return Err("Missing required array field 'urls'".to_string());
     };
-    if raw_url.is_empty() || raw_url.chars().any(|c| c.is_control()) {
-        return Err("Invalid 'url' field".to_string());
+    if urls.is_empty() || urls.len() > MAX_BATCH_DOWNLOAD_URLS {
+        return Err(format!(
+            "Batch 'urls' array must contain between 1 and {} items",
+            MAX_BATCH_DOWNLOAD_URLS
+        ));
     }
-    let parsed = tauri_plugin_http::reqwest::Url::parse(raw_url)
-        .map_err(|e| format!("Invalid 'url': {}", e))?;
-    if !matches!(parsed.scheme(), "http" | "https") {
-        return Err("Download 'url' must use http or https scheme".to_string());
+    for (idx, item) in urls.iter().enumerate() {
+        if let Some(raw_url) = item.as_str() {
+            validate_http_url(raw_url, &format!("urls[{}]", idx))?;
+        } else if let Some(item_obj) = item.as_object() {
+            let Some(raw_url) = item_obj.get("url").and_then(Value::as_str) else {
+                return Err(format!("Missing required string field 'urls[{}].url'", idx));
+            };
+            validate_http_url(raw_url, &format!("urls[{}].url", idx))?;
+            validate_optional_metadata_fields(item_obj)?;
+        } else {
+            return Err(format!(
+                "Batch entry 'urls[{}]' must be a string or object",
+                idx
+            ));
+        }
     }
-    Ok(json)
+    Ok(value.clone())
+}
+
+pub(crate) fn validate_grab_media_payload(value: &Value) -> Result<Value, String> {
+    let Some(obj) = value.as_object() else {
+        return Err("Payload must be a JSON object".to_string());
+    };
+    validate_optional_metadata_fields(obj)?;
+
+    let mut has_valid_url = false;
+    if let Some(val) = obj.get("url") {
+        if !val.is_null() {
+            let Some(s) = val.as_str() else {
+                return Err("Field 'url' must be a string".to_string());
+            };
+            if !s.trim().is_empty() {
+                validate_http_url(s, "url")?;
+                has_valid_url = true;
+            }
+        }
+    }
+    if let Some(val) = obj.get("pageUrl") {
+        if !val.is_null() {
+            let Some(s) = val.as_str() else {
+                return Err("Field 'pageUrl' must be a string".to_string());
+            };
+            if !s.trim().is_empty() {
+                validate_http_url(s, "pageUrl")?;
+                has_valid_url = true;
+            }
+        }
+    }
+
+    if !has_valid_url {
+        return Err(
+            "Grab media payload requires a valid http/https 'url' or 'pageUrl'".to_string(),
+        );
+    }
+    Ok(value.clone())
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -605,6 +652,14 @@ enum BridgeRequestAction {
         cors_origin: String,
     },
     Download {
+        payload: Value,
+        cors_origin: String,
+    },
+    DownloadBatch {
+        payload: Value,
+        cors_origin: String,
+    },
+    GrabMedia {
         payload: Value,
         cors_origin: String,
     },
@@ -706,6 +761,18 @@ fn evaluate_bridge_request(
             payload: Value::Null,
             cors_origin: orig_str,
         }
+    } else if meta.method == "POST" && meta.path == "/downloads/batch" {
+        // Placeholder: caller validates body before returning DownloadBatch
+        BridgeRequestAction::DownloadBatch {
+            payload: Value::Null,
+            cors_origin: orig_str,
+        }
+    } else if meta.method == "POST" && meta.path == "/grab-media" {
+        // Placeholder: caller validates body before returning GrabMedia
+        BridgeRequestAction::GrabMedia {
+            payload: Value::Null,
+            cors_origin: orig_str,
+        }
     } else {
         BridgeRequestAction::Reject {
             status: 404,
@@ -727,6 +794,29 @@ pub(crate) fn read_legacy_allowed_extension_ids(app_handle: &tauri::AppHandle) -
                 .collect()
         })
         .unwrap_or_default()
+}
+
+fn read_bounded_json_body(
+    request: &mut tiny_http::Request,
+    content_length: Option<usize>,
+) -> Result<Value, (u16, &'static str)> {
+    use std::io::Read;
+    if content_length.is_some_and(|len| len > MAX_BRIDGE_PAYLOAD_BYTES) {
+        return Err((413, "Payload Too Large"));
+    }
+    let mut buf = Vec::new();
+    if request
+        .as_reader()
+        .take((MAX_BRIDGE_PAYLOAD_BYTES + 1) as u64)
+        .read_to_end(&mut buf)
+        .is_err()
+    {
+        return Err((400, "Bad Request"));
+    }
+    if buf.len() > MAX_BRIDGE_PAYLOAD_BYTES {
+        return Err((413, "Payload Too Large"));
+    }
+    serde_json::from_slice(&buf).map_err(|_| (400, "Bad Request"))
 }
 
 fn handle_extension_http_request(
@@ -819,33 +909,58 @@ fn handle_extension_http_request(
             let _ = request.respond(response);
         }
         BridgeRequestAction::Download { cors_origin, .. } => {
-            use std::io::Read;
-            if content_length.is_some_and(|len| len > MAX_BRIDGE_PAYLOAD_BYTES) {
-                respond_extension_text(request, 413, "Payload Too Large", Some(&cors_origin));
-                return;
-            }
-            let mut buf = Vec::new();
-            if request
-                .as_reader()
-                .take((MAX_BRIDGE_PAYLOAD_BYTES + 1) as u64)
-                .read_to_end(&mut buf)
-                .is_err()
-            {
-                respond_extension_text(request, 400, "Bad Request", Some(&cors_origin));
-                return;
-            }
-            if buf.len() > MAX_BRIDGE_PAYLOAD_BYTES {
-                respond_extension_text(request, 413, "Payload Too Large", Some(&cors_origin));
-                return;
-            }
-            let Ok(content) = std::str::from_utf8(&buf) else {
-                respond_extension_text(request, 400, "Bad Request", Some(&cors_origin));
-                return;
+            let value = match read_bounded_json_body(&mut request, content_length) {
+                Ok(v) => v,
+                Err((status, body)) => {
+                    respond_extension_text(request, status, body, Some(&cors_origin));
+                    return;
+                }
             };
-            match validate_bridge_download_payload(content) {
+            match validate_download_payload_value(&value) {
                 Ok(json) => {
-                    activate_app_window(app_handle);
                     let _ = app_handle.emit("browser-download", json);
+                    respond_extension_json(request, 200, r#"{"ok":true}"#, Some(&cors_origin));
+                }
+                Err(_) => {
+                    respond_extension_text(request, 400, "Bad Request", Some(&cors_origin));
+                }
+            }
+        }
+        BridgeRequestAction::DownloadBatch { cors_origin, .. } => {
+            let value = match read_bounded_json_body(&mut request, content_length) {
+                Ok(v) => v,
+                Err((status, body)) => {
+                    respond_extension_text(request, status, body, Some(&cors_origin));
+                    return;
+                }
+            };
+            match validate_batch_download_payload(&value) {
+                Ok(json) => {
+                    let count = json
+                        .get("urls")
+                        .and_then(Value::as_array)
+                        .map(|a| a.len())
+                        .unwrap_or(0);
+                    let _ = app_handle.emit("browser-download-batch", json);
+                    let body = serde_json::json!({ "ok": true, "count": count }).to_string();
+                    respond_extension_json(request, 200, &body, Some(&cors_origin));
+                }
+                Err(_) => {
+                    respond_extension_text(request, 400, "Bad Request", Some(&cors_origin));
+                }
+            }
+        }
+        BridgeRequestAction::GrabMedia { cors_origin, .. } => {
+            let value = match read_bounded_json_body(&mut request, content_length) {
+                Ok(v) => v,
+                Err((status, body)) => {
+                    respond_extension_text(request, status, body, Some(&cors_origin));
+                    return;
+                }
+            };
+            match validate_grab_media_payload(&value) {
+                Ok(json) => {
+                    let _ = app_handle.emit("browser-grab-media", json);
                     respond_extension_json(request, 200, r#"{"ok":true}"#, Some(&cors_origin));
                 }
                 Err(_) => {
@@ -1374,5 +1489,77 @@ mod tests {
         assert!(validate_bridge_download_payload(r#"{"filename":"no-url.zip"}"#).is_err());
         assert!(validate_bridge_download_payload(r#"["not","an","object"]"#).is_err());
         assert!(validate_bridge_download_payload("not json").is_err());
+
+        // Batch & grab-media route matching
+        assert_eq!(
+            evaluate_bridge_request(
+                &mk(
+                    "POST",
+                    "/downloads/batch",
+                    Some(chrome_ok),
+                    Some(&valid_token),
+                    true
+                ),
+                &cfg
+            ),
+            BridgeRequestAction::DownloadBatch {
+                payload: Value::Null,
+                cors_origin: chrome_ok.to_string()
+            }
+        );
+        assert_eq!(
+            evaluate_bridge_request(
+                &mk(
+                    "POST",
+                    "/grab-media",
+                    Some(chrome_ok),
+                    Some(&valid_token),
+                    true
+                ),
+                &cfg
+            ),
+            BridgeRequestAction::GrabMedia {
+                payload: Value::Null,
+                cors_origin: chrome_ok.to_string()
+            }
+        );
+
+        // Batch payload validation
+        assert!(validate_batch_download_payload(&serde_json::json!({
+            "urls": ["https://example.com/1.zip"],
+            "referrer": "https://example.com/"
+        }))
+        .is_ok());
+        assert!(validate_batch_download_payload(&serde_json::json!({
+            "urls": [{ "url": "http://example.com/2.zip", "filename": "two.zip" }]
+        }))
+        .is_ok());
+        assert!(validate_batch_download_payload(&serde_json::json!({ "urls": [] })).is_err());
+        let too_many: Vec<String> = (0..101)
+            .map(|i| format!("https://example.com/{}.zip", i))
+            .collect();
+        assert!(validate_batch_download_payload(&serde_json::json!({ "urls": too_many })).is_err());
+        assert!(validate_batch_download_payload(&serde_json::json!({
+            "urls": ["javascript:alert(1)"]
+        }))
+        .is_err());
+
+        // Grab media payload validation
+        assert!(validate_grab_media_payload(&serde_json::json!({
+            "url": "https://example.com/video.mp4"
+        }))
+        .is_ok());
+        assert!(validate_grab_media_payload(&serde_json::json!({
+            "pageUrl": "https://example.com/watch?v=1"
+        }))
+        .is_ok());
+        assert!(validate_grab_media_payload(&serde_json::json!({
+            "referrer": "https://example.com/"
+        }))
+        .is_err());
+        assert!(validate_grab_media_payload(&serde_json::json!({
+            "url": "file:///etc/passwd"
+        }))
+        .is_err());
     }
 }

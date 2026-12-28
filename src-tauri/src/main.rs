@@ -2,6 +2,11 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 fn main() {
+    if std::env::args_os().any(|arg| arg == "--native-messaging-host") {
+        let code = purrfect_download_manager_lib::native_messaging::run_native_messaging_host();
+        std::process::exit(code);
+    }
+
     #[cfg(target_os = "linux")]
     {
         // On Linux / EndeavourOS, AMD (amdgpu/Mesa) and Intel (i915/xe) have native DMA-BUF and Wayland support.

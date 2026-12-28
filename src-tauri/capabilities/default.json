@@ -3,17 +3,22 @@
   "identifier": "default",
   "description": "enables the default permissions",
   "windows": [
-    "main"
+    "main",
+    "progress-*"
   ],
   "permissions": [
     "core:default",
     "core:window:allow-close",
+    "core:window:allow-inner-size",
     "core:window:allow-is-maximized",
     "core:window:allow-maximize",
     "core:window:allow-minimize",
+    "core:window:allow-outer-size",
     "core:window:allow-request-user-attention",
     "core:window:allow-set-always-on-top",
     "core:window:allow-set-focus",
+    "core:window:allow-set-size",
+    "core:window:allow-set-title",
     "core:window:allow-show",
     "core:window:allow-start-dragging",
     "core:window:allow-toggle-maximize",
