@@ -19,6 +19,7 @@ import {
 import { useAppStore } from "@/store";
 import type { CompletionOptions } from "@/store/types";
 import { getMetaStore } from "@/store/slices/download/runtimeState";
+import { getSettingsStore } from "@/lib/settingsStore";
 import type { CachedMeta } from "@/store/slices/muxRunner";
 import { LOOPBACK_RANGE_PROXY_RE } from "@/store/slices/rangeProxyHelpers";
 import {
@@ -30,6 +31,7 @@ import {
 } from "./progressHelpers";
 import { CompletionOptionsTab, SpeedLimiterTab } from "./download-progress-tabs";
 import { DownloadStatusTab } from "./download-status-tab";
+import { DownloadCompleteView } from "./download-complete-view";
 
 const PROGRESS_STATUS_KEYS = [
   "gid",
@@ -54,6 +56,8 @@ export interface DownloadProgressViewProps {
 
 export function DownloadProgressView({ gid }: DownloadProgressViewProps) {
   const speedUnit = useAppStore((state) => state.speedUnit);
+  const showCompletionDialog = useAppStore((state) => state.showCompletionDialog);
+  const setShowCompletionDialog = useAppStore((state) => state.setShowCompletionDialog);
 
   const [activeTab, setActiveTab] = useState<ProgressTabId>("status");
   const [download, setDownload] = useState<Aria2Download | null>(null);
@@ -67,6 +71,7 @@ export function DownloadProgressView({ gid }: DownloadProgressViewProps) {
   const [limiterEnabled, setLimiterEnabled] = useState(false);
   const [limiterKbps, setLimiterKbps] = useState(512);
   const [limiterLoaded, setLimiterLoaded] = useState(false);
+  const [completionDialogAllowed, setCompletionDialogAllowed] = useState<boolean | null>(null);
 
   const copiedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -184,17 +189,40 @@ export function DownloadProgressView({ gid }: DownloadProgressViewProps) {
   const progress =
     totalLength > 0 ? Math.min(100, (completedLength / totalLength) * 100) : download?.status === "complete" ? 100 : 0;
 
-  // Mirror percentage + filename to OS window title
+  const isComplete = download?.status === "complete";
+  const effectiveShowCompleteDialog = completionDialogAllowed ?? showCompletionDialog;
+
+  // Mirror percentage + filename (or "Download complete") to OS window title
   useEffect(() => {
     if (!download) return;
-    const title = formatProgressTitle(progress, fileName);
+    const title = isComplete ? "Download complete" : formatProgressTitle(progress, fileName);
     document.title = title;
     if (isTauri()) {
       import("@tauri-apps/api/window")
         .then(({ getCurrentWindow }) => getCurrentWindow().setTitle(title))
         .catch(() => {});
     }
-  }, [download, progress, fileName]);
+  }, [download, isComplete, progress, fileName]);
+
+  // Auto-resize standalone Tauri window to fit active state with zero clipping
+  useEffect(() => {
+    if (!isTauri()) return;
+    const width = isComplete ? 540 : 560;
+    const height = isComplete ? 280 : activeTab === "status" && showDetails ? 540 : 345;
+    import("@tauri-apps/api/window")
+      .then(({ getCurrentWindow, LogicalSize }) => {
+        try {
+          getCurrentWindow()
+            .setSize(new LogicalSize(width, height))
+            .catch((err) => {
+              console.debug("Progress window resize failed:", err);
+            });
+        } catch (err) {
+          console.debug("Progress window resize failed:", err);
+        }
+      })
+      .catch(() => {});
+  }, [isComplete, activeTab, showDetails]);
 
   const rawUri = download?.files?.[0]?.uris?.[0]?.uri;
   const safeRawUri = rawUri && !LOOPBACK_RANGE_PROXY_RE.test(rawUri) ? rawUri : undefined;
@@ -257,6 +285,35 @@ export function DownloadProgressView({ gid }: DownloadProgressViewProps) {
     }
   }, []);
 
+  // Re-check persisted showCompletionDialog when transitioning to complete; auto-close if disabled
+  useEffect(() => {
+    if (!isComplete) return;
+    let active = true;
+    getSettingsStore()
+      .then(async (store) => {
+        if (typeof store.reload === "function") {
+          try {
+            await store.reload();
+          } catch {
+            // Ignore reload errors in non-file stores
+          }
+        }
+        const stored = await store.get<boolean>("showCompletionDialog");
+        const allowed = stored !== null && stored !== undefined ? stored : true;
+        if (!active) return;
+        setCompletionDialogAllowed(allowed);
+        if (!allowed) {
+          handleCloseWindow();
+        }
+      })
+      .catch(() => {
+        if (active) setCompletionDialogAllowed(true);
+      });
+    return () => {
+      active = false;
+    };
+  }, [isComplete, handleCloseWindow]);
+
   const handleApplySpeedLimit = useCallback(
     async (enabled: boolean, kbps: number) => {
       const value = enabled ? `${kbps}K` : "0";
@@ -295,8 +352,29 @@ export function DownloadProgressView({ gid }: DownloadProgressViewProps) {
     );
   }
 
+  if (isComplete && download) {
+    if (completionDialogAllowed === false) {
+      return null;
+    }
+    return (
+      <DownloadCompleteView
+        address={displayUrl}
+        savedPath={filePath || ""}
+        dir={download.dir || ""}
+        totalBytes={totalLength || completedLength}
+        dontShowAgain={!effectiveShowCompleteDialog}
+        onToggleDontShowAgain={(checked) => {
+          const next = !checked;
+          setCompletionDialogAllowed(next);
+          void setShowCompletionDialog(next);
+        }}
+        onClose={handleCloseWindow}
+      />
+    );
+  }
+
   return (
-    <div className="flex-1 flex flex-col bg-background text-foreground h-full overflow-hidden select-none">
+    <div className="h-screen flex flex-col bg-background text-foreground overflow-hidden select-none">
       {/* Tab Bar */}
       <div
         role="tablist"

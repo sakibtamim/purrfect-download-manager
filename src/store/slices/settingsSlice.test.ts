@@ -139,13 +139,16 @@ describe('settingsSlice - autostart sync', () => {
     );
   });
 
-  it('defaults autoOpenProgressWindow to true and persists updates', async () => {
+  it('defaults autoOpenProgressWindow and showCompletionDialog to true and persists updates', async () => {
     const useTestStore = create<SettingsSlice>()((set, get, api) =>
       createSettingsSlice(set, get as () => DownloadState, api as unknown as StoreApi<DownloadState>)
     );
 
     expect(useTestStore.getState().autoOpenProgressWindow).toBe(true);
+    expect(useTestStore.getState().showCompletionDialog).toBe(true);
     await useTestStore.getState().setAutoOpenProgressWindow(false);
+    await useTestStore.getState().setShowCompletionDialog(false);
     expect(useTestStore.getState().autoOpenProgressWindow).toBe(false);
+    expect(useTestStore.getState().showCompletionDialog).toBe(false);
   });
 });

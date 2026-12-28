@@ -27,6 +27,7 @@ export interface SettingsSlice {
   startMinimized: boolean;
   showTaskbarProgress: boolean;
   autoOpenProgressWindow: boolean;
+  showCompletionDialog: boolean;
 
   initSettings: () => Promise<void>;
   setDefaultDownloadDir: (dir: string) => Promise<void>;
@@ -40,6 +41,7 @@ export interface SettingsSlice {
   setStartMinimized: (enabled: boolean) => Promise<void>;
   setShowTaskbarProgress: (enabled: boolean) => Promise<void>;
   setAutoOpenProgressWindow: (enabled: boolean) => Promise<void>;
+  setShowCompletionDialog: (enabled: boolean) => Promise<void>;
 }
 
 export const createSettingsSlice: StateCreator<DownloadState, [], [], SettingsSlice> = (set, get) => ({
@@ -54,6 +56,7 @@ export const createSettingsSlice: StateCreator<DownloadState, [], [], SettingsSl
   startMinimized: false,
   showTaskbarProgress: true,
   autoOpenProgressWindow: true,
+  showCompletionDialog: true,
 
   initSettings: async () => {
     if (initSettingsInFlight) {
@@ -83,6 +86,9 @@ export const createSettingsSlice: StateCreator<DownloadState, [], [], SettingsSl
       const storedAutoOpenProgress = await store.get<boolean>('autoOpenProgressWindow');
       const autoOpenProgressWindow =
         storedAutoOpenProgress !== null && storedAutoOpenProgress !== undefined ? storedAutoOpenProgress : true;
+      const storedShowCompletionDialog = await store.get<boolean>('showCompletionDialog');
+      const showCompletionDialog =
+        storedShowCompletionDialog !== null && storedShowCompletionDialog !== undefined ? storedShowCompletionDialog : true;
 
       let autoStartEnabled = false;
       try {
@@ -103,6 +109,7 @@ export const createSettingsSlice: StateCreator<DownloadState, [], [], SettingsSl
         startMinimized,
         showTaskbarProgress,
         autoOpenProgressWindow,
+        showCompletionDialog,
       });
 
       if (isTauri()) {
@@ -236,5 +243,12 @@ export const createSettingsSlice: StateCreator<DownloadState, [], [], SettingsSl
     await store.set('autoOpenProgressWindow', enabled);
     await store.save();
     set({ autoOpenProgressWindow: enabled });
+  },
+
+  setShowCompletionDialog: async (enabled: boolean) => {
+    const store = await getSettingsStore();
+    await store.set('showCompletionDialog', enabled);
+    await store.save();
+    set({ showCompletionDialog: enabled });
   },
 });
