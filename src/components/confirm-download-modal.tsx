@@ -3,7 +3,7 @@
 import { useState, useEffect, useRef } from "react";
 import { useRouter, usePathname } from "next/navigation";
 import { useAppStore } from "@/store";
-import type { AudioDownloadInput, StagedDownload } from "@/store/types";
+import type { StagedDownload } from "@/store/types";
 import { open } from "@tauri-apps/plugin-dialog";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, DialogFooter } from "@/components/ui/dialog";
 import { Button } from "@/components/ui/button";
@@ -11,170 +11,36 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Badge } from "@/components/ui/badge";
 import { DriveQuickPicker } from "@/components/drive-quick-picker";
-import { FolderOpen, CheckCircle2, ChevronDown, ChevronRight, ShieldCheck, ShieldAlert, Shield, Check, AlertCircle } from "lucide-react";
-import { type ChecksumAlgorithm, type DetectedChecksum, type SystemDrive, validateChecksum, decodeFilename, parseContentDispositionFilename, isPublicHttpUrl, sanitizeHeaderLines, sanitizeHeaderRecord, cn } from "@/lib/utils";
+import { FolderOpen, ShieldCheck, ShieldAlert, Shield, AlertCircle } from "lucide-react";
+import { type ChecksumAlgorithm, type DetectedChecksum, type SystemDrive, validateChecksum, parseContentDispositionFilename, isPublicHttpUrl, sanitizeHeaderLines } from "@/lib/utils";
 import { formatBytes } from "@/lib/downloadUiHelpers";
 import { loadSystemDrives } from "@/lib/drivePicker";
 import { fetchPublicUrl } from "@/lib/platform";
 import { checkUrlSafety } from "@/lib/safeBrowsing";
 import { type YtDlpFormat } from "@/lib/ytdlpClient";
+import {
+  type SecurityStatus,
+  mergeFormatHeaders,
+  getDefaultSelectedAudioUrls,
+  computeFormatTotalBytes,
+  isConfirmSubmitDisabled,
+  reconcileSelectedAudioUrls,
+  resolveInitialDownloadSelection,
+  getInitialFilename,
+  buildFormatAudioSelection,
+} from "./confirm-download/confirmDownloadHelpers";
+import { ConfirmDownloadMediaOptions } from "./confirm-download/confirm-download-media-options";
+import { ConfirmDownloadAdvancedOptions } from "./confirm-download/confirm-download-advanced-options";
 
-export function formatResolutionLabel(format: YtDlpFormat): string {
-  let width = format.width;
-  let height = format.height;
-
-  if ((!width || !height) && format.resolution) {
-    const dimMatch = format.resolution.match(/(\d+)\s*[xX×]\s*(\d+)/);
-    if (dimMatch) {
-      width = parseInt(dimMatch[1], 10);
-      height = parseInt(dimMatch[2], 10);
-    } else {
-      const pMatch = format.resolution.match(/(\d+)p/i);
-      if (pMatch) {
-        height = parseInt(pMatch[1], 10);
-      }
-    }
-  }
-
-  let label: string;
-  if ((width && width >= 3840) || (height && height >= 2160)) {
-    label = '4K (2160p)';
-  } else if ((width && width >= 2560) || (height && height >= 1440)) {
-    label = '1440p (2K)';
-  } else if ((width && width >= 1920) || (height && height >= 1000)) {
-    label = '1080p (Full HD)';
-  } else if ((width && width >= 1280) || (height && height >= 700)) {
-    label = '720p (HD)';
-  } else if ((width && width >= 800) || (height && height >= 450)) {
-    label = '480p';
-  } else if ((width && width >= 600) || (height && height >= 300)) {
-    label = '360p';
-  } else {
-    label = format.resolution || 'Standard Quality';
-  }
-
-  const sizeStr = format.fileSize > 0 
-    ? `${(format.fileSize / (1024 * 1024)).toFixed(1)} MB` 
-    : 'Unknown Size';
-
-  return `${label} • ${sizeStr} • ${format.ext.toUpperCase()}`;
-}
-
-export function mergeFormatHeaders(
-  baseHeaders: string[] = [],
-  formatHttpHeaders?: Record<string, string>
-): string[] {
-  const headers = sanitizeHeaderLines(baseHeaders);
-  if (!formatHttpHeaders) {
-    return headers;
-  }
-  const existingNames = new Set(
-    headers
-      .map(h => h.split(':')[0]?.trim().toLowerCase())
-      .filter(Boolean)
-  );
-  const sanitizedFormatHeaders = sanitizeHeaderRecord(formatHttpHeaders);
-  for (const [key, value] of Object.entries(sanitizedFormatHeaders)) {
-    const normalizedKey = key.toLowerCase();
-    if (!existingNames.has(normalizedKey)) {
-      headers.push(`${key}: ${value}`);
-      existingNames.add(normalizedKey);
-    }
-  }
-  return headers;
-}
-
-export function getDefaultSelectedAudioUrls(format?: YtDlpFormat): string[] {
-  if (!format?.audioTracks || format.audioTracks.length === 0) {
-    return [];
-  }
-  return format.audioTracks.map((track) => track.url);
-}
-
-export function computeFormatTotalBytes(format?: YtDlpFormat, selectedAudioUrls?: string[]): number {
-  if (!format) {
-    return 0;
-  }
-  if (format.videoFileSize !== undefined && format.audioTracks && format.audioTracks.length > 0) {
-    if (format.videoFileSize > 0) {
-      const selectedSet = new Set(selectedAudioUrls ?? getDefaultSelectedAudioUrls(format));
-      const audioBytes = format.audioTracks
-        .filter((track) => selectedSet.has(track.url))
-        .reduce((sum, track) => sum + (track.fileSize || 0), 0);
-      return format.videoFileSize + audioBytes;
-    }
-    const totalAudioBytes = format.audioTracks.reduce((sum, track) => sum + (track.fileSize || 0), 0);
-    return (format.fileSize || 0) > totalAudioBytes ? (format.fileSize || 0) : 0;
-  }
-  return format.fileSize || 0;
-}
-
-export function isConfirmSubmitDisabled(
-  securityStatus: 'scanning' | 'safe' | 'unsafe' | 'no-key' | 'error',
-  isSubmitting: boolean
-): boolean {
-  return securityStatus === 'unsafe' || securityStatus === 'scanning' || isSubmitting;
-}
-
-export function reconcileSelectedAudioUrls(
-  prevSelectedUrls: string[],
-  prevFormat?: YtDlpFormat,
-  nextFormat?: YtDlpFormat
-): string[] {
-  if (!nextFormat?.audioTracks || nextFormat.audioTracks.length === 0) {
-    return [];
-  }
-  if (!prevFormat?.audioTracks || prevFormat.audioTracks.length === 0 || prevSelectedUrls.length === 0) {
-    return getDefaultSelectedAudioUrls(nextFormat);
-  }
-  const prevUrlSet = new Set(prevSelectedUrls);
-  const selectedLanguages = new Set(
-    prevFormat.audioTracks
-      .filter((track) => prevUrlSet.has(track.url))
-      .map((track) => track.language)
-  );
-  const matchedUrls = nextFormat.audioTracks
-    .filter((track) => selectedLanguages.has(track.language))
-    .map((track) => track.url);
-  return matchedUrls.length > 0 ? matchedUrls : getDefaultSelectedAudioUrls(nextFormat);
-}
-
-export function resolveInitialDownloadSelection(staged: {
-  url: string;
-  fileSize?: number;
-  mediaFormats?: YtDlpFormat[];
-}): { selectedUrl: string; selectedFormatId: string; displaySize: string } {
-  const topFormat = staged.mediaFormats && staged.mediaFormats.length > 0 ? staged.mediaFormats[0] : null;
-  const selectedUrl = topFormat ? topFormat.url : staged.url;
-  const selectedFormatId = topFormat ? topFormat.format_id : "";
-  const topFormatBytes = topFormat
-    ? computeFormatTotalBytes(topFormat, getDefaultSelectedAudioUrls(topFormat))
-    : 0;
-  let displaySize: string;
-  if (topFormat && topFormatBytes > 0) {
-    displaySize = `${(topFormatBytes / (1024 * 1024)).toFixed(2)} MB`;
-  } else if (staged.fileSize && staged.fileSize > 0) {
-    displaySize = `${(staged.fileSize / (1024 * 1024)).toFixed(2)} MB`;
-  } else {
-    displaySize = "Unknown size";
-  }
-  return { selectedUrl, selectedFormatId, displaySize };
-}
-
-function getInitialFilename(stagedDownload: StagedDownload): string {
-  if (stagedDownload.filename) {
-    return decodeFilename(stagedDownload.filename);
-  }
-  if (stagedDownload.url) {
-    try {
-      const raw = new URL(stagedDownload.url).pathname.split('/').pop() || "Unknown";
-      return decodeFilename(raw);
-    } catch {
-      return "Unknown";
-    }
-  }
-  return "Unknown";
-}
+export {
+  formatResolutionLabel,
+  mergeFormatHeaders,
+  getDefaultSelectedAudioUrls,
+  computeFormatTotalBytes,
+  isConfirmSubmitDisabled,
+  reconcileSelectedAudioUrls,
+  resolveInitialDownloadSelection,
+} from "./confirm-download/confirmDownloadHelpers";
 
 interface ConfirmDownloadDialogContentProps {
   stagedDownload: StagedDownload;
@@ -201,7 +67,7 @@ function ConfirmDownloadDialogContent({ stagedDownload, onClose }: ConfirmDownlo
   const [isUserEditedFilename, setIsUserEditedFilename] = useState(false);
   const [isAdvancedOpen, setIsAdvancedOpen] = useState(Boolean(stagedDownload.checksum));
   const [displaySize, setDisplaySize] = useState<string>(initialSize);
-  const [securityStatus, setSecurityStatus] = useState<'scanning' | 'safe' | 'unsafe' | 'no-key' | 'error'>(() => {
+  const [securityStatus, setSecurityStatus] = useState<SecurityStatus>(() => {
     return useAppStore.getState().safeBrowsingApiKey ? 'scanning' : 'no-key';
   });
   const [threatDetails, setThreatDetails] = useState<string>('');
@@ -402,7 +268,6 @@ function ConfirmDownloadDialogContent({ stagedDownload, onClose }: ConfirmDownlo
     const currentFormat = stagedDownload.mediaFormats?.find(f => f.format_id === selectedFormatId);
     const urlToDownload = currentFormat?.url || stagedDownload.url;
     const finalDir = saveDir || "";
-    const audioUrl = currentFormat?.audioUrl;
 
     if (checksumDigest.trim()) {
       const c: DetectedChecksum = {
@@ -427,28 +292,10 @@ function ConfirmDownloadDialogContent({ stagedDownload, onClose }: ConfirmDownlo
     try {
       if (currentFormat) {
         const headers = mergeFormatHeaders(stagedDownload.headers || [], currentFormat.httpHeaders);
-        const selectedSet = new Set(selectedAudioUrls);
-        const selectedTracks = currentFormat.audioTracks?.length
-          ? currentFormat.audioTracks.filter((track) => selectedSet.has(track.url))
-          : [];
-        const effectiveTracks = selectedTracks.length > 0
-          ? selectedTracks
-          : currentFormat.audioTracks?.length
-            ? [currentFormat.audioTracks[0]]
-            : [];
-        const audioInputs: AudioDownloadInput[] | undefined = effectiveTracks.length > 0
-          ? effectiveTracks.map((track, idx) => ({
-              url: track.url,
-              ext: track.ext,
-              language: track.iso639_2,
-              label: track.label,
-              isDefault: effectiveTracks.length === 1
-                ? true
-                : track.isDefault || (idx === 0 && !effectiveTracks.some((t) => t.isDefault)),
-            }))
-          : undefined;
-        const effectiveAudioUrl = effectiveTracks[0]?.url ?? audioUrl;
-        const computedBytes = computeFormatTotalBytes(currentFormat, effectiveTracks.map((t) => t.url));
+        const { effectiveAudioUrl, audioInputs, computedBytes } = buildFormatAudioSelection(
+          currentFormat,
+          selectedAudioUrls
+        );
         await addDownload(
           urlToDownload,
           headers,
@@ -544,110 +391,16 @@ function ConfirmDownloadDialogContent({ stagedDownload, onClose }: ConfirmDownlo
             />
           </div>
 
-          {/* Quality / Resolution (for video/audio streams) */}
-          {stagedDownload.mediaFormats && stagedDownload.mediaFormats.length > 0 && (
-            <div className="space-y-1">
-              <div className="flex items-center justify-between gap-2">
-                <Label htmlFor="staged-quality" className="text-muted-foreground text-xs font-medium uppercase tracking-wide">
-                  Quality / Resolution
-                </Label>
-                {availableAudioTracks.length === 1 && availableAudioTracks[0].language !== 'und' && (
-                  <Badge variant="outline" className="text-[10px] py-0 px-1.5 font-normal text-muted-foreground">
-                    Audio: {availableAudioTracks[0].label}
-                  </Badge>
-                )}
-              </div>
-              <div className="relative">
-                <select 
-                  id="staged-quality"
-                  value={selectedFormatId}
-                  onChange={handleFormatChange}
-                  className="w-full appearance-none bg-background border border-border text-foreground rounded-md px-3 py-1.5 pr-8 text-sm focus:ring-1 focus:ring-primary outline-none cursor-pointer h-9"
-                >
-                  {stagedDownload.mediaFormats.map(format => (
-                    <option key={format.format_id} value={format.format_id} className="bg-card text-foreground py-1">
-                      {formatResolutionLabel(format)}
-                    </option>
-                  ))}
-                </select>
-                <ChevronDown className="w-4 h-4 text-muted-foreground absolute right-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-              </div>
-            </div>
-          )}
-
-          {/* Audio Tracks (when multiple languages are available) */}
-          {availableAudioTracks.length >= 2 && (
-            <div className="space-y-1.5">
-              <div className="flex items-center justify-between gap-2">
-                <div className="flex items-center gap-1.5">
-                  <Label className="text-muted-foreground text-xs font-medium uppercase tracking-wide">
-                    Audio Tracks
-                  </Label>
-                  <Badge variant="secondary" className="text-[10px] py-0 px-1.5 font-normal">
-                    {selectedAudioUrls.length} of {availableAudioTracks.length} selected
-                  </Badge>
-                </div>
-                <button
-                  type="button"
-                  onClick={handleToggleAllAudioTracks}
-                  className="text-[11px] font-medium text-primary hover:underline cursor-pointer"
-                >
-                  {allAudioSelected ? "Default Only" : "All Languages"}
-                </button>
-              </div>
-              <div className="flex flex-wrap items-center gap-1.5">
-                {availableAudioTracks.map((track) => {
-                  const isSelected = selectedAudioUrls.includes(track.url);
-                  const isLastSelected = isSelected && selectedAudioUrls.length <= 1;
-                  const sizeLabel = track.fileSize > 0 ? formatBytes(track.fileSize, 1) : null;
-                  return (
-                    <button
-                      key={track.format_id || track.url}
-                      type="button"
-                      onClick={() => handleToggleAudioTrack(track.url)}
-                      aria-pressed={isSelected}
-                      aria-disabled={isLastSelected || undefined}
-                      title={isLastSelected ? "At least one audio track is required" : `${track.label} (${track.iso639_2})`}
-                      className={cn(
-                        "inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[11px] font-medium border transition-colors",
-                        isLastSelected ? "cursor-not-allowed" : "cursor-pointer",
-                        isSelected
-                          ? "bg-primary/15 border-primary/40 text-primary font-semibold"
-                          : "bg-muted/50 hover:bg-muted border-border/60 text-muted-foreground hover:text-foreground"
-                      )}
-                    >
-                      <span
-                        className={cn(
-                          "inline-flex items-center justify-center w-3.5 h-3.5 rounded-sm border",
-                          isSelected
-                            ? "bg-primary border-primary text-primary-foreground"
-                            : "border-muted-foreground/40"
-                        )}
-                      >
-                        {isSelected && <Check className="w-2.5 h-2.5" />}
-                      </span>
-                      <span>{track.label}</span>
-                      {track.isDefault && !track.isDubbed && (
-                        <span className="text-[9px] uppercase tracking-wider px-1 py-0 rounded bg-primary/15 text-primary font-semibold">
-                          Original
-                        </span>
-                      )}
-                      {track.isDubbed && (
-                        <span className="text-[9px] uppercase tracking-wider px-1 py-0 rounded bg-muted text-muted-foreground font-medium">
-                          Dubbed
-                        </span>
-                      )}
-                      {sizeLabel && (
-                        <span className="text-[10px] opacity-75 font-normal">
-                          • {sizeLabel}
-                        </span>
-                      )}
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-          )}
+          <ConfirmDownloadMediaOptions
+            mediaFormats={stagedDownload.mediaFormats}
+            selectedFormatId={selectedFormatId}
+            availableAudioTracks={availableAudioTracks}
+            selectedAudioUrls={selectedAudioUrls}
+            allAudioSelected={allAudioSelected}
+            onFormatChange={handleFormatChange}
+            onToggleAudioTrack={handleToggleAudioTrack}
+            onToggleAllAudioTracks={handleToggleAllAudioTracks}
+          />
 
           {/* Save Location */}
           <div className="space-y-1">
@@ -687,92 +440,24 @@ function ConfirmDownloadDialogContent({ stagedDownload, onClose }: ConfirmDownlo
             </div>
           )}
 
-          {/* Advanced Disclosure (Checksum & Source URL) */}
-          <div className="border-t border-border/60 pt-2">
-            <button
-              type="button"
-              onClick={() => setIsAdvancedOpen(!isAdvancedOpen)}
-              className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground hover:text-foreground transition-colors w-full text-left py-1"
-              aria-expanded={isAdvancedOpen}
-            >
-              {isAdvancedOpen ? <ChevronDown className="w-3.5 h-3.5 shrink-0" /> : <ChevronRight className="w-3.5 h-3.5 shrink-0" />}
-              <span>Advanced Options (Checksum, Source URL)</span>
-              {checksumDigest && (
-                <Badge variant="outline" className="ml-auto text-[10px] py-0 h-4 text-emerald-500 bg-emerald-500/10 border-emerald-500/20 font-normal">
-                  Checksum set
-                </Badge>
-              )}
-            </button>
-
-            {isAdvancedOpen && (
-              <div className="space-y-3 pt-2.5 pl-5">
-                {/* Source URL */}
-                <div className="space-y-1">
-                  <div className="flex items-center justify-between">
-                    <Label htmlFor="staged-source-url" className="text-muted-foreground text-[11px] uppercase tracking-wide">
-                      Source URL
-                    </Label>
-                    <Badge variant="outline" className="text-[10px] py-0 h-4 font-normal text-muted-foreground">
-                      {stagedDownload.sourceUrl ? "Source Page" : "Direct Stream"}
-                    </Badge>
-                  </div>
-                  <div 
-                    id="staged-source-url"
-                    className="text-xs font-mono break-all bg-background/80 p-2 rounded border border-border max-h-16 overflow-y-auto select-all text-muted-foreground" 
-                    title={stagedDownload.sourceUrl || selectedFormatUrl || stagedDownload.url}
-                  >
-                    {stagedDownload.sourceUrl || selectedFormatUrl || stagedDownload.url}
-                  </div>
-                </div>
-
-                {/* Checksum */}
-                <div className="space-y-1">
-                  <div className="flex items-center justify-between">
-                    <Label htmlFor="staged-checksum" className="text-muted-foreground text-[11px] uppercase tracking-wide">
-                      Checksum (Hash)
-                    </Label>
-                    {checksumSource && checksumSource !== "manual" && (
-                      <Badge variant="outline" className="text-emerald-500 bg-emerald-500/10 border-emerald-500/20 text-[10px] py-0 h-4">
-                        <CheckCircle2 className="w-3 h-3 mr-1" /> Auto-Detected
-                      </Badge>
-                    )}
-                  </div>
-                  <div className="flex gap-2">
-                    <div className="relative shrink-0">
-                      <select 
-                        value={checksumAlgorithm}
-                        onChange={e => {
-                          setChecksumAlgorithm(e.target.value as ChecksumAlgorithm);
-                          setChecksumSource("manual");
-                          setSubmitError("");
-                        }}
-                        aria-label="Checksum algorithm"
-                        className="appearance-none bg-background border border-border text-foreground text-xs rounded-md pl-2.5 pr-7 py-1.5 h-8 focus:outline-none focus:ring-1 focus:ring-primary cursor-pointer"
-                      >
-                        <option value="md5">MD5</option>
-                        <option value="sha1">SHA-1</option>
-                        <option value="sha224">SHA-224</option>
-                        <option value="sha256">SHA-256</option>
-                        <option value="sha384">SHA-384</option>
-                        <option value="sha512">SHA-512</option>
-                      </select>
-                      <ChevronDown className="w-3 h-3 text-muted-foreground absolute right-2 top-1/2 -translate-y-1/2 pointer-events-none" />
-                    </div>
-                    <Input 
-                      id="staged-checksum"
-                      value={checksumDigest} 
-                      onChange={(e) => {
-                        setChecksumDigest(e.target.value);
-                        setChecksumSource("manual");
-                      }}
-                      placeholder="Expected hash digest..." 
-                      className="bg-background border-border text-foreground font-mono text-xs flex-1 h-8"
-                    />
-                  </div>
-                </div>
-              </div>
-            )}
-          </div>
+          <ConfirmDownloadAdvancedOptions
+            isOpen={isAdvancedOpen}
+            onToggle={() => setIsAdvancedOpen(!isAdvancedOpen)}
+            sourceUrlLabel={stagedDownload.sourceUrl ? "Source Page" : "Direct Stream"}
+            displayUrl={stagedDownload.sourceUrl || selectedFormatUrl || stagedDownload.url}
+            checksumAlgorithm={checksumAlgorithm}
+            checksumDigest={checksumDigest}
+            checksumSource={checksumSource}
+            onChecksumAlgorithmChange={(algorithm) => {
+              setChecksumAlgorithm(algorithm);
+              setChecksumSource("manual");
+              setSubmitError("");
+            }}
+            onChecksumDigestChange={(digest) => {
+              setChecksumDigest(digest);
+              setChecksumSource("manual");
+            }}
+          />
         </div>
 
         {submitError && (
