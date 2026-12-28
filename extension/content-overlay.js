@@ -24,6 +24,9 @@
     .pdm-action:focus-visible, .pdm-icon-btn:focus-visible { outline: 2px solid #c4b5fd; outline-offset: 2px; }
     .pdm-action.sent { background: linear-gradient(135deg, #16a34a, #15803d); }
     .pdm-action.error { background: linear-gradient(135deg, #dc2626, #b91c1c); }
+    .pdm-btn-glyph { display: inline-flex; align-items: center; justify-content: center; width: 12px; height: 12px; flex-shrink: 0; font-size: 11px; line-height: 1; }
+    .pdm-spinner { display: inline-block; width: 10px; height: 10px; box-sizing: border-box; border: 2px solid rgba(255, 255, 255, 0.35); border-top-color: #fff; border-radius: 50%; animation: pdm-spin 0.65s linear infinite; }
+    @keyframes pdm-spin { to { transform: rotate(360deg); } }
     .pdm-icon-btn { all: unset; display: inline-flex; align-items: center; justify-content: center; width: 20px; height: 20px; border-radius: 999px; color: #c4b5fd; font-size: 11px; font-weight: 700; line-height: 1; cursor: pointer; transition: background 0.15s ease, color 0.15s ease; }
     .pdm-icon-btn:hover { background: rgba(139, 92, 246, 0.25); color: #fff; }
     .pdm-tip { display: none; max-width: 220px; padding: 7px 10px; border-radius: 10px; background: rgba(18, 16, 26, 0.96); border: 1px solid rgba(139, 92, 246, 0.4); box-shadow: 0 8px 20px rgba(0, 0, 0, 0.4); color: #d4d4d8; font-size: 11px; line-height: 1.4; }
@@ -43,6 +46,9 @@
     .pdm-media-btn:focus-visible, .pdm-media-icon:focus-visible, .pdm-stream-item:focus-visible { outline: 2px solid #c4b5fd; outline-offset: 2px; }
     .pdm-media-btn.sent { background: linear-gradient(135deg, #16a34a, #15803d); }
     .pdm-media-btn.error { background: linear-gradient(135deg, #dc2626, #b91c1c); }
+    .pdm-btn-glyph { display: inline-flex; align-items: center; justify-content: center; width: 12px; height: 12px; flex-shrink: 0; font-size: 11px; line-height: 1; }
+    .pdm-spinner { display: inline-block; width: 10px; height: 10px; box-sizing: border-box; border: 2px solid rgba(255, 255, 255, 0.35); border-top-color: #fff; border-radius: 50%; animation: pdm-spin 0.65s linear infinite; }
+    @keyframes pdm-spin { to { transform: rotate(360deg); } }
     .pdm-count-pill { display: inline-flex; align-items: center; justify-content: center; min-width: 16px; height: 16px; padding: 0 4px; border-radius: 999px; background: rgba(9, 9, 11, 0.45); color: #ede9fe; font-size: 10px; font-weight: 700; }
     .pdm-count-pill[hidden] { display: none; }
     .pdm-media-icon { all: unset; display: inline-flex; align-items: center; justify-content: center; width: 20px; height: 20px; border-radius: 999px; color: #c4b5fd; font-size: 11px; font-weight: 700; line-height: 1; cursor: pointer; transition: background 0.15s ease, color 0.15s ease; }
@@ -95,10 +101,27 @@
     }
   }
 
+  const CHIP_DEFAULT_TITLE = "Download selected file(s) with PDM";
+  const MEDIA_DEFAULT_TITLE = "Download this video/audio with PDM";
+
+  function setButtonGlyph(glyphEl, state) {
+    if (!glyphEl) return;
+    glyphEl.textContent = "";
+    if (state === "pending") {
+      const spinner = document.createElement("span");
+      spinner.className = "pdm-spinner";
+      spinner.setAttribute("aria-hidden", "true");
+      glyphEl.appendChild(spinner);
+      return;
+    }
+    glyphEl.textContent = state === "sent" ? "✓" : state === "error" ? "!" : "▶";
+  }
+
   function createOverlayManager(deps) {
     let chipHost = null;
     let chipContainer = null;
     let chipDownloadBtn = null;
+    let chipGlyphEl = null;
     let chipDownloadLabel = null;
     let chipTipEl = null;
     let chipUrls = [];
@@ -108,6 +131,7 @@
     let mediaHost = null;
     let mediaWrap = null;
     let mediaPillBtn = null;
+    let mediaGlyphEl = null;
     let mediaPillLabel = null;
     let mediaCountPill = null;
     let mediaStreamMenu = null;
@@ -143,20 +167,24 @@
       chipDownloadBtn = document.createElement("button");
       chipDownloadBtn.type = "button";
       chipDownloadBtn.className = "pdm-action";
-      chipDownloadBtn.title = "Download selected file(s) with PDM";
+      chipDownloadBtn.title = CHIP_DEFAULT_TITLE;
 
-      const playGlyph = document.createElement("span");
-      playGlyph.textContent = "▶";
-      playGlyph.setAttribute("aria-hidden", "true");
+      chipGlyphEl = document.createElement("span");
+      chipGlyphEl.className = "pdm-btn-glyph";
+      chipGlyphEl.setAttribute("aria-hidden", "true");
+      setButtonGlyph(chipGlyphEl, "idle");
       chipDownloadLabel = document.createElement("span");
       chipDownloadLabel.textContent = "Download with PDM";
-      chipDownloadBtn.appendChild(playGlyph);
+      chipDownloadBtn.appendChild(chipGlyphEl);
       chipDownloadBtn.appendChild(chipDownloadLabel);
 
       chipDownloadBtn.addEventListener("click", async () => {
         if (chipUrls.length === 0) return;
+        clearTimeout(chipHideTimer);
         chipDownloadBtn.disabled = true;
-        chipDownloadLabel.textContent = "Sending...";
+        chipDownloadBtn.classList.remove("sent", "error");
+        chipDownloadBtn.title = CHIP_DEFAULT_TITLE;
+        setButtonGlyph(chipGlyphEl, "pending");
         const res = await sendMessageAsync({
           type: "DOWNLOAD_BATCH",
           urls: chipUrls,
@@ -166,21 +194,20 @@
         chipDownloadBtn.disabled = false;
         if (res && res.ok) {
           chipDownloadBtn.classList.add("sent");
-          const count = typeof res.count === "number" ? res.count : chipUrls.length;
-          chipDownloadLabel.textContent = count > 1 ? `Sent ${count}` : "Sent!";
-          clearTimeout(chipHideTimer);
+          setButtonGlyph(chipGlyphEl, "sent");
           chipHideTimer = setTimeout(() => {
             dismissedSelectionKey = getSelectionKey(chipUrls);
             hideSelectionChip();
-          }, 900);
+          }, 1000);
         } else {
           chipDownloadBtn.classList.add("error");
-          chipDownloadLabel.textContent = res?.reason === "offline" ? "PDM offline" : "Failed";
-          clearTimeout(chipHideTimer);
+          chipDownloadBtn.title = res?.reason === "offline" ? "PDM Offline" : "Error";
+          setButtonGlyph(chipGlyphEl, "error");
           chipHideTimer = setTimeout(() => {
             chipDownloadBtn.classList.remove("error");
-            updateChipLabel();
-          }, 1500);
+            chipDownloadBtn.title = CHIP_DEFAULT_TITLE;
+            setButtonGlyph(chipGlyphEl, "idle");
+          }, 1400);
         }
       });
 
@@ -239,8 +266,10 @@
       if (chipTipEl) chipTipEl.classList.remove("visible");
       if (chipDownloadBtn) {
         chipDownloadBtn.classList.remove("sent", "error");
+        chipDownloadBtn.title = CHIP_DEFAULT_TITLE;
         chipDownloadBtn.disabled = false;
       }
+      setButtonGlyph(chipGlyphEl, "idle");
     }
 
     function showSelectionChipForRange(urls, rect) {
@@ -253,7 +282,9 @@
       chipUrls = urls;
       updateChipLabel();
       chipDownloadBtn.classList.remove("sent", "error");
+      chipDownloadBtn.title = CHIP_DEFAULT_TITLE;
       chipDownloadBtn.disabled = false;
+      setButtonGlyph(chipGlyphEl, "idle");
       chipTipEl.classList.remove("visible");
 
       const vw = window.innerWidth || 1024;
@@ -272,24 +303,38 @@
       chipContainer.classList.add("visible");
     }
 
-    function flashMediaStatus(kind, text) {
-      if (!mediaPillBtn || !mediaPillLabel) return;
+    function resetMediaButtonIdle() {
+      if (mediaPillBtn) {
+        mediaPillBtn.classList.remove("sent", "error");
+        mediaPillBtn.title = MEDIA_DEFAULT_TITLE;
+        mediaPillBtn.disabled = false;
+      }
+      setButtonGlyph(mediaGlyphEl, "idle");
+    }
+
+    function flashMediaStatus(kind, reasonTitle) {
+      if (!mediaPillBtn) return;
       clearTimeout(mediaStatusTimer);
       mediaPillBtn.classList.remove("sent", "error");
       mediaPillBtn.classList.add(kind);
-      mediaPillLabel.textContent = text;
-      mediaStatusTimer = setTimeout(() => {
-        mediaPillBtn.classList.remove("sent", "error");
-        mediaPillLabel.textContent = "Download with PDM";
-      }, kind === "sent" ? 1200 : 1400);
+      mediaPillBtn.title = kind === "error" ? (reasonTitle || "Error") : MEDIA_DEFAULT_TITLE;
+      setButtonGlyph(mediaGlyphEl, kind);
+      mediaStatusTimer = setTimeout(resetMediaButtonIdle, kind === "sent" ? 1000 : 1400);
     }
 
     async function sendGrabPayload(payload) {
       closeDropdown();
-      mediaPillLabel.textContent = "Sending...";
+      clearTimeout(mediaStatusTimer);
+      if (mediaPillBtn) {
+        mediaPillBtn.classList.remove("sent", "error");
+        mediaPillBtn.title = MEDIA_DEFAULT_TITLE;
+        mediaPillBtn.disabled = true;
+      }
+      setButtonGlyph(mediaGlyphEl, "pending");
       const res = await sendMessageAsync(payload);
+      if (mediaPillBtn) mediaPillBtn.disabled = false;
       if (res && res.ok) {
-        flashMediaStatus("sent", "Sent to PDM");
+        flashMediaStatus("sent");
       } else {
         flashMediaStatus("error", res?.reason === "offline" ? "PDM Offline" : "Error");
       }
@@ -364,18 +409,19 @@
       mediaPillBtn = document.createElement("button");
       mediaPillBtn.type = "button";
       mediaPillBtn.className = "pdm-media-btn";
-      mediaPillBtn.title = "Download this video/audio with PDM";
+      mediaPillBtn.title = MEDIA_DEFAULT_TITLE;
       mediaPillBtn.setAttribute("aria-expanded", "false");
 
-      const arrow = document.createElement("span");
-      arrow.textContent = "▶";
-      arrow.setAttribute("aria-hidden", "true");
+      mediaGlyphEl = document.createElement("span");
+      mediaGlyphEl.className = "pdm-btn-glyph";
+      mediaGlyphEl.setAttribute("aria-hidden", "true");
+      setButtonGlyph(mediaGlyphEl, "idle");
       mediaPillLabel = document.createElement("span");
       mediaPillLabel.textContent = "Download with PDM";
       mediaCountPill = document.createElement("span");
       mediaCountPill.className = "pdm-count-pill";
       mediaCountPill.hidden = true;
-      mediaPillBtn.appendChild(arrow);
+      mediaPillBtn.appendChild(mediaGlyphEl);
       mediaPillBtn.appendChild(mediaPillLabel);
       mediaPillBtn.appendChild(mediaCountPill);
 
@@ -491,10 +537,11 @@
 
     function hideMediaPill() {
       mediaHovering = false;
+      clearTimeout(mediaStatusTimer);
       closeDropdown();
       if (mediaWrap) mediaWrap.classList.remove("visible");
       if (mediaTipEl) mediaTipEl.classList.remove("visible");
-      if (mediaPillBtn) mediaPillBtn.classList.remove("sent", "error");
+      resetMediaButtonIdle();
     }
 
     function isPointInsideMediaBar(x, y) {
