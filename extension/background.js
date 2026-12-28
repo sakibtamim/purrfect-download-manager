@@ -1,294 +1,604 @@
-// Cache state to avoid async delay on every download
-let pdmEnabled = true;
-chrome.storage.local.get("pdm_enabled").then(data => {
-  if (data.pdm_enabled !== undefined) pdmEnabled = data.pdm_enabled;
-});
+const PDM_APP_ID = "purrfect-download-manager";
+const PDM_PROTOCOL_VERSION = 1;
+const PDM_PORT_START = 6801;
+const PDM_PORT_END = 6810;
+const PDM_HEALTH_TIMEOUT_MS = 250;
+const PDM_REQUEST_TIMEOUT_MS = 2000;
+
+const MAX_SNIFFED_HASHES = 200;
+const HASH_TTL_MS = 10 * 60 * 1000;
+
+const STORAGE_KEYS = {
+  ENABLED: "pdm_enabled",
+  PAIRING_TOKEN: "pairingToken",
+  TOKEN_REJECTED: "pdm_token_rejected",
+};
+
+const VALID_ALGO_LENGTHS = {
+  md5: 32,
+  sha1: 40,
+  sha224: 56,
+  sha256: 64,
+  sha384: 96,
+  sha512: 128,
+};
+
+const HEX_DIGEST_REGEX = /^[a-fA-F0-9]+$/;
+
+// Persisted state hydrated safely before any MV3 interception
+let pdmEnabled = false;
+let pairingToken = "";
+let storageHydrated = false;
+let storageReadyPromise = null;
+
+function hydrateState() {
+  if (!storageReadyPromise) {
+    storageReadyPromise = (async () => {
+      try {
+        const data = await chrome.storage.local.get([
+          STORAGE_KEYS.ENABLED,
+          STORAGE_KEYS.PAIRING_TOKEN,
+        ]);
+        pdmEnabled = data[STORAGE_KEYS.ENABLED] !== false;
+        pairingToken =
+          typeof data[STORAGE_KEYS.PAIRING_TOKEN] === "string"
+            ? data[STORAGE_KEYS.PAIRING_TOKEN].trim()
+            : "";
+        storageHydrated = true;
+      } catch (err) {
+        console.warn("Failed to hydrate PDM extension storage:", err);
+        // Reset promise so a future download attempt can retry hydration
+        storageReadyPromise = null;
+      }
+    })();
+  }
+  return storageReadyPromise;
+}
+
+async function ensureStateLoaded() {
+  if (!storageHydrated) {
+    await hydrateState();
+  }
+}
+
+hydrateState();
+
 chrome.storage.onChanged.addListener((changes, namespace) => {
-  if (namespace === 'local' && changes.pdm_enabled) {
-    pdmEnabled = changes.pdm_enabled.newValue;
+  if (namespace !== "local") return;
+  if (changes[STORAGE_KEYS.ENABLED]) {
+    pdmEnabled = changes[STORAGE_KEYS.ENABLED].newValue !== false;
+    storageHydrated = true;
+  }
+  if (changes[STORAGE_KEYS.PAIRING_TOKEN]) {
+    const nextToken = changes[STORAGE_KEYS.PAIRING_TOKEN].newValue;
+    pairingToken = typeof nextToken === "string" ? nextToken.trim() : "";
+    storageHydrated = true;
   }
 });
 
-// Cache for dynamically sniffed hashes from content script
-// We store by multiple keys for fuzzy matching after redirects
+// Bounded LRU cache for dynamically sniffed hashes scoped by URL / origin
 const sniffedHashes = new Map();
 
-function storeHash(url, checksum) {
-  if (!checksum || !checksum.algorithm || !checksum.digest) return;
-  
-  // checksum is { algorithm, digest, source, timestamp }
-  const entry = { ...checksum, timestamp: Date.now() };
-  sniffedHashes.set(url, entry);
-
-  // Also store by URL path (without query params) for redirect tolerance
-  try {
-    const parsed = new URL(url);
-    const pathKey = parsed.origin + parsed.pathname;
-    sniffedHashes.set(pathKey, entry);
-
-    // Also store by just the filename for maximum fuzziness
-    const segments = parsed.pathname.split('/').filter(Boolean);
-    if (segments.length > 0) {
-      const filename = segments[segments.length - 1];
-      if (filename.length > 3) {
-        sniffedHashes.set("__filename__" + filename, entry);
-      }
+function pruneExpiredHashes(now = Date.now()) {
+  for (const [key, entry] of sniffedHashes) {
+    if (!entry || now > entry.expiresAt) {
+      sniffedHashes.delete(key);
     }
-  } catch { /* invalid URL, skip */ }
+  }
+}
 
-  // Automatically clean up old hashes after 10 minutes
-  setTimeout(() => {
-    sniffedHashes.delete(url);
-    try {
-      const parsed = new URL(url);
-      sniffedHashes.delete(parsed.origin + parsed.pathname);
-      const segments = parsed.pathname.split('/').filter(Boolean);
-      if (segments.length > 0) {
-        const filename = segments[segments.length - 1];
-        if (filename.length > 3) {
-          sniffedHashes.delete("__filename__" + filename);
-        }
-      }
-    } catch { /* ignore */ }
-  }, 10 * 60 * 1000);
+function setHashEntry(key, checksum) {
+  if (!key) return;
+  const now = Date.now();
+  if (sniffedHashes.has(key)) {
+    sniffedHashes.delete(key);
+  } else if (sniffedHashes.size >= MAX_SNIFFED_HASHES) {
+    pruneExpiredHashes(now);
+    while (sniffedHashes.size >= MAX_SNIFFED_HASHES) {
+      const oldestKey = sniffedHashes.keys().next().value;
+      if (oldestKey === undefined) break;
+      sniffedHashes.delete(oldestKey);
+    }
+  }
+  sniffedHashes.set(key, {
+    checksum,
+    expiresAt: now + HASH_TTL_MS,
+  });
+}
+
+function getHashEntry(key) {
+  if (!key) return null;
+  const entry = sniffedHashes.get(key);
+  if (!entry) return null;
+  if (Date.now() > entry.expiresAt) {
+    sniffedHashes.delete(key);
+    return null;
+  }
+  // Refresh LRU order
+  sniffedHashes.delete(key);
+  sniffedHashes.set(key, entry);
+  return entry.checksum;
+}
+
+function isHttpUrl(url) {
+  if (!url || typeof url !== "string") return false;
+  try {
+    const parsed = new URL(url.trim());
+    return parsed.protocol === "http:" || parsed.protocol === "https:";
+  } catch {
+    return false;
+  }
+}
+
+function isSupportedDownloadUrl(url) {
+  // Desktop bridge /download accepts http: and https: URLs only
+  return isHttpUrl(url);
+}
+
+function sanitizeFilename(rawName) {
+  if (!rawName || typeof rawName !== "string") return "";
+  const cleaned = rawName.split(/[/\\]/).pop() || "";
+  return cleaned.trim();
+}
+
+function parseUrlParts(rawUrl) {
+  if (!rawUrl || typeof rawUrl !== "string") return null;
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return null;
+    }
+    return {
+      origin: parsed.origin,
+      pathname: parsed.pathname,
+      urlKey: `url:${parsed.origin}${parsed.pathname}${parsed.search}`,
+      pathKey: `path:${parsed.origin}${parsed.pathname}`,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function isValidChecksum(checksum) {
+  if (!checksum || typeof checksum !== "object") return false;
+  const algorithm =
+    typeof checksum.algorithm === "string"
+      ? checksum.algorithm.toLowerCase()
+      : "";
+  const digest = typeof checksum.digest === "string" ? checksum.digest.trim() : "";
+  const expectedLength = VALID_ALGO_LENGTHS[algorithm];
+  if (!expectedLength || digest.length !== expectedLength) return false;
+  return HEX_DIGEST_REGEX.test(digest);
+}
+
+function normalizeChecksum(checksum) {
+  return {
+    algorithm: checksum.algorithm.toLowerCase(),
+    digest: checksum.digest.trim().toLowerCase(),
+    source:
+      typeof checksum.source === "string" ? checksum.source.slice(0, 32) : "dom",
+    timestamp: Date.now(),
+  };
+}
+
+function storeHash(url, checksum, explicitFilename) {
+  if (!isHttpUrl(url) || !isValidChecksum(checksum)) return;
+  const parts = parseUrlParts(url);
+  if (!parts) return;
+
+  const entry = normalizeChecksum(checksum);
+  const safeExplicitName = sanitizeFilename(explicitFilename);
+
+  if (safeExplicitName) {
+    // Checksum-file entries are scoped strictly to the file's origin + filename
+    if (safeExplicitName.length > 3) {
+      setHashEntry(`file:${parts.origin}::${safeExplicitName}`, entry);
+    }
+    return;
+  }
+
+  setHashEntry(parts.urlKey, entry);
+  setHashEntry(parts.pathKey, entry);
+
+  const segments = parts.pathname.split("/").filter(Boolean);
+  if (segments.length > 0) {
+    const filename = sanitizeFilename(segments[segments.length - 1]);
+    if (filename.length > 3) {
+      setHashEntry(`file:${parts.origin}::${filename}`, entry);
+    }
+  }
 }
 
 function lookupHash(downloadUrl, finalUrl, filename, referrer) {
+  const downloadParts = parseUrlParts(downloadUrl);
+  const finalParts = parseUrlParts(finalUrl);
+  const referrerParts = parseUrlParts(referrer);
+
   // 1. Exact URL match
-  let hash = sniffedHashes.get(downloadUrl);
-  if (hash) return hash;
-
-  // 2. Final URL match (after redirects)
-  if (finalUrl) {
-    hash = sniffedHashes.get(finalUrl);
-    if (hash) return hash;
+  if (downloadParts) {
+    const match = getHashEntry(downloadParts.urlKey);
+    if (match) return match;
+  }
+  if (finalParts) {
+    const match = getHashEntry(finalParts.urlKey);
+    if (match) return match;
   }
 
-  // 3. Try without query params
-  try {
-    const parsed = new URL(downloadUrl);
-    hash = sniffedHashes.get(parsed.origin + parsed.pathname);
-    if (hash) return hash;
-  } catch { /* ignore */ }
-
-  if (finalUrl) {
-    try {
-      const parsed = new URL(finalUrl);
-      hash = sniffedHashes.get(parsed.origin + parsed.pathname);
-      if (hash) return hash;
-    } catch { /* ignore */ }
+  // 2. Origin + path match (without query params)
+  if (downloadParts) {
+    const match = getHashEntry(downloadParts.pathKey);
+    if (match) return match;
+  }
+  if (finalParts) {
+    const match = getHashEntry(finalParts.pathKey);
+    if (match) return match;
   }
 
-  // 4. Try by filename (most forgiving - handles full redirects to CDNs)
-  if (filename) {
-    const cleanName = filename.split(/[/\\]/).pop();
-    if (cleanName) {
-      hash = sniffedHashes.get("__filename__" + cleanName);
-      if (hash) return hash;
+  // 3. Same-origin filename match ONLY when origin matches the download URL / final URL
+  const cleanName = sanitizeFilename(filename);
+  const downloadPathName = downloadParts
+    ? sanitizeFilename(downloadParts.pathname)
+    : "";
+  const finalPathName = finalParts ? sanitizeFilename(finalParts.pathname) : "";
+
+  if (downloadParts) {
+    const targetName = cleanName || downloadPathName;
+    if (targetName) {
+      const match = getHashEntry(`file:${downloadParts.origin}::${targetName}`);
+      if (match) return match;
+    }
+  }
+  if (finalParts && (!downloadParts || finalParts.origin !== downloadParts.origin)) {
+    const targetName = cleanName || finalPathName;
+    if (targetName) {
+      const match = getHashEntry(`file:${finalParts.origin}::${targetName}`);
+      if (match) return match;
     }
   }
 
-  // 5. Try by referrer
-  if (referrer) {
-    hash = sniffedHashes.get(referrer);
-    if (hash) return hash;
-    
-    // Check origin+path of referrer
-    try {
-      const parsed = new URL(referrer);
-      hash = sniffedHashes.get(parsed.origin + parsed.pathname);
-      if (hash) return hash;
-    } catch { /* ignore */ }
+  // 4. Exact URL / path match on referrer (handles single-file auto-download pages)
+  if (referrerParts) {
+    const exactRef = getHashEntry(referrerParts.urlKey);
+    if (exactRef) return exactRef;
+    const pathRef = getHashEntry(referrerParts.pathKey);
+    if (pathRef) return pathRef;
   }
 
   return null;
 }
 
-chrome.runtime.onMessage.addListener((message) => {
-  if (message.type === "HASH_FOUND" && message.url && message.checksum) {
-    storeHash(message.url, message.checksum);
+chrome.runtime.onMessage.addListener((message, sender) => {
+  if (!sender || sender.id !== chrome.runtime.id) return;
+  if (!message || typeof message !== "object") return;
+  if (message.type !== "HASH_FOUND") return;
+  if (!isHttpUrl(message.url) || !isValidChecksum(message.checksum)) return;
+  if (message.filename !== undefined && typeof message.filename !== "string") {
+    return;
   }
+
+  storeHash(message.url, message.checksum, message.filename);
 });
 
-const PDM_REQUEST_TIMEOUT_MS = 2000;
+function isValidPdmHealth(data) {
+  return Boolean(
+    data &&
+      typeof data === "object" &&
+      data.app === PDM_APP_ID &&
+      data.protocol === PDM_PROTOCOL_VERSION
+  );
+}
 
-async function sendToPDM(endpoint, payload) {
-  for (let port = 6801; port <= 6810; port++) {
-    let timeoutId;
+async function fetchWithTimeout(url, options, timeoutMs) {
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, {
+      ...options,
+      signal: controller.signal,
+    });
+  } finally {
+    clearTimeout(timeoutId);
+  }
+}
+
+async function findActivePdmPort(token = pairingToken) {
+  for (let port = PDM_PORT_START; port <= PDM_PORT_END; port++) {
     try {
-      const controller = new AbortController();
-      timeoutId = setTimeout(() => controller.abort(), PDM_REQUEST_TIMEOUT_MS);
-      const response = await fetch(`http://127.0.0.1:${port}${endpoint}`, {
+      const response = await fetchWithTimeout(
+        `http://127.0.0.1:${port}/health`,
+        { method: "GET" },
+        PDM_HEALTH_TIMEOUT_MS
+      );
+      if (!response.ok) continue;
+      const data = await response.json();
+      if (!isValidPdmHealth(data)) continue;
+
+      let paired = Boolean(data.paired);
+      if (token && !paired) {
+        const authResponse = await fetchWithTimeout(
+          `http://127.0.0.1:${port}/health`,
+          {
+            method: "GET",
+            headers: { "X-PDM-Token": token },
+          },
+          PDM_HEALTH_TIMEOUT_MS
+        );
+        if (authResponse.ok) {
+          const authData = await authResponse.json();
+          if (isValidPdmHealth(authData)) {
+            paired = Boolean(authData.paired);
+          }
+        }
+      }
+
+      return { port, paired };
+    } catch {
+      // Ignore unreachable or non-JSON ports and continue scanning
+    }
+  }
+  return null;
+}
+
+async function collectCookiesForUrl(url) {
+  if (!isHttpUrl(url)) return "";
+  try {
+    const cookies = await chrome.cookies.getAll({ url });
+    if (cookies && cookies.length > 0) {
+      return cookies.map((c) => `${c.name}=${c.value}`).join("; ");
+    }
+  } catch (err) {
+    console.warn("Failed to retrieve cookies for download:", err);
+  }
+  return "";
+}
+
+function buildDownloadPayload({ url, referrer, cookies, filename, fileSize, checksum }) {
+  return {
+    url,
+    referrer: referrer || "",
+    cookies: cookies || "",
+    userAgent: navigator.userAgent,
+    filename: filename || "",
+    fileSize: fileSize || 0,
+    checksum: checksum || undefined,
+  };
+}
+
+function notifyUser(message) {
+  try {
+    chrome.notifications.create({
+      type: "basic",
+      iconUrl: "icons/icon128.png",
+      title: "Purrfect Download Manager",
+      message,
+    });
+  } catch (err) {
+    console.warn("Failed to display notification:", err);
+  }
+}
+
+function notifyDownloadFailure(result) {
+  if (result.reason === "unauthorized") {
+    console.error(`PDM rejected pairing token (HTTP ${result.status}).`);
+    notifyUser("Pairing token rejected — update it from PDM Settings.");
+    return;
+  }
+  if (result.reason === "unpaired") {
+    console.warn("PDM extension is unpaired; refusing to send download data.");
+    notifyUser(
+      "PDM extension is unpaired — paste your pairing token from PDM Settings into the popup."
+    );
+    return;
+  }
+  if (result.status === 400) {
+    console.error("PDM rejected download request (HTTP 400).");
+    notifyUser(
+      "PDM rejected this download URL (unsupported or invalid request)."
+    );
+    return;
+  }
+  console.error(
+    `Failed to connect to verified PDM API on ports ${PDM_PORT_START}-${PDM_PORT_END}.`
+  );
+  notifyUser("Failed to send download to PDM. Make sure the app is running!");
+}
+
+async function interceptAndSendDownload(downloadItem) {
+  if (!downloadItem || !isSupportedDownloadUrl(downloadItem.url)) {
+    return { ok: false, reason: "unsupported" };
+  }
+
+  // Verify PDM reachability and pairing BEFORE collecting cookies or canceling
+  await ensureStateLoaded();
+  const active = await findActivePdmPort();
+  if (!active) {
+    return { ok: false, reason: "offline" };
+  }
+  if (!pairingToken) {
+    return { ok: false, reason: "unpaired", port: active.port };
+  }
+
+  const cookieString = await collectCookiesForUrl(downloadItem.url);
+  const cleanFilename = sanitizeFilename(downloadItem.filename);
+  const matchedHash = lookupHash(
+    downloadItem.url,
+    downloadItem.finalUrl,
+    cleanFilename,
+    downloadItem.referrer
+  );
+
+  const payload = buildDownloadPayload({
+    url: downloadItem.url,
+    referrer: downloadItem.referrer,
+    cookies: cookieString,
+    filename: cleanFilename,
+    fileSize: downloadItem.fileSize || 0,
+    checksum: matchedHash,
+  });
+
+  // Post directly to the verified active port to avoid redundant scanning
+  try {
+    const response = await fetchWithTimeout(
+      `http://127.0.0.1:${active.port}/download`,
+      {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
           "X-PDM-Client": "purrfect-extension",
+          "X-PDM-Token": pairingToken,
         },
         body: JSON.stringify(payload),
-        signal: controller.signal,
-      });
-      if (response.ok) {
-        return true;
-      }
-    } catch {
-      // Ignore and try the next port
-    } finally {
-      if (timeoutId) clearTimeout(timeoutId);
-    }
-  }
-  return false;
-}
+      },
+      PDM_REQUEST_TIMEOUT_MS
+    );
 
-function isSupportedDownloadUrl(url) {
-  if (!url || typeof url !== "string") return false;
-  return /^(https?|ftp):\/\//i.test(url.trim());
-}
-
-async function handleDownloadInterception(downloadItem, suggestCallback) {
-  if (typeof suggestCallback === "function") {
-    try {
-      suggestCallback();
-    } catch {
-      // ignore
-    }
-  }
-
-  if (!downloadItem || !isSupportedDownloadUrl(downloadItem.url)) {
-    return;
-  }
-
-  try {
-    let cookieString = "";
-    try {
-      let cookies = await chrome.cookies.getAll({ url: downloadItem.url });
-      if (!cookies || cookies.length === 0) {
-        const urlObj = new URL(downloadItem.url);
-        cookies = await chrome.cookies.getAll({ domain: urlObj.hostname });
-      }
-      if (cookies && cookies.length > 0) {
-        cookieString = cookies.map(c => `${c.name}=${c.value}`).join('; ');
-      }
-    } catch (e) {
-      console.warn("Failed to retrieve cookies for download:", e);
+    if (response.ok) {
+      chrome.storage.local.set({ [STORAGE_KEYS.TOKEN_REJECTED]: false });
+      return { ok: true, port: active.port };
     }
 
-    const cleanFilename = downloadItem.filename ? downloadItem.filename.split(/[/\\]/).pop() : "";
-    const matchedHash = lookupHash(downloadItem.url, downloadItem.finalUrl, cleanFilename, downloadItem.referrer);
+    if (response.status === 401 || response.status === 403) {
+      chrome.storage.local.set({ [STORAGE_KEYS.TOKEN_REJECTED]: true });
+      return {
+        ok: false,
+        reason: "unauthorized",
+        status: response.status,
+        port: active.port,
+      };
+    }
 
-    const payload = {
-      url: downloadItem.url,
-      referrer: downloadItem.referrer || "",
-      cookies: cookieString,
-      userAgent: navigator.userAgent,
-      filename: cleanFilename,
-      fileSize: downloadItem.fileSize || 0,
-      checksum: matchedHash || undefined
+    return {
+      ok: false,
+      reason: "error",
+      status: response.status,
+      port: active.port,
     };
-
-    const success = await sendToPDM("/download", payload);
-    if (!success) {
-      console.error("Failed to connect to PDM API on any port (6801-6810).");
-      chrome.notifications.create({
-        type: "basic",
-        iconUrl: "icons/icon128.png",
-        title: "Purrfect Download Manager",
-        message: "Failed to send download to PDM. Make sure the app is running!"
-      });
-    }
   } catch (err) {
     console.error("Error handling download interception:", err);
+    return { ok: false, reason: "offline", port: active.port };
   }
 }
 
 if (chrome.downloads?.onDeterminingFilename) {
   // Chromium engine (Chrome, Brave, Edge, Opera)
   chrome.downloads.onDeterminingFilename.addListener((downloadItem, suggest) => {
-    if (downloadItem.state !== "in_progress" || !pdmEnabled || !isSupportedDownloadUrl(downloadItem.url)) {
+    if (
+      !downloadItem ||
+      downloadItem.state !== "in_progress" ||
+      !isSupportedDownloadUrl(downloadItem.url)
+    ) {
       suggest();
       return;
     }
-    chrome.downloads.cancel(downloadItem.id, async () => {
-      if (chrome.runtime.lastError) { /* ignore cancel failure */ }
-      suggest();
-      await handleDownloadInterception(downloadItem);
-    });
+
+    let suggested = false;
+    const safeSuggest = () => {
+      if (suggested) return;
+      suggested = true;
+      try {
+        suggest();
+      } catch {
+        // ignore
+      }
+    };
+
+    (async () => {
+      try {
+        await ensureStateLoaded();
+        if (!pdmEnabled) {
+          safeSuggest();
+          return;
+        }
+
+        const result = await interceptAndSendDownload(downloadItem);
+        if (result.ok) {
+          chrome.downloads.cancel(downloadItem.id, () => {
+            if (chrome.runtime.lastError) {
+              // ignore cancel failure
+            }
+            safeSuggest();
+          });
+        } else {
+          notifyDownloadFailure(result);
+          safeSuggest();
+        }
+      } catch (err) {
+        console.error("Error handling download interception:", err);
+        safeSuggest();
+      }
+    })();
+
     return true;
   });
 } else if (chrome.downloads?.onCreated) {
   // Gecko engine (Mozilla Firefox)
   chrome.downloads.onCreated.addListener(async (downloadItem) => {
-    if (!pdmEnabled || (downloadItem.state && downloadItem.state !== "in_progress") || !isSupportedDownloadUrl(downloadItem.url)) {
+    if (
+      !downloadItem ||
+      (downloadItem.state && downloadItem.state !== "in_progress") ||
+      !isSupportedDownloadUrl(downloadItem.url)
+    ) {
       return;
     }
-    // Cancel native browser download and erase from Firefox download manager history
+
     try {
-      await chrome.downloads.cancel(downloadItem.id);
-      await chrome.downloads.erase({ id: downloadItem.id });
-    } catch (e) {
-      console.warn("Could not cancel/erase Firefox download:", e);
+      await ensureStateLoaded();
+      if (!pdmEnabled) return;
+
+      const result = await interceptAndSendDownload(downloadItem);
+      if (result.ok) {
+        try {
+          await chrome.downloads.cancel(downloadItem.id);
+          await chrome.downloads.erase({ id: downloadItem.id });
+        } catch (err) {
+          console.warn("Could not cancel/erase Firefox download:", err);
+        }
+      } else {
+        notifyDownloadFailure(result);
+      }
+    } catch (err) {
+      console.error("Error handling Firefox download interception:", err);
     }
-    await handleDownloadInterception(downloadItem);
   });
 }
 
 chrome.runtime.onInstalled.addListener((details) => {
-  // Default to enabled on install
   if (details.reason === "install") {
-    chrome.storage.local.set({ pdm_enabled: true });
+    chrome.storage.local.set({ [STORAGE_KEYS.ENABLED]: true });
   }
 
   chrome.contextMenus.removeAll(() => {
-    if (chrome.runtime.lastError) { /* ignore */ }
-    chrome.contextMenus.create({
-      id: "pdm-download",
-      title: "Download with Purrfect Download Manager",
-      contexts: ["link", "image", "video", "audio"]
-    }, () => {
-      if (chrome.runtime.lastError) { /* ignore */ }
-    });
+    if (chrome.runtime.lastError) {
+      // ignore
+    }
+    chrome.contextMenus.create(
+      {
+        id: "pdm-download",
+        title: "Download with Purrfect Download Manager",
+        contexts: ["link", "image", "video", "audio"],
+      },
+      () => {
+        if (chrome.runtime.lastError) {
+          // ignore
+        }
+      }
+    );
   });
 });
 
 chrome.contextMenus.onClicked.addListener(async (info, tab) => {
-  if (info.menuItemId === "pdm-download") {
-    const targetUrl = info.linkUrl || info.srcUrl || info.pageUrl;
-    if (!targetUrl || !isSupportedDownloadUrl(targetUrl)) return;
+  if (info.menuItemId !== "pdm-download") return;
+  const targetUrl = info.linkUrl || info.srcUrl || info.pageUrl;
+  if (!targetUrl || !isSupportedDownloadUrl(targetUrl)) return;
 
-    let cookieString = "";
-    try {
-      let cookies = await chrome.cookies.getAll({ url: targetUrl });
-      if (!cookies || cookies.length === 0) {
-        const urlObj = new URL(targetUrl);
-        cookies = await chrome.cookies.getAll({ domain: urlObj.hostname });
-      }
-      if (cookies && cookies.length > 0) {
-        cookieString = cookies.map(c => `${c.name}=${c.value}`).join('; ');
-      }
-    } catch (e) {
-      console.warn("Failed to retrieve cookies for context menu download:", e);
-    }
+  const result = await interceptAndSendDownload({
+    url: targetUrl,
+    referrer: tab?.url || "",
+    filename: "",
+    fileSize: 0,
+  });
 
-    const matchedHash = lookupHash(targetUrl, null, null, tab?.url);
-
-    const payload = {
-      url: targetUrl,
-      referrer: tab?.url || "",
-      cookies: cookieString,
-      userAgent: navigator.userAgent,
-      filename: "",
-      fileSize: 0,
-      checksum: matchedHash || undefined
-    };
-
-    const success = await sendToPDM("/download", payload);
-    if (!success) {
-      console.error("Failed to connect to PDM API on any port (6801-6810).");
-      chrome.notifications.create({
-        type: "basic",
-        iconUrl: "icons/icon128.png",
-        title: "Purrfect Download Manager",
-        message: "Failed to send download to PDM. Make sure the app is running!"
-      });
-    }
+  if (!result.ok) {
+    notifyDownloadFailure(result);
   }
 });

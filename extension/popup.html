@@ -17,6 +17,22 @@
     <span class="status-text" id="status-text" role="status" aria-live="polite">Checking connection...</span>
   </div>
 
+  <div class="pairing-container">
+    <label for="pairing-token-input" class="pairing-label">Pairing Token</label>
+    <div class="pairing-row">
+      <input
+        type="password"
+        id="pairing-token-input"
+        placeholder="Paste token from PDM Settings"
+        autocomplete="off"
+        spellcheck="false"
+      >
+      <button type="button" id="save-token-btn" class="btn-secondary">Save</button>
+      <button type="button" id="clear-token-btn" class="btn-ghost" title="Clear token" aria-label="Clear pairing token">Clear</button>
+    </div>
+    <p class="pairing-feedback" id="pairing-feedback" role="status" aria-live="polite"></p>
+  </div>
+
   <div class="toggle-container">
     <div class="toggle-text">
       <h3 id="intercept-title">Intercept Downloads</h3>
@@ -29,7 +45,7 @@
   </div>
 
   <div class="footer">
-    <button id="open-app-btn">Open PDM Dashboard ↗</button>
+    <button type="button" id="open-app-btn">Open PDM Dashboard ↗</button>
   </div>
 
   <script src="popup.js"></script>
