@@ -15,7 +15,7 @@ import {
   type DetectedChecksum,
 } from "@/lib/utils";
 import { ytdlpClient } from "@/lib/ytdlpClient";
-import type { BatchDownloadItem } from "@/store/types";
+import type { BatchDownloadItem, StagedDownload } from "@/store/types";
 import { AddDownloadModal } from "@/components/add-download-modal";
 
 const KNOWN_CHECKSUM_ALGOS = new Set<ChecksumAlgorithm>([
@@ -46,6 +46,120 @@ function parsePayloadChecksum(raw: unknown): DetectedChecksum | undefined {
     source,
   };
   return validateChecksum(candidate) ? candidate : undefined;
+}
+
+function buildHeaders(payload: Record<string, unknown>, safeReferrer?: string): string[] {
+  const rawHeaders: string[] = [];
+  if (typeof payload.cookies === "string") rawHeaders.push(`Cookie: ${payload.cookies}`);
+  if (safeReferrer) rawHeaders.push(`Referer: ${safeReferrer}`);
+  if (typeof payload.userAgent === "string") rawHeaders.push(`User-Agent: ${payload.userAgent}`);
+  return sanitizeHeaderLines(rawHeaders);
+}
+
+/**
+ * Formats a concise, user-facing error message when yt-dlp cannot extract media from a page.
+ */
+export function formatMediaGrabErrorMessage(err: unknown): string {
+  const raw = err instanceof Error ? err.message : typeof err === "string" ? err : "";
+  if (/unsupported url/i.test(raw)) {
+    return "Could not extract video from this page (unsupported URL). Open the video's post page and try again.";
+  }
+  if (/could not find a direct stream url/i.test(raw)) {
+    return "Could not extract a downloadable video stream from this page. Open the video's post page and try again.";
+  }
+  return "Could not extract video from this page. Open the video's post page and try again.";
+}
+
+async function notifyGrabMediaError(body: string): Promise<void> {
+  if (!isTauri()) return;
+  try {
+    const { isPermissionGranted, requestPermission, sendNotification } = await import(
+      "@tauri-apps/plugin-notification"
+    );
+    let permissionGranted = await isPermissionGranted();
+    if (!permissionGranted) {
+      const permission = await requestPermission();
+      permissionGranted = permission === "granted";
+    }
+    if (permissionGranted) {
+      sendNotification({
+        title: "Video Extraction Failed",
+        body,
+      });
+    }
+  } catch (e) {
+    console.warn("Notification failed", e);
+  }
+}
+
+/**
+ * Handles a `browser-grab-media` payload from the extension bridge.
+ * Refuses to fall back to staging an HTML media webpage when yt-dlp extraction fails.
+ */
+export async function handleBrowserGrabMediaPayload(
+  rawPayload: unknown,
+  stageDownload: (download: StagedDownload) => Promise<void> | void
+): Promise<void> {
+  const payload = rawPayload as Record<string, unknown> | null;
+  if (!payload) return;
+  const rawUrl = typeof payload.url === "string" ? payload.url.trim() : "";
+  const rawPageUrl = typeof payload.pageUrl === "string" ? payload.pageUrl.trim() : "";
+  const safePageUrl = rawPageUrl && isSafeHttpUrl(rawPageUrl) ? rawPageUrl : undefined;
+  const safeDirectUrl = rawUrl && isSafeHttpUrl(rawUrl) ? rawUrl : undefined;
+  const safeUrl = safeDirectUrl || safePageUrl;
+  if (!safeUrl) {
+    return;
+  }
+  const safeReferrer =
+    typeof payload.referrer === "string" && isSafeHttpUrl(payload.referrer)
+      ? payload.referrer.trim()
+      : undefined;
+  const headers = buildHeaders(payload, safeReferrer || safePageUrl);
+  const explicitFilename = typeof payload.filename === "string" ? payload.filename : undefined;
+  const shouldExtract = isMediaPageUrl(safeUrl) || Boolean(safePageUrl && isMediaPageUrl(safePageUrl));
+
+  if (shouldExtract) {
+    const targetUrl = isMediaPageUrl(safeUrl) ? safeUrl : safePageUrl!;
+    try {
+      const info = await ytdlpClient.extractVideoInfo(targetUrl);
+      const topFormat = info.formats?.[0];
+      await stageDownload({
+        url: topFormat?.url || info.url || safeUrl,
+        sourceUrl: targetUrl,
+        headers,
+        filename: info.title
+          ? `${info.title}.${topFormat?.ext || info.ext || "mp4"}`
+          : explicitFilename,
+        fileSize: info.fileSize || topFormat?.fileSize || undefined,
+        mediaFormats: info.formats,
+      });
+    } catch (err) {
+      const hasDistinctDirectUrl =
+        Boolean(safeDirectUrl) &&
+        safeDirectUrl !== targetUrl &&
+        !isMediaPageUrl(safeDirectUrl!);
+      if (hasDistinctDirectUrl) {
+        console.warn("yt-dlp extraction failed for browser-grab-media, falling back to direct URL:", err);
+        await stageDownload({
+          url: safeDirectUrl!,
+          sourceUrl: safePageUrl || safeReferrer || safeDirectUrl!,
+          headers,
+          filename: explicitFilename,
+        });
+        return;
+      }
+      console.warn("yt-dlp extraction failed for browser-grab-media; refusing to stage webpage URL:", err);
+      await notifyGrabMediaError(formatMediaGrabErrorMessage(err));
+    }
+    return;
+  }
+
+  await stageDownload({
+    url: safeUrl,
+    sourceUrl: safePageUrl || safeReferrer || safeUrl,
+    headers,
+    filename: explicitFilename,
+  });
 }
 
 export function AppInitializer() {
@@ -165,14 +279,6 @@ export function AppInitializer() {
     // Listen for browser integration events & drain cold-launch queue
     const browserUnlistens: (() => void)[] = [];
     if (isTauri()) {
-      const buildHeaders = (payload: Record<string, unknown>, safeReferrer?: string): string[] => {
-        const rawHeaders: string[] = [];
-        if (typeof payload.cookies === "string") rawHeaders.push(`Cookie: ${payload.cookies}`);
-        if (safeReferrer) rawHeaders.push(`Referer: ${safeReferrer}`);
-        if (typeof payload.userAgent === "string") rawHeaders.push(`User-Agent: ${payload.userAgent}`);
-        return sanitizeHeaderLines(rawHeaders);
-      };
-
       const handleBrowserDownload = (rawPayload: unknown) => {
         const payload = rawPayload as Record<string, unknown> | null;
         if (!payload || typeof payload.url !== "string" || !isSafeHttpUrl(payload.url)) {
@@ -232,59 +338,7 @@ export function AppInitializer() {
       };
 
       const handleBrowserGrabMedia = (rawPayload: unknown) => {
-        const payload = rawPayload as Record<string, unknown> | null;
-        if (!payload) return;
-        const rawUrl = typeof payload.url === "string" ? payload.url.trim() : "";
-        const rawPageUrl = typeof payload.pageUrl === "string" ? payload.pageUrl.trim() : "";
-        const safePageUrl = rawPageUrl && isSafeHttpUrl(rawPageUrl) ? rawPageUrl : undefined;
-        const safeDirectUrl = rawUrl && isSafeHttpUrl(rawUrl) ? rawUrl : undefined;
-        const safeUrl = safeDirectUrl || safePageUrl;
-        if (!safeUrl) {
-          return;
-        }
-        const safeReferrer =
-          typeof payload.referrer === "string" && isSafeHttpUrl(payload.referrer)
-            ? payload.referrer.trim()
-            : undefined;
-        const headers = buildHeaders(payload, safeReferrer || safePageUrl);
-        const explicitFilename = typeof payload.filename === "string" ? payload.filename : undefined;
-        const shouldExtract = isMediaPageUrl(safeUrl) || Boolean(safePageUrl && isMediaPageUrl(safePageUrl));
-
-        if (shouldExtract) {
-          const targetUrl = isMediaPageUrl(safeUrl) ? safeUrl : safePageUrl!;
-          ytdlpClient
-            .extractVideoInfo(targetUrl)
-            .then((info) => {
-              const topFormat = info.formats?.[0];
-              void stageDownload({
-                url: topFormat?.url || info.url || safeUrl,
-                sourceUrl: targetUrl,
-                headers,
-                filename: info.title
-                  ? `${info.title}.${topFormat?.ext || info.ext || "mp4"}`
-                  : explicitFilename,
-                fileSize: info.fileSize || topFormat?.fileSize || undefined,
-                mediaFormats: info.formats,
-              });
-            })
-            .catch((err) => {
-              console.warn("yt-dlp extraction failed for browser-grab-media, falling back to direct URL:", err);
-              void stageDownload({
-                url: safeUrl,
-                sourceUrl: safePageUrl || safeReferrer || safeUrl,
-                headers,
-                filename: explicitFilename,
-              });
-            });
-          return;
-        }
-
-        void stageDownload({
-          url: safeUrl,
-          sourceUrl: safePageUrl || safeReferrer || safeUrl,
-          headers,
-          filename: explicitFilename,
-        });
+        void handleBrowserGrabMediaPayload(rawPayload, stageDownload);
       };
 
       const dispatchQueuedEvent = (entry: { event: string; payload: unknown }) => {
