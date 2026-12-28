@@ -23,6 +23,7 @@ const eslintConfig = defineConfig([
     "packaging/archlinux/pkg/**",
     "next-env.d.ts",
     ".agents/**",
+    "data/**",
   ]),
 ]);
 
