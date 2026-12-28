@@ -9,6 +9,7 @@ import {
   formatSpeed,
   isDirectMediaUrl,
   isMediaPageUrl,
+  isPublicHttpUrl,
   isSafeHttpUrl,
   sanitizeHeaderLines,
   validateChecksum,
@@ -49,9 +50,57 @@ function parsePayloadChecksum(raw: unknown): DetectedChecksum | undefined {
   return validateChecksum(candidate) ? candidate : undefined;
 }
 
-function buildHeaders(payload: Record<string, unknown>, safeReferrer?: string): string[] {
+const SAFE_EXT_RE = /^[a-z0-9]{1,10}$/i;
+
+function getUrlOrigin(rawUrl?: string): string | undefined {
+  if (!rawUrl || !isSafeHttpUrl(rawUrl)) return undefined;
+  try {
+    return new URL(rawUrl.trim()).origin;
+  } catch {
+    return undefined;
+  }
+}
+
+function stripCookieHeaders(headers: string[]): string[] {
+  return headers.filter((line) => line.split(":")[0]?.trim().toLowerCase() !== "cookie");
+}
+
+function sanitizeMediaFilename(rawTitle: string, primaryExt?: string, secondaryExt?: string): string {
+  const cleanTitle = rawTitle
+    .replace(/[\x00-\x1f\x7f/\\]/g, "")
+    .replace(/[.\s]+$/, "")
+    .trim()
+    .slice(0, 200)
+    .replace(/[.\s]+$/, "");
+  const titleBase = cleanTitle || "video";
+  let safeExt = "mp4";
+  for (const candidate of [primaryExt, secondaryExt]) {
+    if (typeof candidate !== "string") continue;
+    const cleaned = candidate.trim().replace(/^\.+/, "").toLowerCase();
+    if (SAFE_EXT_RE.test(cleaned)) {
+      safeExt = cleaned;
+      break;
+    }
+  }
+  return `${titleBase}.${safeExt}`;
+}
+
+function buildHeaders(
+  payload: Record<string, unknown>,
+  safeReferrer?: string,
+  destinationUrl?: string,
+  cookieOrigin?: string
+): string[] {
   const rawHeaders: string[] = [];
-  if (typeof payload.cookies === "string") rawHeaders.push(`Cookie: ${payload.cookies}`);
+  if (typeof payload.cookies === "string") {
+    const destOrigin = destinationUrl ? getUrlOrigin(destinationUrl) : undefined;
+    const allowCookies =
+      destinationUrl === undefined ||
+      (Boolean(cookieOrigin) && Boolean(destOrigin) && destOrigin === cookieOrigin);
+    if (allowCookies) {
+      rawHeaders.push(`Cookie: ${payload.cookies}`);
+    }
+  }
   if (safeReferrer) rawHeaders.push(`Referer: ${safeReferrer}`);
   if (typeof payload.userAgent === "string") rawHeaders.push(`User-Agent: ${payload.userAgent}`);
   return sanitizeHeaderLines(rawHeaders);
@@ -105,8 +154,8 @@ export async function handleBrowserGrabMediaPayload(
   if (!payload) return;
   const rawUrl = typeof payload.url === "string" ? payload.url.trim() : "";
   const rawPageUrl = typeof payload.pageUrl === "string" ? payload.pageUrl.trim() : "";
-  const safePageUrl = rawPageUrl && isSafeHttpUrl(rawPageUrl) ? rawPageUrl : undefined;
-  const safeDirectUrl = rawUrl && isSafeHttpUrl(rawUrl) ? rawUrl : undefined;
+  const safePageUrl = rawPageUrl && isPublicHttpUrl(rawPageUrl) ? rawPageUrl : undefined;
+  const safeDirectUrl = rawUrl && isPublicHttpUrl(rawUrl) ? rawUrl : undefined;
   const safeUrl = safeDirectUrl || safePageUrl;
   if (!safeUrl) {
     return;
@@ -115,7 +164,7 @@ export async function handleBrowserGrabMediaPayload(
     typeof payload.referrer === "string" && isSafeHttpUrl(payload.referrer)
       ? payload.referrer.trim()
       : undefined;
-  const headers = buildHeaders(payload, safeReferrer || safePageUrl);
+  const cookieOrigin = safePageUrl ? getUrlOrigin(safePageUrl) : getUrlOrigin(safeDirectUrl);
   const explicitFilename = typeof payload.filename === "string" ? payload.filename : undefined;
   const urlIsMediaPage = isMediaPageUrl(safeUrl);
   const pageIsMediaHost = Boolean(safePageUrl && isMediaPageUrl(safePageUrl));
@@ -126,15 +175,16 @@ export async function handleBrowserGrabMediaPayload(
 
   if (shouldExtract) {
     const targetUrl = urlIsMediaPage ? safeUrl : pageIsMediaHost ? safePageUrl! : safeUrl;
+    const extractHeaders = buildHeaders(payload, safeReferrer || safePageUrl, targetUrl, cookieOrigin);
     try {
-      const info = await ytdlpClient.extractVideoInfo(targetUrl, { headers });
+      const info = await ytdlpClient.extractVideoInfo(targetUrl, { headers: extractHeaders });
       const topFormat = info.formats?.[0];
       await stageDownload({
         url: topFormat?.url || info.url || safeUrl,
         sourceUrl: targetUrl,
-        headers,
+        headers: extractHeaders,
         filename: info.title
-          ? `${info.title}.${topFormat?.ext || info.ext || "mp4"}`
+          ? sanitizeMediaFilename(info.title, topFormat?.ext, info.ext)
           : explicitFilename,
         fileSize: info.fileSize || topFormat?.fileSize || undefined,
         mediaFormats: info.formats,
@@ -147,10 +197,12 @@ export async function handleBrowserGrabMediaPayload(
         isDirectMediaUrl(safeDirectUrl!);
       if (hasDistinctDirectUrl) {
         console.warn("yt-dlp extraction failed for browser-grab-media, falling back to direct URL:", err);
+        const sameOriginFallback = getUrlOrigin(safeDirectUrl!) === getUrlOrigin(targetUrl);
+        const fallbackHeaders = sameOriginFallback ? extractHeaders : stripCookieHeaders(extractHeaders);
         await stageDownload({
           url: safeDirectUrl!,
           sourceUrl: safePageUrl || safeReferrer || safeDirectUrl!,
-          headers,
+          headers: fallbackHeaders,
           filename: explicitFilename,
         });
         return;
@@ -161,10 +213,11 @@ export async function handleBrowserGrabMediaPayload(
     return;
   }
 
+  const directHeaders = buildHeaders(payload, safeReferrer || safePageUrl, safeUrl, cookieOrigin);
   await stageDownload({
     url: safeUrl,
     sourceUrl: safePageUrl || safeReferrer || safeUrl,
-    headers,
+    headers: directHeaders,
     filename: explicitFilename,
   });
 }
@@ -332,6 +385,7 @@ export function AppInitializer() {
           urls.push({
             url: rec.url.trim(),
             filename: typeof rec.filename === "string" ? rec.filename : undefined,
+            cookies: typeof rec.cookies === "string" ? rec.cookies : undefined,
           });
         }
         if (urls.length === 0) return;

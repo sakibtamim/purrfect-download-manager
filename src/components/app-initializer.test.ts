@@ -389,4 +389,80 @@ describe('app-initializer handleBrowserGrabMediaPayload', () => {
     expect(staged).toEqual([]);
     expect(notifications).toHaveLength(1);
   });
+
+  it('blocks loopback, link-local, and RFC1918 URLs in browser-grab-media', async () => {
+    for (const url of [
+      'http://127.0.0.1:8080/video.mp4',
+      'http://169.254.169.254/latest/meta-data/',
+      'http://192.168.1.10/secret.mp4',
+      'http://localhost:3000/page',
+    ]) {
+      await handleBrowserGrabMediaPayload({ url, pageUrl: url }, stageDownload);
+    }
+
+    expect(mocks.extractVideoInfo).not.toHaveBeenCalled();
+    expect(staged).toEqual([]);
+  });
+
+  it('strips Cookie header on cross-origin fallback and omits Cookie for cross-origin direct URLs', async () => {
+    const directStreamUrl = 'https://video.twimg.com/ext_tw_video/999/clip.mp4';
+    const postUrl = 'https://x.com/user/status/999';
+    mocks.extractVideoInfo.mockRejectedValueOnce(new Error('yt-dlp failed'));
+
+    await handleBrowserGrabMediaPayload(
+      {
+        url: directStreamUrl,
+        pageUrl: postUrl,
+        referrer: postUrl,
+        cookies: 'auth_token=secret',
+        userAgent: 'UA/1.0',
+      },
+      stageDownload
+    );
+
+    expect(mocks.extractVideoInfo).toHaveBeenCalledWith(postUrl, {
+      headers: ['Cookie: auth_token=secret', `Referer: ${postUrl}`, 'User-Agent: UA/1.0'],
+    });
+    expect(staged[0].headers).toEqual([`Referer: ${postUrl}`, 'User-Agent: UA/1.0']);
+
+    await handleBrowserGrabMediaPayload(
+      {
+        url: 'https://cdn.example.com/assets/file.mp4',
+        pageUrl: 'https://example.com/page',
+        cookies: 'session=topsecret',
+      },
+      stageDownload
+    );
+    expect(staged[1].headers).toEqual(['Referer: https://example.com/page']);
+  });
+
+  it('sanitizes extracted title and validates format extension with mp4 fallback', async () => {
+    const postUrl = 'https://x.com/user/status/777';
+    const longBadTitle = `../../bad\\title\x00\x1f${'a'.repeat(220)}... `;
+    mocks.extractVideoInfo.mockResolvedValueOnce({
+      title: longBadTitle,
+      thumbnail: '',
+      url: 'https://video.twimg.com/777.mp4',
+      fileSize: 1024,
+      duration: 5,
+      ext: 'mp4;evil',
+      formats: [
+        {
+          format_id: 'best',
+          ext: '../bad',
+          resolution: '720p',
+          fileSize: 1024,
+          url: 'https://video.twimg.com/777.mp4',
+        },
+      ],
+    });
+
+    await handleBrowserGrabMediaPayload({ url: postUrl, pageUrl: postUrl }, stageDownload);
+
+    const filename = staged[0].filename!;
+    expect(filename).not.toMatch(/[\\/\x00-\x1f]/);
+    expect(filename.endsWith('.mp4')).toBe(true);
+    expect(filename.slice(0, -4).length).toBeLessThanOrEqual(200);
+    expect(filename.slice(0, -4)).not.toMatch(/[.\s]$/);
+  });
 });

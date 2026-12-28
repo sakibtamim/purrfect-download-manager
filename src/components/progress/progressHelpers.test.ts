@@ -2,6 +2,7 @@ import { describe, it, expect, beforeEach } from 'vitest';
 import {
   decodeBitfield,
   buildSegmentBuckets,
+  isLoopbackProxyUri,
   mapServerRows,
   formatMaskedUpstreamLabel,
   resolveEmptyServerStatusLabel,
@@ -10,6 +11,7 @@ import {
   parseAria2LimitToKbps,
   resolveProgressStatusLabel,
   runCompletionActionsOnce,
+  MAX_EXECUTED_COMPLETION_GIDS,
   _resetCompletionGuardForTesting,
 } from './progressHelpers';
 
@@ -202,5 +204,39 @@ describe('progressHelpers', () => {
       'open:/downloads/file.zip',
       'reveal:/downloads/file.zip:/downloads',
     ]);
+  });
+
+  it('detects loopback proxy URIs across 127.0.0.1, localhost, and [::1] case-insensitively', () => {
+    expect(isLoopbackProxyUri('http://127.0.0.1:34921/stream/abc')).toBe(true);
+    expect(isLoopbackProxyUri('HTTP://LOCALHOST:8080/STREAM/abc?x=1')).toBe(true);
+    expect(isLoopbackProxyUri('http://[::1]:9000/stream/tok?foo=bar')).toBe(true);
+    expect(isLoopbackProxyUri('http://localhost/stream/tok')).toBe(true);
+    expect(isLoopbackProxyUri('https://cdn.example.com/stream/tok')).toBe(false);
+    expect(isLoopbackProxyUri('http://127.0.0.1:8080/other/tok')).toBe(false);
+  });
+
+  it('bounds executed completion GIDs to MAX_EXECUTED_COMPLETION_GIDS with FIFO eviction', async () => {
+    const guard = new Set<string>();
+    const noopDeps = {
+      notify: async () => {},
+      openFile: async () => {},
+      revealInFolder: async () => {},
+    };
+    for (let i = 0; i < MAX_EXECUTED_COMPLETION_GIDS + 5; i++) {
+      await runCompletionActionsOnce(
+        `gid-${i}`,
+        'f.zip',
+        undefined,
+        undefined,
+        { notifyOnComplete: true },
+        noopDeps,
+        guard
+      );
+    }
+    expect(guard.size).toBe(MAX_EXECUTED_COMPLETION_GIDS);
+    expect(guard.has('gid-0')).toBe(false);
+    expect(guard.has('gid-4')).toBe(false);
+    expect(guard.has('gid-5')).toBe(true);
+    expect(guard.has(`gid-${MAX_EXECUTED_COMPLETION_GIDS + 4}`)).toBe(true);
   });
 });

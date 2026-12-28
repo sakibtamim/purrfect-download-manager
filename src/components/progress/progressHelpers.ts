@@ -73,10 +73,17 @@ export function buildSegmentBuckets(
   return result;
 }
 
-const STREAM_PROXY_PREFIX_RE = /^http:\/\/127\.0\.0\.1:\d+\/stream\//i;
+const STREAM_PROXY_PREFIX_RE = /^https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?\/stream\//i;
 
-function isLoopbackProxyUri(uri: string): boolean {
-  return LOOPBACK_RANGE_PROXY_RE.test(uri) || STREAM_PROXY_PREFIX_RE.test(uri);
+/**
+ * Returns true when uri targets the local loopback range-proxy `/stream/` endpoint
+ * (matching 127.0.0.1, localhost, or [::1], case-insensitively and ignoring query strings).
+ */
+export function isLoopbackProxyUri(uri: string): boolean {
+  if (typeof uri !== 'string') return false;
+  const trimmed = uri.trim();
+  if (!trimmed) return false;
+  return LOOPBACK_RANGE_PROXY_RE.test(trimmed) || STREAM_PROXY_PREFIX_RE.test(trimmed);
 }
 
 /**
@@ -237,6 +244,7 @@ export function resolveProgressStatusLabel(
   }
 }
 
+export const MAX_EXECUTED_COMPLETION_GIDS = 500;
 const executedCompletionGids = new Set<string>();
 
 export function _resetCompletionGuardForTesting(): void {
@@ -265,6 +273,11 @@ export async function runCompletionActionsOnce(
     return false;
   }
 
+  while (guardSet.size >= MAX_EXECUTED_COMPLETION_GIDS) {
+    const oldest = guardSet.values().next().value;
+    if (oldest === undefined) break;
+    guardSet.delete(oldest);
+  }
   guardSet.add(gid);
 
   if (shouldNotify) {

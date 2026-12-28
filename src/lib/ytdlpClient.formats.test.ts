@@ -267,4 +267,27 @@ describe('ytdlpClient format sizing, dedupe, and resolution labels', () => {
     // 800 kbps * 100s / 8 = 10_000_000 bytes
     expect(info.fileSize).toBe(10_000_000);
   });
+
+  it('returns 0 when bitrate-based size estimate overflows to non-finite', async () => {
+    vi.mocked(invoke).mockResolvedValue(
+      JSON.stringify({
+        title: 'Overflow Bitrate',
+        duration: 1e308,
+        formats: [
+          {
+            format_id: 'v',
+            protocol: 'https',
+            url: 'https://video.example.com/v.mp4',
+            vcodec: 'avc1',
+            acodec: 'mp4a',
+            tbr: 1e308,
+          },
+        ],
+      })
+    );
+
+    const info = await ytdlpClient.extractVideoInfo('https://example.com/watch?v=overflow');
+    expect(info.formats[0].fileSize).toBe(0);
+    expect(info.fileSize).toBe(0);
+  });
 });

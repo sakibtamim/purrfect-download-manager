@@ -42,11 +42,34 @@ function deriveBatchFilename(url: string, explicitFilename?: string): string {
   return "download";
 }
 
-function buildBatchHeaders(payload: BatchDownloadPayload): string[] {
+function getHttpOrigin(rawUrl?: string): string | undefined {
+  if (!rawUrl || !isSafeHttpUrl(rawUrl)) return undefined;
+  try {
+    return new URL(rawUrl.trim()).origin;
+  } catch {
+    return undefined;
+  }
+}
+
+export function buildBatchItemHeaders(
+  payload: BatchDownloadPayload,
+  item: { url: string; cookies?: string }
+): string[] {
   const raw: string[] = [];
   const safeReferrer =
     payload.referrer && isSafeHttpUrl(payload.referrer) ? payload.referrer.trim() : undefined;
-  if (payload.cookies) raw.push(`Cookie: ${payload.cookies}`);
+  const itemCookies =
+    typeof item.cookies === "string" ? item.cookies.replace(/[\x00-\x1f\x7f]/g, "").trim() : "";
+  if (itemCookies) {
+    raw.push(`Cookie: ${itemCookies}`);
+  } else if (typeof payload.cookies === "string") {
+    const pageCookies = payload.cookies.replace(/[\x00-\x1f\x7f]/g, "").trim();
+    const pageOrigin = getHttpOrigin(payload.pageUrl);
+    const itemOrigin = getHttpOrigin(item.url);
+    if (pageCookies && pageOrigin && itemOrigin && itemOrigin === pageOrigin) {
+      raw.push(`Cookie: ${pageCookies}`);
+    }
+  }
   if (safeReferrer) raw.push(`Referer: ${safeReferrer}`);
   if (payload.userAgent) raw.push(`User-Agent: ${payload.userAgent}`);
   return sanitizeHeaderLines(raw);
@@ -69,6 +92,7 @@ function BatchDownloadDialogContent({ payload, onClose }: BatchDownloadDialogCon
           id: `${idx}-${entry.url}`,
           url: entry.url.trim(),
           filename: deriveBatchFilename(entry.url.trim(), entry.filename),
+          cookies: typeof entry.cookies === "string" ? entry.cookies : undefined,
         })),
     [payload.urls]
   );
@@ -136,7 +160,6 @@ function BatchDownloadDialogContent({ payload, onClose }: BatchDownloadDialogCon
 
     setIsSubmitting(true);
     setErrors([]);
-    const headers = buildBatchHeaders(payload);
     const sourceUrl =
       payload.pageUrl && isSafeHttpUrl(payload.pageUrl)
         ? payload.pageUrl.trim()
@@ -149,7 +172,7 @@ function BatchDownloadDialogContent({ payload, onClose }: BatchDownloadDialogCon
       selectedItems.map((item) =>
         addDownload(
           item.url,
-          headers,
+          buildBatchItemHeaders(payload, item),
           saveDir || undefined,
           item.filename,
           undefined,

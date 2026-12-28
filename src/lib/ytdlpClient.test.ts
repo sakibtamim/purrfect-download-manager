@@ -202,10 +202,27 @@ describe('ytdlpClient.extractVideoInfo', () => {
     expect(format137?.audioUrl).not.toBe('https://audio.example.com/foreign-dubbed.opus');
   });
 
-  it('rejects non-HTTP(S) URLs before invoking ytdlp_extract_info', async () => {
+  it('rejects non-HTTP(S) and non-public URLs before invoking ytdlp_extract_info', async () => {
     await expect(ytdlpClient.extractVideoInfo('file:///etc/passwd')).rejects.toThrow(/HTTP\/HTTPS/i);
     await expect(ytdlpClient.extractVideoInfo('javascript:alert(1)')).rejects.toThrow(/HTTP\/HTTPS/i);
+    await expect(ytdlpClient.extractVideoInfo('http://127.0.0.1:8080/x')).rejects.toThrow(/HTTP\/HTTPS/i);
+    await expect(ytdlpClient.extractVideoInfo('http://169.254.169.254/latest/meta-data/')).rejects.toThrow(/HTTP\/HTTPS/i);
     expect(invoke).not.toHaveBeenCalled();
+  });
+
+  it('strips control chars, omits invalid referrer, and caps header field lengths', async () => {
+    vi.mocked(invoke).mockResolvedValue(JSON.stringify({ title: 'Cap', url: 'https://example.com/v.mp4', formats: [] }));
+    await ytdlpClient.extractVideoInfo('https://example.com/watch?v=1', {
+      cookies: `a=1\x1b\x7f${'x'.repeat(40000)}`,
+      userAgent: `UA\t${'u'.repeat(2000)}`,
+      referrer: 'javascript:alert(1)',
+    });
+    const args = vi.mocked(invoke).mock.calls.at(-1)?.[1] as Record<string, string>;
+    expect(args.cookies).toHaveLength(32 * 1024);
+    expect(args.cookies).not.toMatch(/[\x00-\x1f\x7f]/);
+    expect(args.userAgent).toHaveLength(1024);
+    expect(args.userAgent).not.toMatch(/[\x00-\x1f\x7f]/);
+    expect(args.referrer).toBeUndefined();
   });
 
   it('invokes ytdlp_extract_info with trimmed videoUrl', async () => {
@@ -394,6 +411,19 @@ describe('ytdlpClient.downloadMediaStream', () => {
       })
     ).rejects.toThrow('sidecar failed');
     expect(unlistenSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('blocks loopback downloadMediaStream URLs without rangeProxyTarget but allows them with it', async () => {
+    await expect(
+      downloadMediaStream({ url: 'http://127.0.0.1:54321/stream/tok' })
+    ).rejects.toThrow(/HTTP\/HTTPS/i);
+    vi.mocked(listen).mockResolvedValue(vi.fn());
+    vi.mocked(invoke).mockResolvedValue({ code: 0, stdout: 'ok', stderr: '' });
+    const res = await downloadMediaStream({
+      url: 'http://127.0.0.1:54321/stream/tok',
+      rangeProxyTarget: 'http://127.0.0.1:54321/stream/tok',
+    });
+    expect(res.code).toBe(0);
   });
 
   it('sanitizes format or top-level http_headers against CRLF and spoofing headers', async () => {

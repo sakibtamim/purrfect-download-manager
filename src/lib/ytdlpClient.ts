@@ -2,7 +2,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { getLanguageLabel, normalizeLanguageBase, toIso639_2 } from './audioLanguages';
 import { isTauri, redactUrlForLog } from './platform';
-import { decodeFilename, isSafeHttpUrl, sanitizeHeaderRecord } from './utils';
+import { decodeFilename, isPublicHttpUrl, isSafeHttpUrl, sanitizeHeaderRecord } from './utils';
 
 export interface YtDlpAudioTrack {
   format_id: string;
@@ -102,7 +102,8 @@ const getRawFormatSize = (f: RawFormat, durationSec?: number): number => {
   if (isPositiveFinite(durationSec)) {
     const bitrateKbps = getRawFormatBitrate(f);
     if (bitrateKbps > 0) {
-      return Math.round((bitrateKbps * 1000 * durationSec) / 8);
+      const est = Math.round((bitrateKbps * 1000 * durationSec) / 8);
+      return Number.isFinite(est) && est > 0 ? est : 0;
     }
   }
   return 0;
@@ -294,8 +295,14 @@ function normalizeRangeProxyTarget(rawTarget?: string): string | undefined {
 
 export async function downloadMediaStream(options: DownloadMediaStreamOptions): Promise<{ code: number; stdout: string; stderr: string }> {
   const { url, outputDir, filename, formatId, rangeProxyTarget, onProgress } = options;
-  if (!isSafeHttpUrl(url)) {
-    throw new Error('Invalid stream URL: only HTTP/HTTPS URLs are supported.');
+  const hasRangeProxyTarget = typeof rangeProxyTarget === 'string' && rangeProxyTarget.trim().length > 0;
+  const urlValid = hasRangeProxyTarget ? isSafeHttpUrl(url) : isPublicHttpUrl(url);
+  if (!urlValid) {
+    throw new Error(
+      hasRangeProxyTarget
+        ? 'Invalid stream URL: only HTTP/HTTPS URLs are supported.'
+        : 'Invalid stream URL: only public HTTP/HTTPS URLs are supported.'
+    );
   }
   assertTauriRuntime();
 
@@ -345,6 +352,10 @@ export interface ExtractVideoInfoOptions {
   referrer?: string;
 }
 
+const MAX_COOKIES_LENGTH = 32 * 1024;
+const MAX_HEADER_FIELD_LENGTH = 1024;
+const stripControlChars = (value: string): string => value.replace(/[\x00-\x1f\x7f]/g, '').trim();
+
 function buildExtractInvokePayload(
   videoUrl: string,
   options?: ExtractVideoInfoOptions
@@ -354,13 +365,13 @@ function buildExtractInvokePayload(
   };
   if (!options) return payload;
 
-  let cookies = typeof options.cookies === 'string' ? options.cookies.replace(/[\r\n\0]/g, '').trim() : '';
-  let userAgent = typeof options.userAgent === 'string' ? options.userAgent.replace(/[\r\n\0]/g, '').trim() : '';
-  let referrer = typeof options.referrer === 'string' ? options.referrer.replace(/[\r\n\0]/g, '').trim() : '';
+  let cookies = typeof options.cookies === 'string' ? stripControlChars(options.cookies) : '';
+  let userAgent = typeof options.userAgent === 'string' ? stripControlChars(options.userAgent) : '';
+  let referrer = typeof options.referrer === 'string' ? stripControlChars(options.referrer) : '';
 
   const applyHeader = (rawKey: string, rawVal: string) => {
     const key = rawKey.trim().toLowerCase();
-    const val = rawVal.replace(/[\r\n\0]/g, '').trim();
+    const val = stripControlChars(rawVal);
     if (!val) return;
     if (key === 'cookie' && !cookies) cookies = val;
     else if (key === 'user-agent' && !userAgent) userAgent = val;
@@ -370,7 +381,7 @@ function buildExtractInvokePayload(
   if (Array.isArray(options.headers)) {
     for (const line of options.headers) {
       if (typeof line !== 'string') continue;
-      const cleaned = line.replace(/[\r\n\0]/g, '');
+      const cleaned = line.replace(/[\x00-\x1f\x7f]/g, '');
       const colonIdx = cleaned.indexOf(':');
       if (colonIdx <= 0) continue;
       applyHeader(cleaned.slice(0, colonIdx), cleaned.slice(colonIdx + 1));
@@ -382,9 +393,12 @@ function buildExtractInvokePayload(
     }
   }
 
-  if (cookies) payload.cookies = cookies;
-  if (userAgent) payload.userAgent = userAgent;
-  if (referrer) payload.referrer = referrer;
+  if (cookies) payload.cookies = cookies.slice(0, MAX_COOKIES_LENGTH);
+  if (userAgent) payload.userAgent = userAgent.slice(0, MAX_HEADER_FIELD_LENGTH);
+  if (referrer) {
+    const cappedReferrer = referrer.slice(0, MAX_HEADER_FIELD_LENGTH);
+    if (isSafeHttpUrl(cappedReferrer)) payload.referrer = cappedReferrer;
+  }
   return payload;
 }
 
@@ -393,8 +407,8 @@ export const ytdlpClient = {
    * Extracts direct video stream URLs and metadata from a given URL using yt-dlp.
    */
   async extractVideoInfo(videoUrl: string, options?: ExtractVideoInfoOptions): Promise<YtDlpVideoInfo> {
-    if (!isSafeHttpUrl(videoUrl)) {
-      throw new Error('Invalid video URL: only HTTP/HTTPS URLs are supported.');
+    if (!isPublicHttpUrl(videoUrl)) {
+      throw new Error('Invalid video URL: only public HTTP/HTTPS URLs are supported.');
     }
     assertTauriRuntime();
 

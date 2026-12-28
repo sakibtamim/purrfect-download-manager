@@ -478,6 +478,9 @@ describe('ConfirmDownloadModal submission guard & format_id selection', () => {
     expect(syncFilenameExtension('Sample.2026.Video.mp4', 'webm', 'mp4')).toBe('Sample.2026.Video.webm');
     expect(syncFilenameExtension('Sample.2026.Video.webm', 'mkv', 'webm')).toBe('Sample.2026.Video.mkv');
     expect(syncFilenameExtension('My.Awesome.Video', 'mp4')).toBe('My.Awesome.Video.mp4');
+    expect(syncFilenameExtension('dir/sub\\video.mp4\x00\x1f', 'webm', 'mp4')).toBe('dirsubvideo.webm');
+    expect(syncFilenameExtension('video.mp4', '../evil')).toBe('video.mp4');
+    expect(syncFilenameExtension('video.mp4', 'toolongextension')).toBe('video.mp4');
 
     mockStoreState.stagedDownload = stagedWebmNameMp4Top;
     const html = renderToStaticMarkup(React.createElement(ConfirmDownloadModal));

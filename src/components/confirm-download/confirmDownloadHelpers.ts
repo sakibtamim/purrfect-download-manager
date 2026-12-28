@@ -160,6 +160,8 @@ const KNOWN_MEDIA_EXTS = new Set([
   'ts',
 ]);
 
+const SAFE_EXTENSION_RE = /^[a-z0-9]{1,10}$/i;
+
 /**
  * Ensures filename ends with targetExt (replacing a previous format or known media extension)
  * without clobbering dots in the base title.
@@ -169,10 +171,10 @@ export function syncFilenameExtension(
   targetExt: string,
   previousExt?: string
 ): string {
+  const trimmed = filename.replace(/[\x00-\x1f\x7f/\\]/g, '').trim();
   const cleanTarget = targetExt.trim().replace(/^\.+/, '').toLowerCase();
-  const trimmed = filename.trim();
-  if (!cleanTarget || !trimmed) {
-    return filename;
+  if (!cleanTarget || !SAFE_EXTENSION_RE.test(cleanTarget) || !trimmed) {
+    return trimmed;
   }
 
   const cleanPrev = previousExt?.trim().replace(/^\.+/, '').toLowerCase();

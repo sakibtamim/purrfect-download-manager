@@ -55,6 +55,7 @@ export interface CompletionOptions {
 export interface BatchDownloadItem {
   url: string;
   filename?: string;
+  cookies?: string;
 }
 
 export interface BatchDownloadPayload {

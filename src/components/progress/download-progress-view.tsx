@@ -21,11 +21,11 @@ import type { CompletionOptions } from "@/store/types";
 import { getMetaStore } from "@/store/slices/download/runtimeState";
 import { getSettingsStore } from "@/lib/settingsStore";
 import type { CachedMeta } from "@/store/slices/muxRunner";
-import { LOOPBACK_RANGE_PROXY_RE } from "@/store/slices/rangeProxyHelpers";
 import {
   buildSegmentBuckets,
   formatMaskedUpstreamLabel,
   formatProgressTitle,
+  isLoopbackProxyUri,
   mapServerRows,
   parseAria2LimitToKbps,
   resolveProgressStatusLabel,
@@ -105,32 +105,16 @@ export function DownloadProgressView({ gid }: DownloadProgressViewProps) {
         console.debug("Progress window metaStore read unavailable:", err);
       });
 
-    aria2Client
-      .getOption(gid)
-      .then((opts) => {
-        if (!active) return;
-        const parsed = parseAria2LimitToKbps(opts["max-download-limit"]);
-        if (parsed !== null) {
-          setLimiterEnabled(true);
-          setLimiterKbps(parsed);
-        } else {
-          setLimiterEnabled(false);
-        }
-        setLimiterLoaded(true);
-      })
-      .catch(() => {
-        if (active) setLimiterLoaded(true);
-      });
-
     return () => {
       active = false;
     };
   }, [gid]);
 
-  // Adaptive polling for tellStatus + getServers
+  // Adaptive polling for tellStatus + getServers (and one-shot getOption for non-terminal GIDs)
   useEffect(() => {
     if (!gid) return;
     let active = true;
+    let optionLoaded = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
 
     const poll = async () => {
@@ -147,26 +131,56 @@ export function DownloadProgressView({ gid }: DownloadProgressViewProps) {
           statusData.status === "removed" ||
           statusData.status === "error";
 
-        if (statusData.status === "active" || statusData.status === "waiting") {
-          nextDelayMs = 1000;
-          aria2Client
-            .getServers(gid)
-            .then((servers) => {
-              if (active) setFileServers(servers);
-            })
-            .catch(() => {
-              if (active) setFileServers([]);
-            });
-        } else if (statusData.status === "paused") {
-          nextDelayMs = 3000;
-          setFileServers([]);
-        } else if (isTerminal) {
+        if (isTerminal) {
           nextDelayMs = null;
           setFileServers([]);
+          if (!optionLoaded) {
+            optionLoaded = true;
+            setLimiterLoaded(true);
+          }
+        } else {
+          if (!optionLoaded) {
+            optionLoaded = true;
+            aria2Client
+              .getOption(gid)
+              .then((opts) => {
+                if (!active) return;
+                const parsed = parseAria2LimitToKbps(opts["max-download-limit"]);
+                if (parsed !== null) {
+                  setLimiterEnabled(true);
+                  setLimiterKbps(parsed);
+                } else {
+                  setLimiterEnabled(false);
+                }
+                setLimiterLoaded(true);
+              })
+              .catch(() => {
+                if (active) setLimiterLoaded(true);
+              });
+          }
+
+          if (statusData.status === "active" || statusData.status === "waiting") {
+            nextDelayMs = 1000;
+            aria2Client
+              .getServers(gid)
+              .then((servers) => {
+                if (active) setFileServers(servers);
+              })
+              .catch(() => {
+                if (active) setFileServers([]);
+              });
+          } else if (statusData.status === "paused") {
+            nextDelayMs = 3000;
+            setFileServers([]);
+          }
         }
       } catch (err) {
         if (!active) return;
         setError(err instanceof Error ? err.message : "Unable to load download status.");
+        if (!optionLoaded) {
+          optionLoaded = true;
+          setLimiterLoaded(true);
+        }
         nextDelayMs = null;
       }
 
@@ -230,8 +244,9 @@ export function DownloadProgressView({ gid }: DownloadProgressViewProps) {
   }, [isComplete, activeTab, showDetails]);
 
   const rawUri = download?.files?.[0]?.uris?.[0]?.uri;
-  const safeRawUri = rawUri && !LOOPBACK_RANGE_PROXY_RE.test(rawUri) ? rawUri : undefined;
-  const displayUrl = sourceUrl || safeRawUri || "Unknown URL";
+  const safeRawUri = rawUri && !isLoopbackProxyUri(rawUri) ? rawUri : undefined;
+  const safeSourceUrl = sourceUrl && !isLoopbackProxyUri(sourceUrl) ? sourceUrl : undefined;
+  const displayUrl = safeSourceUrl || safeRawUri || "Unknown URL";
 
   const statusLabel = download
     ? resolveProgressStatusLabel(download.status, speed, completedLength)
@@ -245,16 +260,14 @@ export function DownloadProgressView({ gid }: DownloadProgressViewProps) {
     ? buildSegmentBuckets(download.bitfield || "", parseInt(download.numPieces || "0", 10) || 0, 48)
     : [];
   const upstreamHostUrl =
-    downloadUrl && !LOOPBACK_RANGE_PROXY_RE.test(downloadUrl)
+    downloadUrl && !isLoopbackProxyUri(downloadUrl)
       ? downloadUrl
-      : sourceUrl && !LOOPBACK_RANGE_PROXY_RE.test(sourceUrl)
-        ? sourceUrl
-        : "";
+      : safeSourceUrl || "";
   const serverRows = mapServerRows(fileServers, upstreamHostUrl);
   const upstreamLabel = formatMaskedUpstreamLabel(upstreamHostUrl);
 
   const handleCopyUrl = () => {
-    if (!displayUrl || displayUrl === "Unknown URL") return;
+    if (!displayUrl || displayUrl === "Unknown URL" || isLoopbackProxyUri(displayUrl)) return;
     void copyTextToClipboard(displayUrl).then((ok) => {
       if (!ok) return;
       if (copiedTimerRef.current) clearTimeout(copiedTimerRef.current);
