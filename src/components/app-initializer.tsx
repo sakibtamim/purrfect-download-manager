@@ -121,7 +121,7 @@ export async function handleBrowserGrabMediaPayload(
   if (shouldExtract) {
     const targetUrl = isMediaPageUrl(safeUrl) ? safeUrl : safePageUrl!;
     try {
-      const info = await ytdlpClient.extractVideoInfo(targetUrl);
+      const info = await ytdlpClient.extractVideoInfo(targetUrl, { headers });
       const topFormat = info.formats?.[0];
       await stageDownload({
         url: topFormat?.url || info.url || safeUrl,

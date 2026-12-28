@@ -16,6 +16,13 @@ const MAX_BUFFERED_STDERR_BYTES: usize = 1024 * 1024;
 const BUFFERED_COMMAND_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_TASK_ID_LEN: usize = 128;
 const MAX_FORMAT_ID_LEN: usize = 64;
+const MAX_COOKIE_HEADER_BYTES: usize = 32 * 1024;
+const MAX_EXTRACT_HEADER_VALUE_BYTES: usize = 1024;
+
+const MULTI_LABEL_PUBLIC_SUFFIXES: &[&str] = &[
+    "co.uk", "org.uk", "ac.uk", "gov.uk", "com.au", "net.au", "org.au", "co.jp", "ne.jp", "or.jp",
+    "com.br", "co.in", "co.nz", "com.mx", "co.kr", "com.tw", "com.cn", "com.sg", "com.hk", "co.za",
+];
 
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -369,9 +376,215 @@ fn has_node_on_path() -> bool {
         .any(|dir| bin_names.iter().any(|name| dir.join(name).is_file()))
 }
 
-pub(crate) fn build_ytdlp_extract_args_with_node(
+#[derive(Default)]
+pub(crate) struct YtdlpExtractOptions<'a> {
+    pub(crate) cookies_path: Option<&'a Path>,
+    pub(crate) user_agent: Option<&'a str>,
+    pub(crate) referrer: Option<&'a str>,
+}
+
+struct TempCookieFile(PathBuf);
+
+impl TempCookieFile {
+    fn create(contents: &[u8]) -> Result<Self, String> {
+        let token = crate::bridge::generate_ephemeral_token()?;
+        let path = std::env::temp_dir().join(format!("pdm-ytdlp-cookies-{}.txt", token));
+        Self::create_at(path, contents)
+    }
+
+    fn create_at(path: PathBuf, contents: &[u8]) -> Result<Self, String> {
+        use std::io::Write;
+        let mut open_opts = fs::OpenOptions::new();
+        open_opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            open_opts.mode(0o600);
+        }
+        let mut file = open_opts
+            .open(&path)
+            .map_err(|_| "Failed to create ephemeral cookie file".to_string())?;
+        let guard = Self(path);
+        if file
+            .write_all(contents)
+            .and_then(|()| file.sync_all())
+            .is_err()
+        {
+            return Err("Failed to write ephemeral cookie file".to_string());
+        }
+        drop(file);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if fs::set_permissions(&guard.0, fs::Permissions::from_mode(0o600)).is_err() {
+                return Err("Failed to secure ephemeral cookie file permissions".to_string());
+            }
+        }
+        Ok(guard)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempCookieFile {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+pub(crate) fn cookie_domain_for_host(raw_host: &str) -> Result<String, String> {
+    let cleaned = raw_host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if cleaned.is_empty()
+        || cleaned == "localhost"
+        || cleaned.ends_with(".localhost")
+        || cleaned.ends_with(".local")
+    {
+        return Err("Cookies are not allowed for this host".to_string());
+    }
+    if cleaned.parse::<std::net::IpAddr>().is_ok() {
+        return Ok(cleaned);
+    }
+    if !cleaned
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.'))
+    {
+        return Err("Invalid cookie target host".to_string());
+    }
+    let labels: Vec<&str> = cleaned.split('.').collect();
+    if labels.len() < 2 || labels.iter().any(|l| l.is_empty()) {
+        return Err("Cookie target host must be a valid domain".to_string());
+    }
+    if labels.len() == 2 {
+        return Ok(format!(".{}", cleaned));
+    }
+    let last_two = format!("{}.{}", labels[labels.len() - 2], labels[labels.len() - 1]);
+    let take_count = if MULTI_LABEL_PUBLIC_SUFFIXES.contains(&last_two.as_str()) {
+        3
+    } else {
+        2
+    };
+    let registrable = labels[labels.len() - take_count..].join(".");
+    Ok(format!(".{}", registrable))
+}
+
+fn is_valid_cookie_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.bytes().all(|b| {
+            b > 0x20
+                && b < 0x7f
+                && !matches!(
+                    b,
+                    b';' | b'='
+                        | b'('
+                        | b')'
+                        | b'<'
+                        | b'>'
+                        | b'@'
+                        | b','
+                        | b':'
+                        | b'\\'
+                        | b'"'
+                        | b'/'
+                        | b'['
+                        | b']'
+                        | b'?'
+                        | b'{'
+                        | b'}'
+                )
+        })
+}
+
+pub(crate) fn format_netscape_cookies(
+    raw_cookie_header: &str,
+    target_url: &reqwest::Url,
+) -> Result<Option<String>, String> {
+    if raw_cookie_header.len() > MAX_COOKIE_HEADER_BYTES {
+        return Err(format!(
+            "Cookie header exceeds maximum allowed size ({} bytes)",
+            MAX_COOKIE_HEADER_BYTES
+        ));
+    }
+    if raw_cookie_header.trim().is_empty() {
+        return Ok(None);
+    }
+    let host = target_url
+        .host_str()
+        .ok_or_else(|| "Target URL missing host for cookies".to_string())?;
+    let domain = cookie_domain_for_host(host)?;
+    let include_subdomains = if domain.starts_with('.') {
+        "TRUE"
+    } else {
+        "FALSE"
+    };
+    let is_secure = if target_url.scheme() == "https" {
+        "TRUE"
+    } else {
+        "FALSE"
+    };
+
+    let mut out = String::from("# Netscape HTTP Cookie File\n");
+    let mut wrote_any = false;
+    for segment in raw_cookie_header.split(';') {
+        if segment.contains(['\r', '\n', '\t', '\0']) {
+            continue;
+        }
+        let trimmed = segment.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Some((raw_name, raw_value)) = trimmed.split_once('=') else {
+            continue;
+        };
+        let name = raw_name.trim();
+        let value = raw_value.trim();
+        if !is_valid_cookie_name(name) || value.chars().any(|c| c.is_control()) {
+            continue;
+        }
+        out.push_str(&format!(
+            "{}\t{}\t/\t{}\t0\t{}\t{}\n",
+            domain, include_subdomains, is_secure, name, value
+        ));
+        wrote_any = true;
+    }
+
+    if !wrote_any {
+        Ok(None)
+    } else {
+        Ok(Some(out))
+    }
+}
+
+pub(crate) fn sanitize_extract_header_value(raw: Option<&str>) -> Option<String> {
+    let value = raw?;
+    let mut cleaned = String::with_capacity(value.len().min(MAX_EXTRACT_HEADER_VALUE_BYTES));
+    for ch in value.chars() {
+        if matches!(ch, '\r' | '\n' | '\0') {
+            continue;
+        }
+        if cleaned.len() + ch.len_utf8() > MAX_EXTRACT_HEADER_VALUE_BYTES {
+            break;
+        }
+        cleaned.push(ch);
+    }
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() || trimmed.starts_with('-') {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+pub(crate) fn build_ytdlp_extract_args_with_options(
     validated_url: &str,
     include_node_runtime: bool,
+    options: &YtdlpExtractOptions<'_>,
 ) -> Vec<String> {
     let mut args = vec![
         "-f".to_string(),
@@ -385,11 +598,36 @@ pub(crate) fn build_ytdlp_extract_args_with_node(
         args.push("--js-runtimes".to_string());
         args.push("node".to_string());
     }
+    if let Some(cookie_path) = options.cookies_path {
+        args.push("--cookies".to_string());
+        args.push(path_for_cli(cookie_path));
+    }
+    if let Some(ua) = sanitize_extract_header_value(options.user_agent) {
+        args.push("--user-agent".to_string());
+        args.push(ua);
+    }
+    if let Some(referer) = sanitize_extract_header_value(options.referrer) {
+        args.push("--referer".to_string());
+        args.push(referer);
+    }
     args.push("--".to_string());
     args.push(validated_url.to_string());
     args
 }
 
+#[cfg(test)]
+pub(crate) fn build_ytdlp_extract_args_with_node(
+    validated_url: &str,
+    include_node_runtime: bool,
+) -> Vec<String> {
+    build_ytdlp_extract_args_with_options(
+        validated_url,
+        include_node_runtime,
+        &YtdlpExtractOptions::default(),
+    )
+}
+
+#[cfg(test)]
 pub(crate) fn build_ytdlp_extract_args(validated_url: &str) -> Vec<String> {
     build_ytdlp_extract_args_with_node(validated_url, has_node_on_path())
 }
@@ -1061,11 +1299,27 @@ async fn run_sidecar_streaming(
 pub async fn ytdlp_extract_info(
     app: tauri::AppHandle,
     video_url: String,
+    cookies: Option<String>,
+    user_agent: Option<String>,
+    referrer: Option<String>,
 ) -> Result<String, String> {
     let parsed = validate_public_http_url_with_dns(&video_url).await?;
-    let args = build_ytdlp_extract_args(parsed.as_str());
-    let output = run_ytdlp_with_fallback(&app, &args, None).await?;
-    Ok(output.stdout)
+    let cookie_file = match cookies.as_deref() {
+        Some(raw) => match format_netscape_cookies(raw, &parsed)? {
+            Some(jar) => Some(TempCookieFile::create(jar.as_bytes())?),
+            None => None,
+        },
+        None => None,
+    };
+    let options = YtdlpExtractOptions {
+        cookies_path: cookie_file.as_ref().map(TempCookieFile::path),
+        user_agent: user_agent.as_deref(),
+        referrer: referrer.as_deref(),
+    };
+    let args = build_ytdlp_extract_args_with_options(parsed.as_str(), has_node_on_path(), &options);
+    let output = run_ytdlp_with_fallback(&app, &args, None).await;
+    drop(cookie_file);
+    Ok(output?.stdout)
 }
 
 #[tauri::command]
@@ -1516,5 +1770,147 @@ mod tests {
         assert!(err_huge.starts_with("yt-dlp failed (code 2): "));
         assert!(err_huge.ends_with("..."));
         assert!(err_huge.len() < 600);
+    }
+
+    #[test]
+    fn test_cookie_domain_for_host_scoping() {
+        assert_eq!(
+            cookie_domain_for_host("www.facebook.com").unwrap(),
+            ".facebook.com"
+        );
+        assert_eq!(cookie_domain_for_host("x.com").unwrap(), ".x.com");
+        assert_eq!(
+            cookie_domain_for_host("mobile.twitter.com").unwrap(),
+            ".twitter.com"
+        );
+        assert_eq!(
+            cookie_domain_for_host("www.instagram.com").unwrap(),
+            ".instagram.com"
+        );
+        assert_eq!(
+            cookie_domain_for_host("www.youtube.com").unwrap(),
+            ".youtube.com"
+        );
+        assert_eq!(
+            cookie_domain_for_host("old.reddit.com").unwrap(),
+            ".reddit.com"
+        );
+        assert_eq!(
+            cookie_domain_for_host("www.bbc.co.uk").unwrap(),
+            ".bbc.co.uk"
+        );
+        assert_eq!(cookie_domain_for_host("127.0.0.1").unwrap(), "127.0.0.1");
+        assert_eq!(cookie_domain_for_host("[::1]").unwrap(), "::1");
+        assert!(cookie_domain_for_host("localhost").is_err());
+        assert!(cookie_domain_for_host("sub.localhost").is_err());
+        assert!(cookie_domain_for_host("printer.local").is_err());
+        assert!(cookie_domain_for_host("intranet").is_err());
+        assert!(cookie_domain_for_host("").is_err());
+    }
+
+    #[test]
+    fn test_format_netscape_cookies_sanitizes_and_bounds() {
+        let https_url = reqwest::Url::parse("https://x.com/user/status/123").unwrap();
+        let jar = format_netscape_cookies(
+            "auth_token=abc123; ct0=xyz=456==; bad\nline=1; tab\tval=2; cr\r=3; nul\0=4; =empty; noeq; ok=final",
+            &https_url,
+        )
+        .unwrap()
+        .expect("cookie jar");
+        let lines: Vec<&str> = jar.lines().collect();
+        assert_eq!(lines[0], "# Netscape HTTP Cookie File");
+        assert_eq!(lines[1], ".x.com\tTRUE\t/\tTRUE\t0\tauth_token\tabc123");
+        assert_eq!(lines[2], ".x.com\tTRUE\t/\tTRUE\t0\tct0\txyz=456==");
+        assert_eq!(lines[3], ".x.com\tTRUE\t/\tTRUE\t0\tok\tfinal");
+        assert_eq!(lines.len(), 4);
+
+        let ip_http_url = reqwest::Url::parse("http://127.0.0.1:8080/video").unwrap();
+        let ip_jar = format_netscape_cookies("sid=hello", &ip_http_url)
+            .unwrap()
+            .expect("ip cookie jar");
+        assert_eq!(
+            ip_jar,
+            "# Netscape HTTP Cookie File\n127.0.0.1\tFALSE\t/\tFALSE\t0\tsid\thello\n"
+        );
+
+        assert_eq!(
+            format_netscape_cookies("   ; =noval ; bad\tpair=1", &https_url).unwrap(),
+            None
+        );
+
+        let oversized = format!("tok={}", "a".repeat(MAX_COOKIE_HEADER_BYTES));
+        assert!(format_netscape_cookies(&oversized, &https_url).is_err());
+    }
+
+    #[test]
+    fn test_build_ytdlp_extract_args_with_options_and_crlf_stripping() {
+        let cookie_path = Path::new("/tmp/pdm-ytdlp-cookies-test.txt");
+        let opts = YtdlpExtractOptions {
+            cookies_path: Some(cookie_path),
+            user_agent: Some("MyBrowser/1.0\r\nX-Injected: bad\0"),
+            referrer: Some("https://x.com/user/status/1\r\nEvil: 1"),
+        };
+        let args =
+            build_ytdlp_extract_args_with_options("https://x.com/user/status/1", false, &opts);
+        let dash_dash = args.iter().position(|a| a == "--").unwrap();
+        let cookies_pos = args.iter().position(|a| a == "--cookies").unwrap();
+        let ua_pos = args.iter().position(|a| a == "--user-agent").unwrap();
+        let ref_pos = args.iter().position(|a| a == "--referer").unwrap();
+
+        assert!(cookies_pos < dash_dash);
+        assert!(ua_pos < dash_dash);
+        assert!(ref_pos < dash_dash);
+        assert_eq!(args[cookies_pos + 1], path_for_cli(cookie_path));
+        assert_eq!(args[ua_pos + 1], "MyBrowser/1.0X-Injected: bad");
+        assert_eq!(args[ref_pos + 1], "https://x.com/user/status/1Evil: 1");
+
+        // Ensure raw Cookie header is never placed on argv
+        assert!(!args
+            .iter()
+            .any(|a| a.to_ascii_lowercase().contains("cookie:")));
+
+        // Default helper still appends `-- <url>` without auth flags
+        let default_args = build_ytdlp_extract_args("https://x.com/user/status/1");
+        assert!(
+            default_args.ends_with(&["--".to_string(), "https://x.com/user/status/1".to_string(),])
+        );
+        assert!(!default_args.iter().any(|a| a == "--cookies"));
+
+        // Leading-dash header values are omitted to prevent flag injection
+        let bad_opts = YtdlpExtractOptions {
+            cookies_path: None,
+            user_agent: Some("--exec=bad"),
+            referrer: Some("-flag"),
+        };
+        let plain =
+            build_ytdlp_extract_args_with_options("https://x.com/user/status/1", false, &bad_opts);
+        assert!(!plain.iter().any(|a| a == "--cookies"));
+        assert!(!plain.iter().any(|a| a == "--user-agent"));
+        assert!(!plain.iter().any(|a| a == "--referer"));
+        assert_eq!(
+            sanitize_extract_header_value(Some(&"u".repeat(2048)))
+                .unwrap()
+                .len(),
+            MAX_EXTRACT_HEADER_VALUE_BYTES
+        );
+    }
+
+    #[test]
+    fn test_temp_cookie_file_permissions_and_drop_cleanup() {
+        let guard = TempCookieFile::create(b"# Netscape HTTP Cookie File\n").unwrap();
+        let path = guard.path().to_path_buf();
+        assert!(path.exists());
+        assert!(path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with("pdm-ytdlp-cookies-") && n.ends_with(".txt")));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        drop(guard);
+        assert!(!path.exists());
     }
 }

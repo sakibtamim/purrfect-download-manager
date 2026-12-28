@@ -338,11 +338,61 @@ export async function downloadMediaStream(options: DownloadMediaStreamOptions): 
   }
 }
 
+export interface ExtractVideoInfoOptions {
+  headers?: string[] | Record<string, string>;
+  cookies?: string;
+  userAgent?: string;
+  referrer?: string;
+}
+
+function buildExtractInvokePayload(
+  videoUrl: string,
+  options?: ExtractVideoInfoOptions
+): { videoUrl: string; cookies?: string; userAgent?: string; referrer?: string } {
+  const payload: { videoUrl: string; cookies?: string; userAgent?: string; referrer?: string } = {
+    videoUrl: videoUrl.trim(),
+  };
+  if (!options) return payload;
+
+  let cookies = typeof options.cookies === 'string' ? options.cookies.replace(/[\r\n\0]/g, '').trim() : '';
+  let userAgent = typeof options.userAgent === 'string' ? options.userAgent.replace(/[\r\n\0]/g, '').trim() : '';
+  let referrer = typeof options.referrer === 'string' ? options.referrer.replace(/[\r\n\0]/g, '').trim() : '';
+
+  const applyHeader = (rawKey: string, rawVal: string) => {
+    const key = rawKey.trim().toLowerCase();
+    const val = rawVal.replace(/[\r\n\0]/g, '').trim();
+    if (!val) return;
+    if (key === 'cookie' && !cookies) cookies = val;
+    else if (key === 'user-agent' && !userAgent) userAgent = val;
+    else if (key === 'referer' && !referrer) referrer = val;
+  };
+
+  if (Array.isArray(options.headers)) {
+    for (const line of options.headers) {
+      if (typeof line !== 'string') continue;
+      const cleaned = line.replace(/[\r\n\0]/g, '');
+      const colonIdx = cleaned.indexOf(':');
+      if (colonIdx <= 0) continue;
+      applyHeader(cleaned.slice(0, colonIdx), cleaned.slice(colonIdx + 1));
+    }
+  } else if (options.headers && typeof options.headers === 'object') {
+    for (const [k, v] of Object.entries(options.headers)) {
+      if (typeof v !== 'string') continue;
+      applyHeader(k, v);
+    }
+  }
+
+  if (cookies) payload.cookies = cookies;
+  if (userAgent) payload.userAgent = userAgent;
+  if (referrer) payload.referrer = referrer;
+  return payload;
+}
+
 export const ytdlpClient = {
   /**
    * Extracts direct video stream URLs and metadata from a given URL using yt-dlp.
    */
-  async extractVideoInfo(videoUrl: string): Promise<YtDlpVideoInfo> {
+  async extractVideoInfo(videoUrl: string, options?: ExtractVideoInfoOptions): Promise<YtDlpVideoInfo> {
     if (!isSafeHttpUrl(videoUrl)) {
       throw new Error('Invalid video URL: only HTTP/HTTPS URLs are supported.');
     }
@@ -351,9 +401,10 @@ export const ytdlpClient = {
     console.log(`[yt-dlp] Extracting info for ${redactUrlForLog(videoUrl)}...`);
 
     try {
-      const stdout = await invoke<string>('ytdlp_extract_info', {
-        videoUrl: videoUrl.trim(),
-      });
+      const stdout = await invoke<string>(
+        'ytdlp_extract_info',
+        buildExtractInvokePayload(videoUrl, options)
+      );
 
       const data = JSON.parse(stdout);
 

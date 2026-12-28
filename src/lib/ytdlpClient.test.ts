@@ -225,6 +225,68 @@ describe('ytdlpClient.extractVideoInfo', () => {
       videoUrl: 'https://www.youtube.com/watch?v=cipher-test',
     });
   });
+
+  it('forwards Cookie, User-Agent, and Referer case-insensitively from options.headers', async () => {
+    const capturedCalls: Array<{ cmd: string; args: unknown }> = [];
+    vi.mocked(invoke).mockImplementation(async (cmd, args) => {
+      capturedCalls.push({ cmd, args });
+      return JSON.stringify({
+        title: 'Auth Video',
+        url: 'https://video.twimg.com/clip.mp4',
+        formats: [],
+      });
+    });
+
+    const first = await ytdlpClient.extractVideoInfo('https://x.com/user/status/123', {
+      headers: {
+        cookie: 'auth_token=tok123; ct0=csrf456\r\n',
+        'user-agent': 'Mozilla/5.0 Test\0',
+        referer: 'https://x.com/user/status/123',
+        'x-ignored': 'should-not-forward',
+      },
+    });
+    const second = await ytdlpClient.extractVideoInfo('https://www.facebook.com/reel/999', {
+      headers: [
+        'Cookie: c_user=42; xs=secret',
+        'Referer: https://www.facebook.com/',
+        'User-Agent: CustomUA/2.0',
+        'X-Other: ignored',
+      ],
+    });
+    const third = await ytdlpClient.extractVideoInfo('https://x.com/user/status/124', {
+      headers: [],
+    });
+
+    expect(first.title).toBe('Auth Video');
+    expect(second.url).toBe('https://video.twimg.com/clip.mp4');
+    expect(third.formats).toEqual([]);
+    expect(capturedCalls).toEqual([
+      {
+        cmd: 'ytdlp_extract_info',
+        args: {
+          videoUrl: 'https://x.com/user/status/123',
+          cookies: 'auth_token=tok123; ct0=csrf456',
+          userAgent: 'Mozilla/5.0 Test',
+          referrer: 'https://x.com/user/status/123',
+        },
+      },
+      {
+        cmd: 'ytdlp_extract_info',
+        args: {
+          videoUrl: 'https://www.facebook.com/reel/999',
+          cookies: 'c_user=42; xs=secret',
+          userAgent: 'CustomUA/2.0',
+          referrer: 'https://www.facebook.com/',
+        },
+      },
+      {
+        cmd: 'ytdlp_extract_info',
+        args: {
+          videoUrl: 'https://x.com/user/status/124',
+        },
+      },
+    ]);
+  });
 });
 
 describe('ytdlpClient.downloadMediaStream', () => {

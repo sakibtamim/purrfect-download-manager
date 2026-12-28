@@ -208,16 +208,30 @@ describe('app-initializer handleBrowserGrabMediaPayload', () => {
       {
         url: postUrl,
         pageUrl: postUrl,
+        cookies: 'auth_token=abc; ct0=def',
+        userAgent: 'Mozilla/5.0 TestAgent',
+        referrer: postUrl,
       },
       stageDownload
     );
 
     expect(extractedUrls).toEqual([postUrl]);
+    expect(mocks.extractVideoInfo).toHaveBeenCalledWith(postUrl, {
+      headers: [
+        'Cookie: auth_token=abc; ct0=def',
+        `Referer: ${postUrl}`,
+        'User-Agent: Mozilla/5.0 TestAgent',
+      ],
+    });
     expect(staged).toEqual([
       {
         url: formatUrl,
         sourceUrl: postUrl,
-        headers: [`Referer: ${postUrl}`],
+        headers: [
+          'Cookie: auth_token=abc; ct0=def',
+          `Referer: ${postUrl}`,
+          'User-Agent: Mozilla/5.0 TestAgent',
+        ],
         filename: 'My Video.mp4',
         fileSize: 4096,
         mediaFormats: [
