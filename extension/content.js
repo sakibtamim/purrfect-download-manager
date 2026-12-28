@@ -1,437 +1,531 @@
-// content.js - Purrfect Download Manager Hash Sniffer
-// Strategy: Deterministic DOM matching, click-time detection, and bounded same-origin checksum parsing.
+// content.js - Closed Shadow DOM floating selection chip, media hover pill, and message wiring.
+(function initPdmContentOverlays(global) {
+  const {
+    MAX_CHECKSUM_FETCHES_PER_PAGE,
+    getChecksumFetchCount,
+    isHttpUrl,
+    findChecksumForLink,
+    sendHash,
+    scanForChecksumFiles,
+    scanPageForRawHashes,
+    sanitizeMutedHosts,
+    getCurrentHost,
+    clamp,
+    sendMessageAsync,
+    extractUrlsFromSelection,
+    buildMediaGrabPayload,
+    isEligibleMediaElement,
+    scanPageLinks,
+  } = global.__pdmContent;
 
-// Labeled hashes: e.g. "sha256:abc123" or "SHA-256 = abc..."
-const LABELED_REGEX = /(md5|sha[\-\s]?1|sha[\-\s]?224|sha[\-\s]?256|sha[\-\s]?384|sha[\-\s]?512)[\s\:\=\-]+([a-fA-F0-9]{32,128})\b/gi;
-// Raw hashes: fallback for unlabeled hex digests
-const RAW_HEX_REGEX = /\b([a-fA-F0-9]{32,128})\b/g;
+  const SELECTION_DEBOUNCE_MS = 120;
+  const MEDIA_HIDE_DELAY_MS = 220;
+  const STORAGE_KEYS = {
+    FLOATING_CHIP_ENABLED: "floatingChipEnabled",
+    MEDIA_OVERLAY_ENABLED: "mediaOverlayEnabled",
+    MUTED_HOSTS: "mutedHosts",
+  };
 
-const EXPECTED_HEX_LENGTH = {
-  md5: 32,
-  sha1: 40,
-  sha224: 56,
-  sha256: 64,
-  sha384: 96,
-  sha512: 128,
-};
+  let floatingChipEnabled = true;
+  let mediaOverlayEnabled = true;
+  let mutedHosts = [];
 
-const MAX_CHECKSUM_FILE_BYTES = 256 * 1024; // 256 KiB strict stream cap
-const MAX_CHECKSUM_FETCHES_PER_PAGE = 5;
-const CHECKSUM_FETCH_TIMEOUT_MS = 5000;
-
-function normalizeAlgorithm(label) {
-  const normalized = label.toLowerCase().replace(/[\s\-_]/g, "");
-  return Object.prototype.hasOwnProperty.call(EXPECTED_HEX_LENGTH, normalized)
-    ? normalized
-    : null;
-}
-
-function inferAlgorithmFromLength(length) {
-  switch (length) {
-    case 32: return "md5";
-    case 40: return "sha1";
-    case 56: return "sha224";
-    case 64: return "sha256";
-    case 96: return "sha384";
-    case 128: return "sha512";
-    default: return null;
+  function isCurrentHostMuted() {
+    const host = getCurrentHost();
+    return Boolean(host && mutedHosts.includes(host));
   }
-}
 
-const STRENGTH_ORDER = ["sha512", "sha384", "sha256", "sha224", "sha1", "md5"];
+  async function hydrateOverlaySettings() {
+    try {
+      if (!chrome.storage?.local) return;
+      const data = await chrome.storage.local.get([
+        STORAGE_KEYS.FLOATING_CHIP_ENABLED,
+        STORAGE_KEYS.MEDIA_OVERLAY_ENABLED,
+        STORAGE_KEYS.MUTED_HOSTS,
+      ]);
+      floatingChipEnabled = data[STORAGE_KEYS.FLOATING_CHIP_ENABLED] !== false;
+      mediaOverlayEnabled = data[STORAGE_KEYS.MEDIA_OVERLAY_ENABLED] !== false;
+      mutedHosts = sanitizeMutedHosts(data[STORAGE_KEYS.MUTED_HOSTS]);
+    } catch {
+      // Keep safe defaults
+    }
+  }
 
-function selectStrongest(hashes) {
-  if (hashes.length === 0) return null;
-  if (hashes.length === 1) return hashes[0];
-  return hashes.sort(
-    (a, b) => STRENGTH_ORDER.indexOf(a.algorithm) - STRENGTH_ORDER.indexOf(b.algorithm)
-  )[0];
-}
+  hydrateOverlaySettings();
 
-/**
- * Returns ALL hashes found in text, with labeled ones prioritized.
- */
-function extractHashesFromText(text) {
-  if (!text) return [];
-  const results = [];
+  if (chrome.storage?.onChanged) {
+    chrome.storage.onChanged.addListener((changes, namespace) => {
+      if (namespace !== "local") return;
+      if (changes[STORAGE_KEYS.FLOATING_CHIP_ENABLED]) {
+        floatingChipEnabled = changes[STORAGE_KEYS.FLOATING_CHIP_ENABLED].newValue !== false;
+        if (!floatingChipEnabled) hideSelectionChip();
+      }
+      if (changes[STORAGE_KEYS.MEDIA_OVERLAY_ENABLED]) {
+        mediaOverlayEnabled = changes[STORAGE_KEYS.MEDIA_OVERLAY_ENABLED].newValue !== false;
+        if (!mediaOverlayEnabled) hideMediaPill();
+      }
+      if (changes[STORAGE_KEYS.MUTED_HOSTS]) {
+        mutedHosts = sanitizeMutedHosts(changes[STORAGE_KEYS.MUTED_HOSTS].newValue);
+        if (isCurrentHostMuted()) {
+          hideSelectionChip();
+          hideMediaPill();
+        }
+      }
+    });
+  }
 
-  // 1. Labeled
-  LABELED_REGEX.lastIndex = 0;
-  let match;
-  while ((match = LABELED_REGEX.exec(text)) !== null) {
-    const algo = normalizeAlgorithm(match[1]);
-    if (algo && match[2].length === EXPECTED_HEX_LENGTH[algo]) {
-      results.push({
-        algorithm: algo,
-        digest: match[2].toLowerCase(),
-        source: "labeled",
+  const CHIP_STYLES = `
+    :host { all: initial; }
+    .pdm-chip-wrap { position: fixed; top: -9999px; left: -9999px; display: none; flex-direction: column; align-items: flex-start; gap: 6px; pointer-events: auto; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
+    .pdm-chip-wrap.visible { display: flex; }
+    .pdm-pill { display: inline-flex; align-items: center; gap: 4px; padding: 4px 5px 4px 6px; border-radius: 999px; background: rgba(18, 16, 26, 0.92); border: 1px solid rgba(139, 92, 246, 0.55); box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45), 0 0 0 1px rgba(124, 58, 237, 0.18); backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px); color: #f4f4f5; }
+    .pdm-action { all: unset; display: inline-flex; align-items: center; gap: 6px; padding: 4px 9px; border-radius: 999px; background: linear-gradient(135deg, #7c3aed, #6d28d9); color: #fff; font-size: 12px; font-weight: 600; line-height: 1; letter-spacing: -0.01em; cursor: pointer; white-space: nowrap; transition: filter 0.15s ease, transform 0.12s ease; }
+    .pdm-action:hover { filter: brightness(1.1); }
+    .pdm-action:active { transform: scale(0.98); }
+    .pdm-action:focus-visible, .pdm-icon-btn:focus-visible { outline: 2px solid #c4b5fd; outline-offset: 2px; }
+    .pdm-action.sent { background: linear-gradient(135deg, #16a34a, #15803d); }
+    .pdm-action.error { background: linear-gradient(135deg, #dc2626, #b91c1c); }
+    .pdm-icon-btn { all: unset; display: inline-flex; align-items: center; justify-content: center; width: 20px; height: 20px; border-radius: 999px; color: #c4b5fd; font-size: 11px; font-weight: 700; line-height: 1; cursor: pointer; transition: background 0.15s ease, color 0.15s ease; }
+    .pdm-icon-btn:hover { background: rgba(139, 92, 246, 0.25); color: #fff; }
+    .pdm-tip { display: none; max-width: 220px; padding: 7px 10px; border-radius: 10px; background: rgba(18, 16, 26, 0.96); border: 1px solid rgba(139, 92, 246, 0.4); box-shadow: 0 8px 20px rgba(0, 0, 0, 0.4); color: #d4d4d8; font-size: 11px; line-height: 1.4; }
+    .pdm-tip.visible { display: block; }
+    .pdm-mute-link { all: unset; display: inline-block; margin-top: 4px; color: #a78bfa; font-weight: 600; text-decoration: underline; cursor: pointer; }
+    .pdm-mute-link:hover { color: #c4b5fd; }
+  `;
+
+  const MEDIA_STYLES = `
+    :host { all: initial; }
+    .pdm-media-btn { all: unset; position: fixed; top: -9999px; left: -9999px; display: none; align-items: center; gap: 5px; padding: 5px 10px; border-radius: 999px; background: rgba(18, 16, 26, 0.9); border: 1px solid rgba(139, 92, 246, 0.6); box-shadow: 0 6px 18px rgba(0, 0, 0, 0.45); backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px); color: #f4f4f5; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; font-size: 12px; font-weight: 600; line-height: 1; cursor: pointer; pointer-events: auto; white-space: nowrap; transition: background 0.15s ease, transform 0.12s ease; }
+    .pdm-media-btn.visible { display: inline-flex; }
+    .pdm-media-btn:hover { background: rgba(124, 58, 237, 0.95); color: #fff; }
+    .pdm-media-btn:active { transform: scale(0.97); }
+    .pdm-media-btn:focus-visible { outline: 2px solid #c4b5fd; outline-offset: 2px; }
+    .pdm-media-btn.sent { background: rgba(22, 163, 74, 0.95); border-color: rgba(74, 222, 128, 0.6); }
+    .pdm-media-btn.error { background: rgba(220, 38, 38, 0.95); border-color: rgba(248, 113, 113, 0.6); }
+  `;
+
+  function createOverlayHost(name, cssText) {
+    const mountTarget = document.body || document.documentElement;
+    if (!mountTarget || typeof document.createElement !== "function") return null;
+    const host = document.createElement("div");
+    host.setAttribute("data-pdm-overlay", name);
+    host.style.cssText =
+      "all:initial;position:fixed;top:0;left:0;z-index:2147483647;pointer-events:none;";
+    if (typeof host.attachShadow !== "function") return null;
+    const root = host.attachShadow({ mode: "closed" });
+    const style = document.createElement("style");
+    style.textContent = cssText;
+    root.appendChild(style);
+    return { host, root, mountTarget };
+  }
+
+  let chipHost = null;
+  let chipContainer = null;
+  let chipDownloadBtn = null;
+  let chipDownloadLabel = null;
+  let chipTipEl = null;
+  let chipUrls = [];
+  let selectionTimer = null;
+  let dismissedSelectionKey = "";
+  let chipHideTimer = null;
+
+  const getSelectionKey = (urls) => urls.map((u) => u.url).join("|");
+
+  function updateChipLabel() {
+    if (!chipDownloadLabel) return;
+    chipDownloadLabel.textContent =
+      chipUrls.length > 1 ? `Download with PDM (${chipUrls.length})` : "Download with PDM";
+  }
+
+  async function muteCurrentSite() {
+    const host = getCurrentHost();
+    if (!host) return;
+    if (!mutedHosts.includes(host)) mutedHosts = sanitizeMutedHosts([...mutedHosts, host]);
+    hideSelectionChip();
+    hideMediaPill();
+    await sendMessageAsync({ type: "MUTE_HOST", host, muted: true });
+  }
+
+  function ensureSelectionChip() {
+    if (chipHost && chipHost.isConnected) return true;
+    const created = createOverlayHost("selection-chip", CHIP_STYLES);
+    if (!created) return false;
+    chipHost = created.host;
+
+    chipContainer = document.createElement("div");
+    chipContainer.className = "pdm-chip-wrap";
+    chipContainer.addEventListener("mousedown", (e) => e.preventDefault());
+
+    const pill = document.createElement("div");
+    pill.className = "pdm-pill";
+
+    chipDownloadBtn = document.createElement("button");
+    chipDownloadBtn.type = "button";
+    chipDownloadBtn.className = "pdm-action";
+    chipDownloadBtn.title = "Download selected file(s) with PDM";
+
+    const playGlyph = document.createElement("span");
+    playGlyph.textContent = "▶";
+    playGlyph.setAttribute("aria-hidden", "true");
+    chipDownloadLabel = document.createElement("span");
+    chipDownloadLabel.textContent = "Download with PDM";
+    chipDownloadBtn.appendChild(playGlyph);
+    chipDownloadBtn.appendChild(chipDownloadLabel);
+
+    chipDownloadBtn.addEventListener("click", async () => {
+      if (chipUrls.length === 0) return;
+      chipDownloadBtn.disabled = true;
+      chipDownloadLabel.textContent = "Sending...";
+      const res = await sendMessageAsync({
+        type: "DOWNLOAD_BATCH",
+        urls: chipUrls,
+        referrer: window.location.href,
+        pageUrl: window.location.href,
       });
-    }
-  }
-
-  // 2. Raw fallback (only if no labeled found)
-  if (results.length === 0) {
-    RAW_HEX_REGEX.lastIndex = 0;
-    while ((match = RAW_HEX_REGEX.exec(text)) !== null) {
-      const algo = inferAlgorithmFromLength(match[1].length);
-      if (algo) {
-        results.push({
-          algorithm: algo,
-          digest: match[1].toLowerCase(),
-          source: "raw-length",
-        });
-      }
-    }
-  }
-
-  return results;
-}
-
-function extractFilenameFromUrl(rawUrl) {
-  if (!rawUrl || typeof rawUrl !== "string") return null;
-  try {
-    const parsed = new URL(rawUrl, window.location.href);
-    const segment = parsed.pathname.split("/").pop() || "";
-    try {
-      return decodeURIComponent(segment) || null;
-    } catch {
-      return segment || null;
-    }
-  } catch {
-    const withoutFragment = rawUrl.split("#")[0].split("?")[0];
-    return withoutFragment.split("/").pop() || null;
-  }
-}
-
-function verifyFilenameAssociation(containerText, linkFilename) {
-  if (!linkFilename) return true;
-  return containerText.toLowerCase().includes(linkFilename.toLowerCase());
-}
-
-/**
- * Deterministic rules to find a checksum for a clicked link.
- */
-function findChecksumForLink(link) {
-  const linkFilename = link.href ? extractFilenameFromUrl(link.href) : null;
-
-  // Rule 1: Same table row
-  const row = link.closest("tr");
-  if (row) {
-    const hashes = extractHashesFromText(row.textContent);
-    if (hashes.length > 0) return selectStrongest(hashes);
-  }
-
-  // Rule 2: Same list item
-  const li = link.closest("li");
-  if (li) {
-    const hashes = extractHashesFromText(li.textContent);
-    if (hashes.length > 0) return selectStrongest(hashes);
-  }
-
-  // Rule 3: Hash explicitly references filename in same semantic container
-  const container = link.closest(
-    '[class*="card"], [class*="artifact"], [class*="release"], ' +
-      '[class*="asset"], [class*="download"], [class*="item"]'
-  );
-  if (container) {
-    const hashes = extractHashesFromText(container.textContent);
-    if (hashes.length === 1) return hashes[0];
-    if (hashes.length > 1 && verifyFilenameAssociation(container.textContent, linkFilename)) {
-      return selectStrongest(hashes);
-    }
-  }
-
-  // Rule 4: No match. Don't guess wildly.
-  return null;
-}
-
-function isHttpUrl(rawUrl) {
-  if (!rawUrl || typeof rawUrl !== "string") return false;
-  try {
-    const parsed = new URL(rawUrl, window.location.href);
-    return parsed.protocol === "http:" || parsed.protocol === "https:";
-  } catch {
-    return false;
-  }
-}
-
-function sendHash(url, checksum, filename) {
-  if (!isHttpUrl(url) || !checksum) return;
-  try {
-    const message = {
-      type: "HASH_FOUND",
-      url,
-      checksum,
-    };
-    if (filename && typeof filename === "string") {
-      message.filename = filename;
-    }
-    chrome.runtime.sendMessage(message);
-  } catch {
-    // Extension context may be invalidated
-  }
-}
-
-// --- Checksum File Parsing ---
-const CHECKSUM_FILE_PATTERNS = [
-  /SHA224SUMS$/i,
-  /SHA256SUMS$/i,
-  /SHA384SUMS$/i,
-  /SHA512SUMS$/i,
-  /CHECKSUMS$/i,
-  /checksums\.txt$/i,
-  /md5sums$/i,
-  /\.sha224$/i,
-  /\.sha256$/i,
-  /\.sha384$/i,
-  /\.sha512$/i,
-  /\.md5$/i,
-  /\.sha1$/i,
-];
-
-const fetchedChecksumUrls = new Set();
-let checksumFetchCount = 0;
-
-function isSameOriginChecksumUrl(rawHref) {
-  if (!rawHref || typeof rawHref !== "string") return null;
-  try {
-    const parsed = new URL(rawHref, window.location.href);
-    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
-    if (parsed.origin !== window.location.origin) return null;
-    const filename = parsed.pathname.split("/").pop() || "";
-    if (!CHECKSUM_FILE_PATTERNS.some((p) => p.test(filename))) return null;
-    return parsed;
-  } catch {
-    return null;
-  }
-}
-
-async function readResponseTextWithCap(response, maxBytes) {
-  if (response.body && typeof response.body.getReader === "function") {
-    const reader = response.body.getReader();
-    const chunks = [];
-    let totalBytes = 0;
-
-    try {
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        if (value) {
-          totalBytes += value.byteLength;
-          if (totalBytes > maxBytes) {
-            await reader.cancel("Checksum file exceeded byte cap");
-            return null;
-          }
-          chunks.push(value);
-        }
-      }
-    } catch {
-      try {
-        await reader.cancel();
-      } catch {
-        // ignore
-      }
-      return null;
-    }
-
-    const merged = new Uint8Array(totalBytes);
-    let offset = 0;
-    for (const chunk of chunks) {
-      merged.set(chunk, offset);
-      offset += chunk.byteLength;
-    }
-    return new TextDecoder("utf-8", { fatal: false }).decode(merged);
-  }
-
-  // Fallback when ReadableStream body is unavailable
-  const text = await response.text();
-  if (new TextEncoder().encode(text).byteLength > maxBytes) {
-    return null;
-  }
-  return text;
-}
-
-async function fetchAndParseChecksumFile(parsedUrl) {
-  const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), CHECKSUM_FETCH_TIMEOUT_MS);
-
-  try {
-    const response = await fetch(parsedUrl.href, {
-      method: "GET",
-      credentials: "same-origin",
-      signal: controller.signal,
-    });
-    if (!response.ok) return;
-
-    // Ensure any redirect remained same-origin
-    if (response.url) {
-      const finalUrl = new URL(response.url);
-      if (
-        (finalUrl.protocol !== "http:" && finalUrl.protocol !== "https:") ||
-        finalUrl.origin !== window.location.origin
-      ) {
-        return;
-      }
-    }
-
-    const contentLength = response.headers.get("content-length");
-    if (contentLength) {
-      const parsedLen = parseInt(contentLength, 10);
-      if (Number.isFinite(parsedLen) && parsedLen > MAX_CHECKSUM_FILE_BYTES) {
-        return;
-      }
-    }
-
-    const text = await readResponseTextWithCap(response, MAX_CHECKSUM_FILE_BYTES);
-    if (!text) return;
-
-    const lines = text.trim().split("\n");
-
-    const filenameMatch = parsedUrl.pathname.match(
-      /(sha1|sha224|sha256|sha384|sha512|md5)/i
-    );
-    const defaultAlgo = filenameMatch ? normalizeAlgorithm(filenameMatch[1]) : "sha256";
-
-    let targetFilename = extractFilenameFromUrl(parsedUrl.href);
-    if (targetFilename && targetFilename.includes(".")) {
-      targetFilename = targetFilename.replace(/\.(sha\d+|md5|sum|txt|sig)$/i, "");
-    }
-
-    lines.forEach((line) => {
-      const trimmed = line.trim();
-      if (!trimmed) return;
-
-      // 1. Standard format: "hash *filename" or "hash  filename"
-      let match = trimmed.match(/^([a-fA-F0-9]{32,128})\s+\*?(.+)$/);
-      if (match) {
-        const digest = match[1].toLowerCase();
-        const filename = match[2].trim().split(/[/\\]/).pop();
-        const algo = inferAlgorithmFromLength(digest.length) || defaultAlgo;
-        if (algo && filename) {
-          sendHash(
-            parsedUrl.href,
-            {
-              algorithm: algo,
-              digest,
-              source: "checksum-file",
-            },
-            filename
-          );
-        }
-        return;
-      }
-
-      // 2. Raw hash format: just a hash on a line
-      match = trimmed.match(/^([a-fA-F0-9]{32,128})$/);
-      if (match && targetFilename && !/^(sha|md5|checksum)/i.test(targetFilename)) {
-        const digest = match[1].toLowerCase();
-        const algo = inferAlgorithmFromLength(digest.length) || defaultAlgo;
-        if (algo) {
-          sendHash(
-            parsedUrl.href,
-            {
-              algorithm: algo,
-              digest,
-              source: "checksum-file",
-            },
-            targetFilename
-          );
-        }
+      chipDownloadBtn.disabled = false;
+      if (res && res.ok) {
+        chipDownloadBtn.classList.add("sent");
+        const count = typeof res.count === "number" ? res.count : chipUrls.length;
+        chipDownloadLabel.textContent = count > 1 ? `Sent ${count}` : "Sent!";
+        clearTimeout(chipHideTimer);
+        chipHideTimer = setTimeout(() => {
+          dismissedSelectionKey = getSelectionKey(chipUrls);
+          hideSelectionChip();
+        }, 900);
+      } else {
+        chipDownloadBtn.classList.add("error");
+        chipDownloadLabel.textContent = res?.reason === "offline" ? "PDM offline" : "Failed";
+        clearTimeout(chipHideTimer);
+        chipHideTimer = setTimeout(() => {
+          chipDownloadBtn.classList.remove("error");
+          updateChipLabel();
+        }, 1500);
       }
     });
-  } catch (err) {
-    console.warn("Failed to fetch checksum file:", err);
-  } finally {
-    clearTimeout(timeoutId);
-  }
-}
 
-function scanForChecksumFiles(observerRef) {
-  if (!document.body) return;
-  if (checksumFetchCount >= MAX_CHECKSUM_FETCHES_PER_PAGE) {
-    if (observerRef) observerRef.disconnect();
-    return;
+    const helpBtn = document.createElement("button");
+    helpBtn.type = "button";
+    helpBtn.className = "pdm-icon-btn";
+    helpBtn.textContent = "?";
+    helpBtn.title = "Selection chip help";
+    helpBtn.setAttribute("aria-label", "Selection chip help");
+    helpBtn.addEventListener("click", () => {
+      if (chipTipEl) chipTipEl.classList.toggle("visible");
+    });
+
+    const closeBtn = document.createElement("button");
+    closeBtn.type = "button";
+    closeBtn.className = "pdm-icon-btn";
+    closeBtn.textContent = "×";
+    closeBtn.title = "Dismiss (Shift+click to hide on this site)";
+    closeBtn.setAttribute("aria-label", "Dismiss PDM selection chip");
+    closeBtn.addEventListener("click", async (e) => {
+      if (e.shiftKey) {
+        await muteCurrentSite();
+        return;
+      }
+      dismissedSelectionKey = getSelectionKey(chipUrls);
+      hideSelectionChip();
+    });
+
+    pill.appendChild(chipDownloadBtn);
+    pill.appendChild(helpBtn);
+    pill.appendChild(closeBtn);
+
+    chipTipEl = document.createElement("div");
+    chipTipEl.className = "pdm-tip";
+    const tipText = document.createElement("div");
+    tipText.textContent =
+      "Sends selected HTTP/HTTPS links straight to PDM. Shift+click × to mute this site.";
+    const muteBtn = document.createElement("button");
+    muteBtn.type = "button";
+    muteBtn.className = "pdm-mute-link";
+    muteBtn.textContent = "Hide on this site";
+    muteBtn.addEventListener("click", muteCurrentSite);
+    chipTipEl.appendChild(tipText);
+    chipTipEl.appendChild(muteBtn);
+
+    chipContainer.appendChild(pill);
+    chipContainer.appendChild(chipTipEl);
+    created.root.appendChild(chipContainer);
+    created.mountTarget.appendChild(chipHost);
+    return true;
   }
 
-  const links = document.querySelectorAll("a[href]");
-  for (const link of links) {
-    if (checksumFetchCount >= MAX_CHECKSUM_FETCHES_PER_PAGE) {
-      if (observerRef) observerRef.disconnect();
-      break;
+  function hideSelectionChip() {
+    clearTimeout(chipHideTimer);
+    if (chipContainer) chipContainer.classList.remove("visible");
+    if (chipTipEl) chipTipEl.classList.remove("visible");
+    if (chipDownloadBtn) {
+      chipDownloadBtn.classList.remove("sent", "error");
+      chipDownloadBtn.disabled = false;
     }
-    if (link.hidden || link.getAttribute("aria-hidden") === "true") continue;
-
-    const parsedUrl = isSameOriginChecksumUrl(link.href);
-    if (!parsedUrl) continue;
-
-    const dedupeKey = `${parsedUrl.origin}${parsedUrl.pathname}`;
-    if (fetchedChecksumUrls.has(dedupeKey) || link.dataset.pdmChecksumFetched) {
-      continue;
-    }
-
-    fetchedChecksumUrls.add(dedupeKey);
-    link.dataset.pdmChecksumFetched = "true";
-    checksumFetchCount += 1;
-    fetchAndParseChecksumFile(parsedUrl);
   }
-}
 
-// --- Global Page Scanning for Auto-Downloads ---
-function scanPageForRawHashes() {
-  if (!document.body) return;
-  const text = document.body.textContent;
-  if (!text || text.length > 100000) return;
+  function showSelectionChipForRange(urls, rect) {
+    if (!ensureSelectionChip()) return;
+    chipUrls = urls;
+    updateChipLabel();
+    chipDownloadBtn.classList.remove("sent", "error");
+    chipDownloadBtn.disabled = false;
+    chipTipEl.classList.remove("visible");
 
-  const allHashes = extractHashesFromText(text);
-  if (allHashes.length === 0) return;
+    const vw = window.innerWidth || 1024;
+    const vh = window.innerHeight || 768;
+    const estimatedW = urls.length > 1 ? 245 : 210;
+    const estimatedH = 38;
+    const margin = 8;
 
-  const uniqueDigests = new Set(allHashes.map((h) => h.digest));
-  if (uniqueDigests.size <= 3) {
-    sendHash(window.location.href, selectStrongest(allHashes));
+    let top = (rect?.bottom || margin) + 8;
+    if (top + estimatedH > vh - margin) top = (rect?.top || margin) - estimatedH - 8;
+    top = clamp(top, margin, Math.max(margin, vh - estimatedH - margin));
+    const left = clamp(rect?.left || margin, margin, Math.max(margin, vw - estimatedW - margin));
+
+    chipContainer.style.top = `${Math.round(top)}px`;
+    chipContainer.style.left = `${Math.round(left)}px`;
+    chipContainer.classList.add("visible");
   }
-}
 
-// --- Click-time detection (catches dynamic/SPA pages) ---
-document.addEventListener(
-  "click",
-  (event) => {
-    if (!event.target || typeof event.target.closest !== "function") return;
-    const link = event.target.closest("a[href]");
-    const button = event.target.closest("button");
-    const clickable = link || button;
-    if (!clickable) return;
-
-    const checksum = findChecksumForLink(clickable);
-    if (!checksum) return;
-
-    if (link && link.href && isHttpUrl(link.href)) {
-      sendHash(link.href, checksum);
+  function evaluateSelection() {
+    if (!floatingChipEnabled || isCurrentHostMuted()) {
+      hideSelectionChip();
       return;
     }
-
-    sendHash(window.location.href, checksum);
-  },
-  true
-);
-
-// --- Proactive scanning for Checksum files ---
-let scanTimeout = null;
-const observer = new MutationObserver(() => {
-  if (checksumFetchCount >= MAX_CHECKSUM_FETCHES_PER_PAGE) {
-    observer.disconnect();
-    return;
+    const selection = typeof window.getSelection === "function" ? window.getSelection() : null;
+    if (!selection || selection.isCollapsed || selection.rangeCount === 0) {
+      dismissedSelectionKey = "";
+      hideSelectionChip();
+      return;
+    }
+    const urls = extractUrlsFromSelection(selection);
+    if (urls.length === 0) {
+      dismissedSelectionKey = "";
+      hideSelectionChip();
+      return;
+    }
+    const key = getSelectionKey(urls);
+    if (key === dismissedSelectionKey) {
+      hideSelectionChip();
+      return;
+    }
+    const range = selection.getRangeAt(0);
+    const rect =
+      typeof range.getBoundingClientRect === "function" ? range.getBoundingClientRect() : null;
+    showSelectionChipForRange(urls, rect);
   }
-  if (scanTimeout) clearTimeout(scanTimeout);
-  scanTimeout = setTimeout(() => scanForChecksumFiles(observer), 1000);
-});
 
-scanForChecksumFiles(observer);
-scanPageForRawHashes();
-setTimeout(() => {
+  function scheduleSelectionCheck() {
+    clearTimeout(selectionTimer);
+    selectionTimer = setTimeout(evaluateSelection, SELECTION_DEBOUNCE_MS);
+  }
+
+  document.addEventListener("mouseup", scheduleSelectionCheck, true);
+  document.addEventListener("keyup", scheduleSelectionCheck, true);
+  document.addEventListener("selectionchange", scheduleSelectionCheck);
+
+  let mediaHost = null;
+  let mediaPillBtn = null;
+  let mediaPillLabel = null;
+  let activeMediaEl = null;
+  let mediaHideTimer = null;
+  let mediaHoveringPill = false;
+
+  function ensureMediaPill() {
+    if (mediaHost && mediaHost.isConnected) return true;
+    const created = createOverlayHost("media-pill", MEDIA_STYLES);
+    if (!created) return false;
+    mediaHost = created.host;
+
+    mediaPillBtn = document.createElement("button");
+    mediaPillBtn.type = "button";
+    mediaPillBtn.className = "pdm-media-btn";
+    mediaPillBtn.title = "Download media with Purrfect Download Manager";
+
+    const arrow = document.createElement("span");
+    arrow.textContent = "↓";
+    arrow.setAttribute("aria-hidden", "true");
+    mediaPillLabel = document.createElement("span");
+    mediaPillLabel.textContent = "Download";
+    mediaPillBtn.appendChild(arrow);
+    mediaPillBtn.appendChild(mediaPillLabel);
+
+    mediaPillBtn.addEventListener("pointerenter", () => {
+      mediaHoveringPill = true;
+      clearTimeout(mediaHideTimer);
+    });
+    mediaPillBtn.addEventListener("pointerleave", () => {
+      mediaHoveringPill = false;
+      scheduleHideMediaPill();
+    });
+    mediaPillBtn.addEventListener("click", async (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (!activeMediaEl) return;
+
+      const payload = buildMediaGrabPayload(activeMediaEl);
+      mediaPillLabel.textContent = "Sending...";
+      const res = await sendMessageAsync(payload);
+      if (res && res.ok) {
+        mediaPillBtn.classList.add("sent");
+        mediaPillLabel.textContent = "Sent";
+        setTimeout(() => {
+          mediaPillBtn.classList.remove("sent");
+          mediaPillLabel.textContent = "Download";
+        }, 1200);
+      } else {
+        mediaPillBtn.classList.add("error");
+        mediaPillLabel.textContent = res?.reason === "offline" ? "Offline" : "Error";
+        setTimeout(() => {
+          mediaPillBtn.classList.remove("error");
+          mediaPillLabel.textContent = "Download";
+        }, 1400);
+      }
+    });
+
+    created.root.appendChild(mediaPillBtn);
+    created.mountTarget.appendChild(mediaHost);
+    return true;
+  }
+
+  function showMediaPillForElement(mediaEl) {
+    if (!mediaOverlayEnabled || isCurrentHostMuted()) {
+      hideMediaPill();
+      return;
+    }
+    if (!ensureMediaPill()) return;
+    const rect = mediaEl.getBoundingClientRect();
+    const vw = window.innerWidth || 1024;
+    const vh = window.innerHeight || 768;
+    const margin = 8;
+    const top = clamp(rect.top + 8, margin, Math.max(margin, vh - 26 - margin));
+    const left = clamp(rect.right - 98 - 8, margin, Math.max(margin, vw - 98 - margin));
+
+    activeMediaEl = mediaEl;
+    mediaPillBtn.classList.remove("sent", "error");
+    mediaPillLabel.textContent = "Download";
+    mediaPillBtn.style.top = `${Math.round(top)}px`;
+    mediaPillBtn.style.left = `${Math.round(left)}px`;
+    mediaPillBtn.classList.add("visible");
+  }
+
+  function hideMediaPill() {
+    clearTimeout(mediaHideTimer);
+    activeMediaEl = null;
+    mediaHoveringPill = false;
+    if (mediaPillBtn) mediaPillBtn.classList.remove("visible", "sent", "error");
+  }
+
+  function scheduleHideMediaPill() {
+    clearTimeout(mediaHideTimer);
+    mediaHideTimer = setTimeout(() => {
+      if (!mediaHoveringPill) hideMediaPill();
+    }, MEDIA_HIDE_DELAY_MS);
+  }
+
+  document.addEventListener(
+    "pointerover",
+    (event) => {
+      if (!mediaOverlayEnabled || isCurrentHostMuted()) return;
+      if (event.target === mediaHost || !event.target?.closest) return;
+      const media = event.target.closest("video, audio");
+      if (media && isEligibleMediaElement(media)) {
+        clearTimeout(mediaHideTimer);
+        showMediaPillForElement(media);
+      }
+    },
+    true
+  );
+
+  document.addEventListener(
+    "pointerout",
+    (event) => {
+      if (!activeMediaEl) return;
+      if (
+        event.target === activeMediaEl ||
+        (event.target?.closest && event.target.closest("video, audio") === activeMediaEl)
+      ) {
+        scheduleHideMediaPill();
+      }
+    },
+    true
+  );
+
+  document.addEventListener("keydown", (event) => {
+    if (event.key === "Escape") {
+      hideSelectionChip();
+      hideMediaPill();
+    }
+  });
+
+  window.addEventListener(
+    "scroll",
+    () => {
+      hideSelectionChip();
+      hideMediaPill();
+    },
+    { passive: true, capture: true }
+  );
+
+  if (chrome.runtime?.onMessage) {
+    chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+      if (!sender || sender.id !== chrome.runtime.id) return false;
+      if (!message || typeof message !== "object") return false;
+
+      if (message.type === "COUNT_PAGE_LINKS") {
+        const items = scanPageLinks();
+        sendResponse({ ok: true, count: items.length, host: getCurrentHost() });
+        return false;
+      }
+      if (message.type === "SCAN_PAGE_LINKS") {
+        const items = scanPageLinks();
+        sendResponse({
+          ok: true,
+          items,
+          count: items.length,
+          pageUrl: window.location.href,
+          host: getCurrentHost(),
+        });
+        return false;
+      }
+      return false;
+    });
+  }
+
+  document.addEventListener(
+    "click",
+    (event) => {
+      if (!event.target || event.target === chipHost || event.target === mediaHost) return;
+      if (typeof event.target.closest !== "function") return;
+      const link = event.target.closest("a[href]");
+      const button = event.target.closest("button");
+      const clickable = link || button;
+      if (!clickable) return;
+
+      const checksum = findChecksumForLink(clickable);
+      if (!checksum) return;
+      sendHash(link && link.href && isHttpUrl(link.href) ? link.href : window.location.href, checksum);
+    },
+    true
+  );
+
+  let scanTimeout = null;
+  const observer = new MutationObserver(() => {
+    if (getChecksumFetchCount() >= MAX_CHECKSUM_FETCHES_PER_PAGE) {
+      observer.disconnect();
+      return;
+    }
+    if (scanTimeout) clearTimeout(scanTimeout);
+    scanTimeout = setTimeout(() => scanForChecksumFiles(observer), 1000);
+  });
+
   scanForChecksumFiles(observer);
   scanPageForRawHashes();
-}, 3000);
+  setTimeout(() => {
+    scanForChecksumFiles(observer);
+    scanPageForRawHashes();
+  }, 3000);
 
-if (document.body && checksumFetchCount < MAX_CHECKSUM_FETCHES_PER_PAGE) {
-  observer.observe(document.body, { childList: true, subtree: true });
-}
+  if (document.body && getChecksumFetchCount() < MAX_CHECKSUM_FETCHES_PER_PAGE) {
+    observer.observe(document.body, { childList: true, subtree: true });
+  }
+})(globalThis);

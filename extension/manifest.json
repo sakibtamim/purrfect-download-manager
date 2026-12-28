@@ -2,13 +2,15 @@
   "manifest_version": 3,
   "name": "Purrfect Download Manager",
   "version": "0.1.2",
-  "description": "Intercepts downloads and sends them to your local Purrfect Download Manager app using a pairing token.",
+  "description": "Connects your browser to Purrfect Download Manager via Native Messaging with download interception, floating selection chip, media hover grabber, and page link grabbing.",
   "icons": {
     "16": "icons/icon16.png",
     "48": "icons/icon48.png",
     "128": "icons/icon128.png"
   },
   "permissions": [
+    "nativeMessaging",
+    "activeTab",
     "downloads",
     "cookies",
     "storage",
@@ -27,6 +29,8 @@
   },
   "background": {
     "scripts": [
+      "bg-hash-cache.js",
+      "bg-transport.js",
       "background.js"
     ],
     "service_worker": "background.js"
@@ -37,6 +41,8 @@
         "<all_urls>"
       ],
       "js": [
+        "content-checksums.js",
+        "content-grabber.js",
         "content.js"
       ],
       "run_at": "document_idle"

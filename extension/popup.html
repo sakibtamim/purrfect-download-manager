@@ -3,50 +3,103 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Purrfect Download Manager</title>
+  <title>PDM</title>
   <link rel="stylesheet" href="popup.css">
 </head>
 <body>
-  <div class="header">
-    <img src="icons/icon48.png" alt="PDM Logo" class="logo">
-    <h1>Purrfect Download Manager</h1>
-  </div>
-
-  <div class="status-container">
-    <div class="status-indicator" id="status-dot" aria-hidden="true"></div>
-    <span class="status-text" id="status-text" role="status" aria-live="polite">Checking connection...</span>
-  </div>
-
-  <div class="pairing-container">
-    <label for="pairing-token-input" class="pairing-label">Pairing Token</label>
-    <div class="pairing-row">
-      <input
-        type="password"
-        id="pairing-token-input"
-        placeholder="Paste token from PDM Settings"
-        autocomplete="off"
-        spellcheck="false"
-      >
-      <button type="button" id="save-token-btn" class="btn-secondary">Save</button>
-      <button type="button" id="clear-token-btn" class="btn-ghost" title="Clear token" aria-label="Clear pairing token">Clear</button>
+  <header class="header">
+    <div class="brand">
+      <img src="icons/icon48.png" alt="PDM logo" class="logo">
+      <h1>PDM</h1>
     </div>
-    <p class="pairing-feedback" id="pairing-feedback" role="status" aria-live="polite"></p>
-  </div>
-
-  <div class="toggle-container">
-    <div class="toggle-text">
-      <h3 id="intercept-title">Intercept Downloads</h3>
-      <p>Send all browser downloads to PDM automatically.</p>
+    <div class="header-actions">
+      <span class="status-pill offline" id="status-pill" role="status" aria-live="polite" title="Checking connection...">
+        <span class="status-dot" aria-hidden="true"></span>
+        <span id="status-text">Checking</span>
+      </span>
+      <button
+        type="button"
+        id="settings-toggle-btn"
+        class="icon-btn"
+        aria-label="Settings"
+        aria-expanded="false"
+        aria-controls="settings-drawer"
+        title="Settings"
+      >⚙</button>
     </div>
-    <label class="switch" for="intercept-toggle" aria-label="Intercept Downloads">
-      <input type="checkbox" id="intercept-toggle" aria-labelledby="intercept-title">
-      <span class="slider round" aria-hidden="true"></span>
-    </label>
-  </div>
+  </header>
 
-  <div class="footer">
-    <button type="button" id="open-app-btn">Open PDM Dashboard ↗</button>
-  </div>
+  <main class="main">
+    <button type="button" id="grab-links-btn" class="primary-btn">
+      <span>Grab Page Links</span>
+      <span class="count-badge" id="links-count-badge" hidden>0</span>
+    </button>
+    <p class="action-feedback" id="action-feedback" role="status" aria-live="polite" hidden></p>
+
+    <div class="switches">
+      <div class="switch-row">
+        <label for="intercept-toggle" class="switch-label">Auto-intercept downloads</label>
+        <label class="switch" aria-label="Auto-intercept downloads">
+          <input type="checkbox" id="intercept-toggle">
+          <span class="slider" aria-hidden="true"></span>
+        </label>
+      </div>
+
+      <div class="switch-row">
+        <label for="overlay-toggle" class="switch-label">Floating chip &amp; media button</label>
+        <label class="switch" aria-label="Floating chip and media button">
+          <input type="checkbox" id="overlay-toggle">
+          <span class="slider" aria-hidden="true"></span>
+        </label>
+      </div>
+    </div>
+
+    <section id="settings-drawer" class="settings-drawer" hidden>
+      <div class="switch-row drawer-row">
+        <label for="media-overlay-toggle" class="switch-label">Media hover button</label>
+        <label class="switch" aria-label="Media hover button">
+          <input type="checkbox" id="media-overlay-toggle">
+          <span class="slider" aria-hidden="true"></span>
+        </label>
+      </div>
+
+      <div class="drawer-row">
+        <button type="button" id="reset-muted-btn" class="drawer-btn">
+          Reset muted sites (0)
+        </button>
+      </div>
+
+      <details class="legacy-details">
+        <summary>Legacy HTTP Token</summary>
+        <p class="legacy-note">Only needed if Native Messaging isn't registered.</p>
+        <label class="legacy-check-row">
+          <input type="checkbox" id="legacy-fallback-toggle">
+          <span>Enable legacy HTTP fallback</span>
+        </label>
+        <div class="pairing-row">
+          <input
+            type="password"
+            id="pairing-token-input"
+            placeholder="Paste token from PDM"
+            autocomplete="off"
+            spellcheck="false"
+            aria-label="Legacy HTTP pairing token"
+          >
+          <button type="button" id="save-token-btn" class="btn-secondary">Save</button>
+          <button type="button" id="clear-token-btn" class="btn-ghost">Clear</button>
+        </div>
+        <p class="pairing-feedback" id="pairing-feedback" role="status" aria-live="polite" hidden></p>
+      </details>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <button type="button" id="mute-site-btn" class="footer-btn mute-btn" title="Mute current site">
+      <span id="mute-site-label">Mute this site</span>
+      <span class="mute-host" id="mute-site-host" hidden></span>
+    </button>
+    <button type="button" id="open-app-btn" class="footer-btn open-btn">Open PDM ↗</button>
+  </footer>
 
   <script src="popup.js"></script>
 </body>
