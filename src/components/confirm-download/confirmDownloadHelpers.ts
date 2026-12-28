@@ -2,8 +2,6 @@ import type { AudioDownloadInput, StagedDownload } from "@/store/types";
 import { decodeFilename, sanitizeHeaderLines, sanitizeHeaderRecord } from "@/lib/utils";
 import type { YtDlpFormat } from "@/lib/ytdlpClient";
 
-export type SecurityStatus = 'scanning' | 'safe' | 'unsafe' | 'no-key' | 'error';
-
 export function formatResolutionLabel(format: YtDlpFormat): string {
   let width = format.width;
   let height = format.height;
@@ -94,11 +92,8 @@ export function computeFormatTotalBytes(format?: YtDlpFormat, selectedAudioUrls?
   return format.fileSize || 0;
 }
 
-export function isConfirmSubmitDisabled(
-  securityStatus: SecurityStatus,
-  isSubmitting: boolean
-): boolean {
-  return securityStatus === 'unsafe' || securityStatus === 'scanning' || isSubmitting;
+export function isConfirmSubmitDisabled(isSubmitting: boolean): boolean {
+  return isSubmitting;
 }
 
 export function reconcileSelectedAudioUrls(

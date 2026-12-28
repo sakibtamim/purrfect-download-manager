@@ -25,6 +25,13 @@ export interface BridgeConfig {
   portRange: [number, number];
 }
 
+export interface NativeMessagingStatus {
+  registered: boolean;
+  hostName: string;
+  manifestPaths: string[];
+  extraOrigins: string[];
+}
+
 /**
  * Returns true when running inside the Tauri desktop WebView runtime.
  */
@@ -171,4 +178,23 @@ export async function setAllowedExtensionIds(ids: string[]): Promise<string[]> {
     throw new Error('Extension ID allowlist management requires the Tauri desktop runtime.');
   }
   return invoke<string[]>('set_allowed_extension_ids', { ids });
+}
+
+export async function openProgressWindow(gid: string): Promise<void> {
+  if (!isTauri()) return;
+  const trimmed = gid.trim();
+  if (!trimmed) return;
+  await invoke<void>('open_progress_window', { gid: trimmed });
+}
+
+export async function getNativeMessagingStatus(): Promise<NativeMessagingStatus | null> {
+  if (!isTauri()) return null;
+  return invoke<NativeMessagingStatus>('get_native_messaging_status');
+}
+
+export async function registerNativeMessagingOrigins(origins: string[]): Promise<string[]> {
+  if (!isTauri()) {
+    throw new Error('Native messaging registration requires the Tauri desktop runtime.');
+  }
+  return invoke<string[]>('register_native_messaging_origins', { origins });
 }

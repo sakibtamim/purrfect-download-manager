@@ -25,6 +25,32 @@ export interface Aria2Download {
   fileCorrupt?: boolean;
 }
 
+export interface Aria2ServerInfo {
+  uri: string;
+  currentUri: string;
+  downloadSpeed: string;
+}
+
+export interface Aria2FileServers {
+  index: string;
+  servers: Aria2ServerInfo[];
+}
+
+export function deriveResumeCapability(
+  dl: Aria2Download,
+  acceptRanges?: boolean | null
+): 'yes' | 'no' | 'unknown' {
+  const totalLength = Number(dl.totalLength) || 0;
+  const numPieces = Number(dl.numPieces) || 0;
+  if (acceptRanges === false || totalLength === 0) {
+    return 'no';
+  }
+  if (totalLength > 0 && (acceptRanges === true || numPieces > 1)) {
+    return 'yes';
+  }
+  return 'unknown';
+}
+
 export interface Aria2Config {
   port: number;
   secret: string;
@@ -414,6 +440,18 @@ export class Aria2Client {
 
   async purgeDownloadResult(): Promise<string> {
     return this.call<string>("purgeDownloadResult");
+  }
+
+  async tellStatus(gid: string, keys?: string[]): Promise<Aria2Download> {
+    return this.call<Aria2Download>("tellStatus", keys ? [gid, keys] : [gid]);
+  }
+
+  async getServers(gid: string): Promise<Aria2FileServers[]> {
+    return this.call<Aria2FileServers[]>("getServers", [gid]);
+  }
+
+  async changeOption(gid: string, options: Record<string, string>): Promise<string> {
+    return this.call<string>("changeOption", [gid, options]);
   }
 
   async tellActive(keys?: string[]): Promise<Aria2Download[]> {

@@ -7,7 +7,6 @@ import {
   CheckCircle2,
   AlertCircle,
   Settings,
-  Globe,
   List,
   Box,
   Film,
@@ -28,7 +27,6 @@ export function Sidebar() {
     { name: "Active", href: "/active", icon: Download },
     { name: "Completed", href: "/completed", icon: CheckCircle2 },
     { name: "Failed", href: "/failed", icon: AlertCircle },
-    { name: "Web Tools", href: "/grabber", icon: Globe },
     { name: "Settings", href: "/settings", icon: Settings },
   ];
 

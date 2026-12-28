@@ -366,6 +366,40 @@ export function isYouTubePageUrl(rawUrl: string): boolean {
   }
 }
 
+const MEDIA_HOST_SUFFIXES = [
+  'youtube.com',
+  'youtu.be',
+  'youtube-nocookie.com',
+  'twitter.com',
+  'x.com',
+  'tiktok.com',
+  'vimeo.com',
+  'twitch.tv',
+  'instagram.com',
+  'reddit.com',
+  'redd.it',
+  'dailymotion.com',
+  'soundcloud.com',
+  'bilibili.com',
+  'facebook.com',
+  'fb.watch',
+];
+
+/**
+ * Returns true when rawUrl is an HTTP(S) URL targeting a known media-hosting site
+ * suitable for yt-dlp extraction.
+ */
+export function isMediaPageUrl(rawUrl: string): boolean {
+  if (!isSafeHttpUrl(rawUrl)) return false;
+  try {
+    const parsed = new URL(rawUrl.trim());
+    const host = parsed.hostname.replace(/\.$/, '').toLowerCase();
+    return MEDIA_HOST_SUFFIXES.some((suffix) => host === suffix || host.endsWith(`.${suffix}`));
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Sanitizes "Name: Value" HTTP header lines against CRLF/NUL injection, blank keys/values,
  * and hop-by-hop / request-smuggling / host-spoofing headers.

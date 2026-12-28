@@ -10,6 +10,7 @@ import { Button } from "@/components/ui/button";
 import { Progress } from "@/components/ui/progress";
 import { Play, Pause, X, FolderOpen, RefreshCw, Trash2, AlertCircle } from "lucide-react";
 import { formatSpeed, cn } from "@/lib/utils";
+import { openProgressWindow } from "@/lib/platform";
 import {
   copyTextToClipboard,
   dedupeDownloadsByGid,
@@ -165,6 +166,7 @@ export function DownloadTable({ downloads }: DownloadTableProps) {
                   }
                 }}
                 onClick={() => setSelectedDownload(isSelected ? null : download.gid)}
+                onDoubleClick={() => void openProgressWindow(download.gid)}
                 className={cn(
                   "h-10 transition-colors cursor-pointer group focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-primary",
                   isSelected
@@ -378,6 +380,7 @@ export function DownloadTable({ downloads }: DownloadTableProps) {
         onOpenFolder={(path) => void revealDownloadInFolder(path, contextMenuDownload?.dir)}
         onRedownload={(gid) => void handleRedownload(gid)}
         onViewDetails={(gid) => setSelectedDownload(gid)}
+        onOpenProgressWindow={(gid) => void openProgressWindow(gid)}
         onCopyPath={(path) => void copyTextToClipboard(path)}
         onDelete={(gid) => setDeleteTargetGid(gid)}
       />

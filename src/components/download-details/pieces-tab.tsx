@@ -3,6 +3,7 @@
 import { useMemo } from "react";
 import type { Aria2Download } from "@/lib/aria2Client";
 import { formatBytes } from "@/lib/downloadUiHelpers";
+import { decodeBitfield } from "@/components/progress/progressHelpers";
 
 export interface PiecesTabProps {
   download: Aria2Download;
@@ -16,17 +17,7 @@ export function PiecesTab({ download }: PiecesTabProps) {
   const pieceLength = parseInt(download.pieceLength || "0", 10) || 0;
 
   const { completedPieces, displayPieces } = useMemo(() => {
-    const pieces: boolean[] = [];
-    if (bitfieldStr) {
-      for (let i = 0; i < bitfieldStr.length; i++) {
-        const val = parseInt(bitfieldStr[i], 16);
-        pieces.push((val & 8) !== 0);
-        pieces.push((val & 4) !== 0);
-        pieces.push((val & 2) !== 0);
-        pieces.push((val & 1) !== 0);
-      }
-    }
-    const actualPieces = pieces.slice(0, numPieces);
+    const actualPieces = decodeBitfield(bitfieldStr, numPieces);
     const completed = actualPieces.filter(Boolean).length;
 
     let rendered = actualPieces;

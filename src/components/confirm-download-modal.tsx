@@ -1,7 +1,7 @@
 "use client";
 
 import { useState, useEffect, useRef } from "react";
-import { useRouter, usePathname } from "next/navigation";
+import { useRouter } from "next/navigation";
 import { useAppStore } from "@/store";
 import type { StagedDownload } from "@/store/types";
 import { open } from "@tauri-apps/plugin-dialog";
@@ -11,15 +11,13 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Badge } from "@/components/ui/badge";
 import { DriveQuickPicker } from "@/components/drive-quick-picker";
-import { FolderOpen, ShieldCheck, ShieldAlert, Shield, AlertCircle } from "lucide-react";
-import { type ChecksumAlgorithm, type DetectedChecksum, type SystemDrive, validateChecksum, parseContentDispositionFilename, isPublicHttpUrl, sanitizeHeaderLines } from "@/lib/utils";
+import { FolderOpen, AlertCircle, Check } from "lucide-react";
+import { type DetectedChecksum, type SystemDrive, parseContentDispositionFilename, isPublicHttpUrl, sanitizeHeaderLines } from "@/lib/utils";
 import { formatBytes } from "@/lib/downloadUiHelpers";
 import { loadSystemDrives } from "@/lib/drivePicker";
 import { fetchPublicUrl } from "@/lib/platform";
-import { checkUrlSafety } from "@/lib/safeBrowsing";
 import { type YtDlpFormat } from "@/lib/ytdlpClient";
 import {
-  type SecurityStatus,
   mergeFormatHeaders,
   getDefaultSelectedAudioUrls,
   computeFormatTotalBytes,
@@ -30,7 +28,6 @@ import {
   buildFormatAudioSelection,
 } from "./confirm-download/confirmDownloadHelpers";
 import { ConfirmDownloadMediaOptions } from "./confirm-download/confirm-download-media-options";
-import { ConfirmDownloadAdvancedOptions } from "./confirm-download/confirm-download-advanced-options";
 
 export {
   formatResolutionLabel,
@@ -49,45 +46,29 @@ interface ConfirmDownloadDialogContentProps {
 
 function ConfirmDownloadDialogContent({ stagedDownload, onClose }: ConfirmDownloadDialogContentProps) {
   const router = useRouter();
-  const pathname = usePathname();
   const addDownload = useAppStore((state) => state.addDownload);
   const deleteDownload = useAppStore((state) => state.deleteDownload);
   const defaultDownloadDir = useAppStore((state) => state.defaultDownloadDir);
 
   const { selectedFormatId: initialFormatId, displaySize: initialSize } = resolveInitialDownloadSelection(stagedDownload);
   const initialName = getInitialFilename(stagedDownload);
-  const initialChecksum = stagedDownload.checksum && typeof stagedDownload.checksum === 'object'
-    ? (stagedDownload.checksum as DetectedChecksum)
-    : undefined;
+  const detectedChecksum: DetectedChecksum | undefined =
+    stagedDownload.checksum && typeof stagedDownload.checksum === 'object'
+      ? stagedDownload.checksum
+      : undefined;
 
   const [saveDir, setSaveDir] = useState<string>("");
   const [drives, setDrives] = useState<SystemDrive[]>([]);
   const [rawFilename, setRawFilename] = useState<string>(initialName);
   const [displayFilename, setDisplayFilename] = useState<string>(initialName);
   const [isUserEditedFilename, setIsUserEditedFilename] = useState(false);
-  const [isAdvancedOpen, setIsAdvancedOpen] = useState(Boolean(stagedDownload.checksum));
   const [displaySize, setDisplaySize] = useState<string>(initialSize);
-  const [securityStatus, setSecurityStatus] = useState<SecurityStatus>(() => {
-    return useAppStore.getState().safeBrowsingApiKey ? 'scanning' : 'no-key';
-  });
-  const [threatDetails, setThreatDetails] = useState<string>('');
   const [selectedFormatId, setSelectedFormatId] = useState<string>(initialFormatId);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState("");
   const isSubmittingRef = useRef(false);
   const [selectedAudioUrls, setSelectedAudioUrls] = useState<string[]>(() =>
     getDefaultSelectedAudioUrls(stagedDownload.mediaFormats?.[0])
-  );
-  const [checksumDigest, setChecksumDigest] = useState<string>(
-    typeof stagedDownload.checksum === 'string'
-      ? stagedDownload.checksum
-      : (initialChecksum?.digest || "")
-  );
-  const [checksumAlgorithm, setChecksumAlgorithm] = useState<ChecksumAlgorithm>(
-    initialChecksum?.algorithm || "sha256"
-  );
-  const [checksumSource, setChecksumSource] = useState<string>(
-    initialChecksum?.source || ""
   );
 
   useEffect(() => {
@@ -140,26 +121,6 @@ function ConfirmDownloadDialogContent({ stagedDownload, onClose }: ConfirmDownlo
         });
     }
 
-    const apiKey = useAppStore.getState().safeBrowsingApiKey;
-    if (apiKey) {
-      checkUrlSafety(stagedDownload.url, apiKey, { signal: controller.signal })
-        .then(result => {
-          if (!active) return;
-          if (!result.safe) {
-            setSecurityStatus('unsafe');
-            setThreatDetails(result.threatType || 'UNKNOWN_THREAT');
-          } else {
-            setSecurityStatus('safe');
-          }
-        })
-        .catch(e => {
-          if (!active || controller.signal.aborted) return;
-          console.warn("Security scan failed:", e);
-          setSecurityStatus('error');
-          setThreatDetails(e instanceof Error ? e.message : 'Scan failed');
-        });
-    }
-
     return () => {
       active = false;
       controller.abort();
@@ -180,7 +141,6 @@ function ConfirmDownloadDialogContent({ stagedDownload, onClose }: ConfirmDownlo
   }, [rawFilename, saveDir, isUserEditedFilename]);
 
   const selectedFormat = stagedDownload.mediaFormats?.find(f => f.format_id === selectedFormatId);
-  const selectedFormatUrl = selectedFormat?.url || stagedDownload.url;
   const availableAudioTracks = selectedFormat?.audioTracks || [];
   const allAudioSelected =
     availableAudioTracks.length > 0 &&
@@ -261,30 +221,13 @@ function ConfirmDownloadDialogContent({ stagedDownload, onClose }: ConfirmDownlo
   };
 
   const handleConfirm = async () => {
-    if (isSubmittingRef.current || isConfirmSubmitDisabled(securityStatus, isSubmitting)) {
+    if (isSubmittingRef.current || isConfirmSubmitDisabled(isSubmitting)) {
       return;
     }
 
     const currentFormat = stagedDownload.mediaFormats?.find(f => f.format_id === selectedFormatId);
     const urlToDownload = currentFormat?.url || stagedDownload.url;
     const finalDir = saveDir || "";
-
-    if (checksumDigest.trim()) {
-      const c: DetectedChecksum = {
-        algorithm: checksumAlgorithm,
-        digest: checksumDigest.trim(),
-        source: (checksumSource || "manual") as "manual"
-      };
-      if (!validateChecksum(c)) {
-        setSubmitError(`Invalid ${checksumAlgorithm.toUpperCase()} checksum. Please check the length and hex format of your hash.`);
-        setIsAdvancedOpen(true);
-        return;
-      }
-    }
-
-    const finalChecksum = checksumDigest.trim()
-      ? ({ algorithm: checksumAlgorithm, digest: checksumDigest.trim(), source: checksumSource || "manual" } as DetectedChecksum)
-      : undefined;
 
     isSubmittingRef.current = true;
     setIsSubmitting(true);
@@ -302,7 +245,7 @@ function ConfirmDownloadDialogContent({ stagedDownload, onClose }: ConfirmDownlo
           finalDir,
           displayFilename,
           effectiveAudioUrl,
-          finalChecksum,
+          detectedChecksum,
           stagedDownload.sourceUrl,
           computedBytes || currentFormat.fileSize || stagedDownload.fileSize,
           audioInputs
@@ -314,7 +257,7 @@ function ConfirmDownloadDialogContent({ stagedDownload, onClose }: ConfirmDownlo
           finalDir,
           displayFilename,
           undefined,
-          finalChecksum,
+          detectedChecksum,
           stagedDownload.sourceUrl,
           stagedDownload.fileSize
         );
@@ -327,7 +270,7 @@ function ConfirmDownloadDialogContent({ stagedDownload, onClose }: ConfirmDownlo
         }
       }
       onClose();
-      if (pathname === '/grabber' || stagedDownload.sourceUrl) {
+      if (stagedDownload.sourceUrl) {
         try {
           router.push('/');
         } catch (err) {
@@ -343,147 +286,105 @@ function ConfirmDownloadDialogContent({ stagedDownload, onClose }: ConfirmDownlo
   };
 
   return (
-    <DialogContent className="sm:max-w-[480px] max-h-[90vh] overflow-y-auto bg-card border-border text-foreground p-5 gap-3.5">
-        <DialogHeader className="space-y-1">
-          <div className="flex items-center justify-between gap-2">
-            <DialogTitle className="text-base font-semibold">Confirm Download</DialogTitle>
-            {securityStatus === 'scanning' && (
-              <Badge variant="outline" className="text-xs py-0.5 px-2 font-normal text-muted-foreground animate-pulse border-border">
-                <Shield className="w-3 h-3 mr-1 text-primary animate-spin" /> Scanning...
-              </Badge>
-            )}
-            {securityStatus === 'safe' && (
-              <Badge variant="outline" className="text-xs py-0.5 px-2 font-normal text-emerald-500 bg-emerald-500/10 border-emerald-500/20">
-                <ShieldCheck className="w-3 h-3 mr-1 text-emerald-500" /> Safe
-              </Badge>
-            )}
-            {securityStatus === 'unsafe' && (
-              <Badge variant="destructive" className="text-xs py-0.5 px-2 font-medium">
-                <ShieldAlert className="w-3 h-3 mr-1" /> Threat Detected
-              </Badge>
-            )}
-          </div>
-          <DialogDescription className="text-xs text-muted-foreground">
-            Review filename and destination before starting.
-          </DialogDescription>
-        </DialogHeader>
-
-        <div className="grid gap-3 min-w-0">
-          {/* File Name & Size */}
-          <div className="space-y-1">
-            <div className="flex items-center justify-between">
-              <Label htmlFor="staged-filename" className="text-muted-foreground text-xs font-medium uppercase tracking-wide">
-                File Name
-              </Label>
-              <Badge variant="secondary" className="text-xs py-0 px-2 font-medium">
-                {displaySize}
-              </Badge>
-            </div>
-            <Input 
-              id="staged-filename"
-              value={displayFilename}
-              onChange={(e) => {
-                setDisplayFilename(e.target.value);
-                setIsUserEditedFilename(true);
-              }}
-              placeholder="Filename"
-              className="bg-background border-border text-foreground text-sm font-medium h-9"
-            />
-          </div>
-
-          <ConfirmDownloadMediaOptions
-            mediaFormats={stagedDownload.mediaFormats}
-            selectedFormatId={selectedFormatId}
-            availableAudioTracks={availableAudioTracks}
-            selectedAudioUrls={selectedAudioUrls}
-            allAudioSelected={allAudioSelected}
-            onFormatChange={handleFormatChange}
-            onToggleAudioTrack={handleToggleAudioTrack}
-            onToggleAllAudioTracks={handleToggleAllAudioTracks}
-          />
-
-          {/* Save Location */}
-          <div className="space-y-1">
-            <Label htmlFor="staged-savedir" className="text-muted-foreground text-xs font-medium uppercase tracking-wide">
-              Save Location
-            </Label>
-            <div className="flex gap-2">
-              <Input 
-                id="staged-savedir"
-                value={saveDir} 
-                onChange={(e) => setSaveDir(e.target.value)}
-                placeholder="Default Downloads Folder" 
-                className="bg-background border-border text-foreground text-sm h-9"
-              />
-              <Button variant="outline" size="sm" onClick={handleBrowse} className="shrink-0 h-9 px-3 text-xs">
-                <FolderOpen className="w-3.5 h-3.5 mr-1.5" />
-                Browse
-              </Button>
-            </div>
-            {/* Quick-Select Drive Pills */}
-            <DriveQuickPicker
-              drives={drives}
-              selectedPath={saveDir}
-              fallbackDefaultDir={defaultDownloadDir}
-              onSelect={(targetPath) => setSaveDir(targetPath)}
-            />
-          </div>
-
-          {/* Security Alert if unsafe */}
-          {securityStatus === 'unsafe' && (
-            <div className="p-2.5 rounded-md bg-destructive/10 border border-destructive/20 text-xs text-destructive flex items-start gap-2">
-              <ShieldAlert className="w-4 h-4 shrink-0 mt-0.5" />
-              <div>
-                <p className="font-semibold">Malicious URL Blocked</p>
-                <p className="text-[11px] opacity-90 mt-0.5">This URL is flagged as dangerous ({threatDetails}). Downloading has been blocked to protect your system.</p>
-              </div>
-            </div>
+    <DialogContent className="sm:max-w-[460px] max-h-[90vh] overflow-y-auto bg-card border-border text-foreground p-5 gap-3.5">
+      <DialogHeader className="space-y-1">
+        <div className="flex items-center justify-between gap-2">
+          <DialogTitle className="text-base font-semibold">Confirm Download</DialogTitle>
+          {detectedChecksum && (
+            <Badge
+              variant="outline"
+              className="text-xs py-0.5 px-2 font-normal text-emerald-600 dark:text-emerald-400 bg-emerald-500/10 border-emerald-500/20"
+            >
+              <Check className="w-3 h-3 mr-1" />
+              {detectedChecksum.algorithm.toUpperCase()} detected
+            </Badge>
           )}
+        </div>
+        <DialogDescription className="text-xs text-muted-foreground">
+          Review filename and destination before starting.
+        </DialogDescription>
+      </DialogHeader>
 
-          <ConfirmDownloadAdvancedOptions
-            isOpen={isAdvancedOpen}
-            onToggle={() => setIsAdvancedOpen(!isAdvancedOpen)}
-            sourceUrlLabel={stagedDownload.sourceUrl ? "Source Page" : "Direct Stream"}
-            displayUrl={stagedDownload.sourceUrl || selectedFormatUrl || stagedDownload.url}
-            checksumAlgorithm={checksumAlgorithm}
-            checksumDigest={checksumDigest}
-            checksumSource={checksumSource}
-            onChecksumAlgorithmChange={(algorithm) => {
-              setChecksumAlgorithm(algorithm);
-              setChecksumSource("manual");
-              setSubmitError("");
+      <div className="grid gap-3 min-w-0">
+        <div className="space-y-1">
+          <div className="flex items-center justify-between">
+            <Label htmlFor="staged-filename" className="text-muted-foreground text-xs font-medium uppercase tracking-wide">
+              File Name
+            </Label>
+            <Badge variant="secondary" className="text-xs py-0 px-2 font-medium">
+              {displaySize}
+            </Badge>
+          </div>
+          <Input
+            id="staged-filename"
+            value={displayFilename}
+            onChange={(e) => {
+              setDisplayFilename(e.target.value);
+              setIsUserEditedFilename(true);
             }}
-            onChecksumDigestChange={(digest) => {
-              setChecksumDigest(digest);
-              setChecksumSource("manual");
-            }}
+            placeholder="Filename"
+            className="bg-background border-border text-foreground text-sm font-medium h-9"
           />
         </div>
 
-        {submitError && (
-          <p role="alert" className="text-xs text-destructive bg-destructive/10 border border-destructive/20 rounded-md p-2.5 flex items-start gap-2">
-            <AlertCircle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
-            <span>{submitError}</span>
-          </p>
-        )}
+        <ConfirmDownloadMediaOptions
+          mediaFormats={stagedDownload.mediaFormats}
+          selectedFormatId={selectedFormatId}
+          availableAudioTracks={availableAudioTracks}
+          selectedAudioUrls={selectedAudioUrls}
+          allAudioSelected={allAudioSelected}
+          onFormatChange={handleFormatChange}
+          onToggleAudioTrack={handleToggleAudioTrack}
+          onToggleAllAudioTracks={handleToggleAllAudioTracks}
+        />
 
-        <DialogFooter className="flex items-center justify-between sm:justify-between border-t border-border pt-3 mt-1">
-          <Button variant="ghost" size="sm" onClick={onClose} className="text-muted-foreground hover:text-foreground h-8 text-xs">
-            Cancel
-          </Button>
-          <Button 
-            size="sm"
-            onClick={() => void handleConfirm()} 
-            disabled={isConfirmSubmitDisabled(securityStatus, isSubmitting)}
-            className={securityStatus === 'unsafe' 
-              ? "bg-red-900/50 text-red-500 cursor-not-allowed h-8 text-xs" 
-              : "h-8 text-xs font-medium"
-            }
-          >
-            {isSubmitting ? "Starting..." : "Start Download"}
-          </Button>
-        </DialogFooter>
-      </DialogContent>
+        <div className="space-y-1">
+          <Label htmlFor="staged-savedir" className="text-muted-foreground text-xs font-medium uppercase tracking-wide">
+            Save Location
+          </Label>
+          <div className="flex gap-2">
+            <Input
+              id="staged-savedir"
+              value={saveDir}
+              onChange={(e) => setSaveDir(e.target.value)}
+              placeholder="Default Downloads Folder"
+              className="bg-background border-border text-foreground text-sm h-9"
+            />
+            <Button variant="outline" size="sm" onClick={handleBrowse} className="shrink-0 h-9 px-3 text-xs">
+              <FolderOpen className="w-3.5 h-3.5 mr-1.5" />
+              Browse
+            </Button>
+          </div>
+          <DriveQuickPicker
+            drives={drives}
+            selectedPath={saveDir}
+            fallbackDefaultDir={defaultDownloadDir}
+            onSelect={(targetPath) => setSaveDir(targetPath)}
+          />
+        </div>
+      </div>
+
+      {submitError && (
+        <p role="alert" className="text-xs text-destructive bg-destructive/10 border border-destructive/20 rounded-md p-2.5 flex items-start gap-2">
+          <AlertCircle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+          <span>{submitError}</span>
+        </p>
+      )}
+
+      <DialogFooter className="flex items-center justify-between sm:justify-between border-t border-border pt-3 mt-1">
+        <Button variant="ghost" size="sm" onClick={onClose} className="text-muted-foreground hover:text-foreground h-8 text-xs">
+          Cancel
+        </Button>
+        <Button
+          size="sm"
+          onClick={() => void handleConfirm()}
+          disabled={isConfirmSubmitDisabled(isSubmitting)}
+          className="h-8 text-xs font-medium"
+        >
+          {isSubmitting ? "Starting..." : "Start Download"}
+        </Button>
+      </DialogFooter>
+    </DialogContent>
   );
 }
 

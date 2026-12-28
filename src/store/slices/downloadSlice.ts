@@ -66,7 +66,8 @@ export interface DownloadDataSlice {
     checksum?: DetectedChecksum | string,
     sourceUrl?: string,
     fileSize?: number,
-    audioTracks?: AudioDownloadInput[]
+    audioTracks?: AudioDownloadInput[],
+    addOptions?: { skipProgressWindow?: boolean }
   ) => Promise<void>;
   pauseDownload: (gid: string) => Promise<void>;
   resumeDownload: (gid: string) => Promise<void>;

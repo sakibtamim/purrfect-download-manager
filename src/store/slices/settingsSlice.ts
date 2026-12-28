@@ -2,7 +2,6 @@ import type { StateCreator } from 'zustand';
 import { enable as enableAutostart, disable as disableAutostart, isEnabled as isAutostartEnabled } from '@tauri-apps/plugin-autostart';
 import { aria2Client } from '@/lib/aria2Client';
 import { isTauri } from '@/lib/platform';
-import { getSafeBrowsingApiKey, setSafeBrowsingApiKey as persistSafeBrowsingApiKey } from '@/lib/safeBrowsing';
 import { getSettingsStore, _resetSettingsStoreForTesting } from '@/lib/settingsStore';
 import type { SpeedUnit } from '@/lib/utils';
 import type { DownloadState } from '../types';
@@ -23,11 +22,11 @@ export interface SettingsSlice {
   dynamicConnections: boolean;
   speedUnit: SpeedUnit;
   autoStart: boolean;
-  safeBrowsingApiKey: string;
   closeToTray: boolean;
   minimizeToTray: boolean;
   startMinimized: boolean;
   showTaskbarProgress: boolean;
+  autoOpenProgressWindow: boolean;
 
   initSettings: () => Promise<void>;
   setDefaultDownloadDir: (dir: string) => Promise<void>;
@@ -36,11 +35,11 @@ export interface SettingsSlice {
   setDynamicConnections: (enabled: boolean) => Promise<void>;
   setSpeedUnit: (unit: SpeedUnit) => Promise<void>;
   setAutoStart: (enabled: boolean) => Promise<void>;
-  setSafeBrowsingApiKey: (key: string) => Promise<void>;
   setCloseToTray: (enabled: boolean) => Promise<void>;
   setMinimizeToTray: (enabled: boolean) => Promise<void>;
   setStartMinimized: (enabled: boolean) => Promise<void>;
   setShowTaskbarProgress: (enabled: boolean) => Promise<void>;
+  setAutoOpenProgressWindow: (enabled: boolean) => Promise<void>;
 }
 
 export const createSettingsSlice: StateCreator<DownloadState, [], [], SettingsSlice> = (set, get) => ({
@@ -50,11 +49,11 @@ export const createSettingsSlice: StateCreator<DownloadState, [], [], SettingsSl
   dynamicConnections: true,
   speedUnit: 'MBps',
   autoStart: false,
-  safeBrowsingApiKey: '',
   closeToTray: true,
   minimizeToTray: false,
   startMinimized: false,
   showTaskbarProgress: true,
+  autoOpenProgressWindow: true,
 
   initSettings: async () => {
     if (initSettingsInFlight) {
@@ -73,13 +72,6 @@ export const createSettingsSlice: StateCreator<DownloadState, [], [], SettingsSl
       const speedUnit: SpeedUnit = (storedSpeedUnit === 'Mbps' || storedSpeedUnit === 'MBps') ? storedSpeedUnit : 'MBps';
       const dir = (await store.get<string>('defaultDownloadDir')) || '';
 
-      let apiKey = '';
-      try {
-        apiKey = await getSafeBrowsingApiKey();
-      } catch (err) {
-        console.warn('Failed to load Safe Browsing API key:', err);
-      }
-
       const storedCloseToTray = await store.get<boolean>('closeToTray');
       const closeToTray = storedCloseToTray !== null && storedCloseToTray !== undefined ? storedCloseToTray : true;
       const storedMinimizeToTray = await store.get<boolean>('minimizeToTray');
@@ -88,6 +80,9 @@ export const createSettingsSlice: StateCreator<DownloadState, [], [], SettingsSl
       const startMinimized = storedStartMinimized !== null && storedStartMinimized !== undefined ? storedStartMinimized : false;
       const storedShowTaskbarProgress = await store.get<boolean>('showTaskbarProgress');
       const showTaskbarProgress = storedShowTaskbarProgress !== null && storedShowTaskbarProgress !== undefined ? storedShowTaskbarProgress : true;
+      const storedAutoOpenProgress = await store.get<boolean>('autoOpenProgressWindow');
+      const autoOpenProgressWindow =
+        storedAutoOpenProgress !== null && storedAutoOpenProgress !== undefined ? storedAutoOpenProgress : true;
 
       let autoStartEnabled = false;
       try {
@@ -103,11 +98,11 @@ export const createSettingsSlice: StateCreator<DownloadState, [], [], SettingsSl
         speedUnit,
         defaultDownloadDir: dir,
         autoStart: autoStartEnabled,
-        safeBrowsingApiKey: apiKey,
         closeToTray,
         minimizeToTray,
         startMinimized,
         showTaskbarProgress,
+        autoOpenProgressWindow,
       });
 
       if (isTauri()) {
@@ -208,12 +203,6 @@ export const createSettingsSlice: StateCreator<DownloadState, [], [], SettingsSl
     }
   },
 
-  setSafeBrowsingApiKey: async (key: string) => {
-    const trimmed = key.trim();
-    await persistSafeBrowsingApiKey(trimmed);
-    set({ safeBrowsingApiKey: trimmed });
-  },
-
   setCloseToTray: async (enabled: boolean) => {
     const store = await getSettingsStore();
     await store.set('closeToTray', enabled);
@@ -240,5 +229,12 @@ export const createSettingsSlice: StateCreator<DownloadState, [], [], SettingsSl
     await store.set('showTaskbarProgress', enabled);
     await store.save();
     set({ showTaskbarProgress: enabled });
+  },
+
+  setAutoOpenProgressWindow: async (enabled: boolean) => {
+    const store = await getSettingsStore();
+    await store.set('autoOpenProgressWindow', enabled);
+    await store.save();
+    set({ autoOpenProgressWindow: enabled });
   },
 });

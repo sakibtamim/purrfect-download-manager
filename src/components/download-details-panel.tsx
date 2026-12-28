@@ -10,7 +10,9 @@ import {
   Play,
   Check,
   RefreshCw,
+  ExternalLink,
 } from "lucide-react";
+import { openProgressWindow } from "@/lib/platform";
 import { DeleteDownloadDialog } from "@/components/delete-download-dialog";
 import { OverviewTab } from "@/components/download-details/overview-tab";
 import { PiecesTab } from "@/components/download-details/pieces-tab";
@@ -275,6 +277,15 @@ function DownloadDetailsPanelContent({ selectedDownloadId }: { selectedDownloadI
 
         {/* Top Close & Action Buttons */}
         <div className="flex items-center gap-1 shrink-0">
+          <button
+            type="button"
+            title="Open Progress Window"
+            aria-label="Open Progress Window"
+            onClick={() => void openProgressWindow(download.gid)}
+            className="w-7 h-7 rounded-lg flex items-center justify-center text-muted-foreground hover:text-primary hover:bg-primary/10 transition-colors cursor-pointer"
+          >
+            <ExternalLink className="w-3.5 h-3.5" />
+          </button>
           <button
             type="button"
             title="Delete Download"
