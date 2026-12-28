@@ -11,6 +11,104 @@ use crate::bridge::{ensure_file_mode_0600, write_secure_file_0600};
 const ARIA2_RESTART_MAX_ATTEMPTS: usize = 3;
 const ARIA2_RESTART_WINDOW: Duration = Duration::from_secs(60);
 const ARIA2_RESTART_BACKOFF_SECS: [u64; ARIA2_RESTART_MAX_ATTEMPTS] = [1, 2, 4];
+const ARIA2_VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Aria2BinaryChoice {
+    Sidecar,
+    System,
+}
+
+pub(crate) fn parse_aria2_version(stdout: &str) -> Option<(u32, u32, u32)> {
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        let Some(idx) = trimmed.to_ascii_lowercase().find("aria2 version ") else {
+            continue;
+        };
+        let rest = trimmed[idx + "aria2 version ".len()..].trim();
+        let ver_token = rest.split_whitespace().next()?;
+        let mut parts = ver_token.split('.');
+        let major = parts.next()?.parse::<u32>().ok()?;
+        let minor = parts.next()?.parse::<u32>().ok()?;
+        let patch_raw = parts.next()?;
+        let patch_digits_end = patch_raw
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(patch_raw.len());
+        if patch_digits_end == 0 {
+            return None;
+        }
+        let patch = patch_raw[..patch_digits_end].parse::<u32>().ok()?;
+        return Some((major, minor, patch));
+    }
+    None
+}
+
+fn should_prefer_system_aria2(
+    sidecar_version: Option<(u32, u32, u32)>,
+    system_version: Option<(u32, u32, u32)>,
+) -> bool {
+    match (sidecar_version, system_version) {
+        (Some(side), Some(sys)) => sys > side,
+        (None, Some(_)) => true,
+        (_, None) => false,
+    }
+}
+
+fn probe_aria2_binary_version(program: &std::ffi::OsStr) -> Option<(u32, u32, u32)> {
+    use std::io::Read;
+    let mut cmd = std::process::Command::new(program);
+    cmd.arg("--version")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    let mut child = cmd.spawn().ok()?;
+    let deadline = Instant::now() + ARIA2_VERSION_PROBE_TIMEOUT;
+    let status = loop {
+        match child.try_wait().ok()? {
+            Some(st) => break st,
+            None if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+            None => std::thread::sleep(Duration::from_millis(20)),
+        }
+    };
+    if !status.success() {
+        return None;
+    }
+    let mut stdout_buf = Vec::new();
+    let _ = child.stdout.take()?.take(4096).read_to_end(&mut stdout_buf);
+    let stdout = String::from_utf8_lossy(&stdout_buf);
+    parse_aria2_version(&stdout)
+}
+
+fn select_aria2_binary() -> Aria2BinaryChoice {
+    let Some(sidecar_path) = crate::sidecars::resolve_sidecar_binary_path("pdm-aria2c")
+        .filter(|p| crate::sidecars::is_usable_sidecar_binary(p))
+    else {
+        log::info!("Bundled pdm-aria2c sidecar is empty/missing; using system aria2c");
+        return Aria2BinaryChoice::System;
+    };
+
+    let sidecar_ver = probe_aria2_binary_version(sidecar_path.as_os_str());
+    let sys_ver = probe_aria2_binary_version(std::ffi::OsStr::new("aria2c"));
+    if should_prefer_system_aria2(sidecar_ver, sys_ver) {
+        log::info!(
+            "Using newer system aria2c {:?} over bundled {:?}",
+            sys_ver,
+            sidecar_ver
+        );
+        Aria2BinaryChoice::System
+    } else {
+        Aria2BinaryChoice::Sidecar
+    }
+}
 
 struct RestartBudget {
     timestamps: VecDeque<Instant>,
@@ -131,6 +229,7 @@ async fn sleep_with_shutdown(duration: Duration, shutdown: &Arc<AtomicBool>) -> 
 fn spawn_aria2_process(
     app: &tauri::AppHandle,
     args: &[String],
+    binary_choice: Aria2BinaryChoice,
 ) -> Result<
     (
         tauri::async_runtime::Receiver<tauri_plugin_shell::process::CommandEvent>,
@@ -138,30 +237,31 @@ fn spawn_aria2_process(
     ),
     tauri_plugin_shell::Error,
 > {
-    if crate::sidecars::has_usable_sidecar("pdm-aria2c") {
-        let sidecar_spawn = app
-            .shell()
-            .sidecar("pdm-aria2c")
-            .and_then(|cmd| cmd.args(args.iter().map(String::as_str)).spawn());
-        match sidecar_spawn {
-            Ok(child) => Ok(child),
-            Err(err) => {
-                log::warn!(
-                    "Bundled pdm-aria2c sidecar spawn failed ({}), falling back to system aria2c...",
-                    err
-                );
-                app.shell()
-                    .command("aria2c")
-                    .args(args.iter().map(String::as_str))
-                    .spawn()
+    match binary_choice {
+        Aria2BinaryChoice::Sidecar => {
+            let sidecar_spawn = app
+                .shell()
+                .sidecar("pdm-aria2c")
+                .and_then(|cmd| cmd.args(args.iter().map(String::as_str)).spawn());
+            match sidecar_spawn {
+                Ok(child) => Ok(child),
+                Err(err) => {
+                    log::warn!(
+                        "Bundled pdm-aria2c sidecar spawn failed ({}), falling back to system aria2c...",
+                        err
+                    );
+                    app.shell()
+                        .command("aria2c")
+                        .args(args.iter().map(String::as_str))
+                        .spawn()
+                }
             }
         }
-    } else {
-        log::info!("Bundled pdm-aria2c sidecar is empty/missing; using system aria2c");
-        app.shell()
+        Aria2BinaryChoice::System => app
+            .shell()
             .command("aria2c")
             .args(args.iter().map(String::as_str))
-            .spawn()
+            .spawn(),
     }
 }
 
@@ -386,7 +486,8 @@ pub(crate) fn start_aria2_daemon(
         aria2_args.push(d);
     }
 
-    let initial_spawn = spawn_aria2_process(app, &aria2_args);
+    let binary_choice = select_aria2_binary();
+    let initial_spawn = spawn_aria2_process(app, &aria2_args, binary_choice);
 
     let app_handle_for_events = app.clone();
     let error_state_for_events = error_state.clone();
@@ -482,7 +583,7 @@ pub(crate) fn start_aria2_daemon(
                         break;
                     }
 
-                    match spawn_aria2_process(&app_handle_for_events, &aria2_args) {
+                    match spawn_aria2_process(&app_handle_for_events, &aria2_args, binary_choice) {
                         Ok(next_proc) => {
                             set_aria2_error(&error_state_for_events, None);
                             let _ = app_handle_for_events.emit("aria2-restarted", aria2_port);
@@ -706,5 +807,41 @@ mod tests {
         assert_eq!(format_exit_short_reason(Some(1), None), "exit code 1");
         assert_eq!(format_exit_short_reason(None, Some(99)), "signal 99");
         assert_eq!(format_exit_short_reason(None, None), "unknown exit");
+    }
+
+    #[test]
+    fn test_parse_aria2_version() {
+        assert_eq!(
+            parse_aria2_version(
+                "aria2 version 1.37.0\nCopyright (C) 2006, 2019 Tatsuhiro Tsujikawa\n"
+            ),
+            Some((1, 37, 0))
+        );
+        assert_eq!(
+            parse_aria2_version("aria2 version 1.36.0\nEnabled Features: Async DNS\n"),
+            Some((1, 36, 0))
+        );
+        assert_eq!(parse_aria2_version("not aria2 output"), None);
+        assert_eq!(parse_aria2_version(""), None);
+        assert_eq!(parse_aria2_version("aria2 version abc.def.ghi"), None);
+    }
+
+    #[test]
+    fn test_should_prefer_system_aria2() {
+        assert!(should_prefer_system_aria2(
+            Some((1, 36, 0)),
+            Some((1, 37, 0))
+        ));
+        assert!(!should_prefer_system_aria2(
+            Some((1, 36, 0)),
+            Some((1, 36, 0))
+        ));
+        assert!(!should_prefer_system_aria2(
+            Some((1, 36, 0)),
+            Some((1, 35, 0))
+        ));
+        assert!(!should_prefer_system_aria2(Some((1, 36, 0)), None));
+        assert!(should_prefer_system_aria2(None, Some((1, 37, 0))));
+        assert!(!should_prefer_system_aria2(None, None));
     }
 }
