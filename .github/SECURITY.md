@@ -38,6 +38,7 @@ To help us triage and reproduce the issue rapidly, please include:
 ## Local Security Architecture & Defensive Invariants
 
 Purrfect Download Manager adheres to defense-in-depth principles:
-* **Loopback-Only Extension Server**: The companion HTTP server binds strictly to `127.0.0.1` and enforces strict `Origin` header validation matching registered extension identifiers (`chrome-extension://*`, `moz-extension://*`).
+* **Loopback-Only Authenticated Extension Bridge**: The companion HTTP server binds strictly to `127.0.0.1`, validates the `Host` header against the bound loopback port, authenticates requests with a per-user pairing token (`X-PDM-Token`), and enforces strict `Origin` / extension-ID validation for `chrome-extension://` (32-char ID), `moz-extension://` (UUID), and `safari-web-extension://` (UUID).
+* **DNS-Resolving SSRF Checks**: Outbound range-proxy and fetch requests resolve target hostnames via DNS and reject loopback, private, and link-local IPv4/IPv6 ranges before connecting.
 * **Single-Instance Advisory Locking**: Desktop processes acquire an advisory `flock` on a private per-user Unix domain socket under `$XDG_RUNTIME_DIR` to prevent local IPC hijacking or socket race conditions.
-* **Strict Sidecar Argument & Path Sanitization**: Companion binaries (`aria2c`, `yt-dlp`, `ffmpeg`) are invoked with hermetic parameters and bound filesystem targets, preventing shell escaping or path breakout.
+* **Strict Sidecar Argument & Path Sanitization**: Companion binaries (`aria2c`, `yt-dlp`, `ffmpeg`) are invoked with hermetic parameters, ephemeral per-session Aria2 RPC tokens, and bound filesystem targets, preventing shell escaping or path breakout.

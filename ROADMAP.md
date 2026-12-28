@@ -23,14 +23,18 @@ Established the foundational desktop engine, decoupled sidecar architecture, and
 Refined user experience for compact desktop viewports, modernized browser extension support, and introduced deep OS desktop integrations.
 
 ### Delivered Capabilities
-- **Compact Viewport Density**: Standardized on a 920x560 minimum viewport envelope with zero horizontal scroll across all tabs and components.
+- **Compact Viewport Density**: Standardized on a `700×450` minimum viewport (`920×560` default) with zero horizontal scroll across all tabs and components.
 - **Dual Layout Modes**: High-density tabular view with compact headers and responsive columns, paired with an alternate rich card view.
 - **Slide-Over Inspector Drawer**: Replaced cumbersome bottom inspection panel with a fluid, full-height slide-over drawer for chunk progress, headers, and metadata.
 - **Dual-Engine Browser Extension (MV3)**: Upgraded extension architecture supporting Chromium (`downloads.onDeterminingFilename`) and Firefox Gecko (`downloads.onCreated`), with resilient port-hopping and full payload extraction (cookies, headers, referrer).
 - **Desktop Taskbar & Dynamic Tray**: Live OS taskbar/dock progress bar indicator, real-time transfer stats in system tray context menu, and bidirectional autostart sync between UI and desktop preferences.
 - **View Transitions Theme Engine**: Instant, eye-friendly light/dark/system theme switching powered by the native View Transitions API.
 - **Wayland Desktop Reliability**: Window decoration surface hitbox recovery mechanism resolving Wayland resize grip drops.
-- **Verification Baseline**: 70 unit tests passing in ~320ms, 0 lint errors, 0 type errors, clean Turbopack build.
+- **Verification Baseline**: 252+ Vitest tests and 63+ Rust tests (updated from the Milestone 2 baseline of 70 unit tests), clean lint, typecheck, and Turbopack build.
+
+### Audit Hardening Remediation (`fix/audit-hardening`)
+- **Extension Bridge Hardening**: Loopback `Host` validation, extension `Origin`/ID enforcement (`chrome-extension://`, `moz-extension://`, `safari-web-extension://`), and pairing token (`X-PDM-Token`) authentication.
+- **SSRF & Sidecar Hygiene**: DNS-resolving SSRF checks blocking private/loopback/link-local targets on outbound fetches, plus dead-asset removal, root config cleanup, and Agyis rule harmonization.
 
 ---
 

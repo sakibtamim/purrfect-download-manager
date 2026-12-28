@@ -1,5 +1,5 @@
 ---
-trigger: always_on
+trigger: manual
 ---
 
 # Code Review Workflow
@@ -64,11 +64,11 @@ NEVER. UNDER. ANY. CIRCUMSTANCES. IGNORE. ANY. ON. THE. POINTS. OF. THIS. FILE.
 
 ### Quick Find & Replace
 
-Use `sed` to replace text across files in a flash without opening editors.
+Use `sed` for targeted mechanical replacements when appropriate.
 
 ```bash
 # Syntax: sed -i 's|old_text|new_text|g' filename
-sed -i 's|scripts/gh-pr-review-comments.sh|node scripts/gh-pr-review-comments.js|g' README.md
+sed -i 's|old_string|new_string|g' path/to/file
 ```
 
 ### GitHub API Magic
@@ -114,8 +114,8 @@ Always include a `<details>` block with the following specific summary text form
 
 ### 📝 CR Feedback Addressed
 
-- **Schema**: Fixed relational integrity for Assets.
-- **Auth**: Clarified bootstrap process.
+- **Extension Bridge**: Enforced pairing token validation and extension origin checks.
+- **Documentation**: Updated README and security docs to match runtime behavior.
 
 | Reviewer | Comments | Status | Latest Activity (UTC) |
 | :--- | :--- | :--- | :--- |
@@ -126,42 +126,5 @@ Always include a `<details>` block with the following specific summary text form
 
 - **Reviewers**: 1 (`@gemini-code-assist`)
 - **Coverage**: 100% Addressed
-- **AI-Human Collaboration**: 🤖 Agent 47 x 👤 Reviewers
-</details>
-
-## 🏅 Golden Example (Ad-hoc)
-
-Here is a real-world example of a "Purrfect" PR comment that addresses multiple rounds of feedback with high fidelity, concrete timestamps, and clarity. Strive for this level of detail.
-
-### 📝 Code Review Feedback Addressed (Round 2)
-
-I have rigorously addressed **ALL** feedback from the latest review cycle, ensuring no points were missed.
-
-#### 🔴 Critical Fixes
-
-- **Delete Confirmation (Gemini)**: Use `AlertDialog` in `NewsList` to require explicit confirmation before deleting news events, preventing accidental data loss.
-- **Error Handling (Copilot)**: Added `toast.error` handling in `deleteMutation` within `NewsIndexPage` to properly inform users if a deletion fails.
-- **Security (Codex)**: Restricted the public `newsEvents.get` procedure to only return events with `status: PUBLISHED` and `publishAt <= NOW`.
-
-#### 🟡 Stability & UX Fixes
-
-- **Client Crash (Codex)**: Refactored `EditNewsPage` to use `useParams()` instead of `use(params)` to prevent runtime errors in Next.js 15 client components.
-- **Slug Generation (Copilot)**: Implemented a fallback strategy for slug generation to handle empty or special-character-only titles.
-- **Asset Logic (Copilot)**: Updated `AssetGrid` to pass `undefined` for `onDelete` when in selection mode, and updated `AssetCard` to treat `onDelete` as optional, eliminating misleading UI behavior.
-
-#### 🟢 Accessibility
-
-- **Calendar Props (Gemini)**: Fixed `Chevron` components in `Calendar` to correctly pass through all props, ensuring accessibility compliance.
-
-| Reviewer | Comments | Status | Latest Activity (UTC) |
-| :--- | :--- | :--- | :--- |
-| **`@gemini-code-assist`** | 5 | ✅ 5 Fixed | 2026-03-12 10:15 UTC |
-| **`@chatgpt-codex-connector`** | 3 | ✅ 3 Fixed | 2026-03-12 10:20 UTC |
-| **`@copilot-pull-request-reviewer`** | 12 | ✅ 12 Fixed | 2026-03-12 10:45 UTC |
-
-<details>
-<summary>[⚡ Assessed 20 comments across 3 reviews from 3 reviewers between 2026-03-12 10:15 UTC and 2026-03-12 10:45 UTC. Processing time: ~30 minutes. Click for details]</summary>
-
-- **Reviewers**: 3 (`@gemini-code-assist`, `@chatgpt-codex-connector`, `@copilot-pull-request-reviewer`)
-- **Coverage**: 100% Addressed
+- **AI-Human Collaboration**: Agent x Reviewers
 </details>
