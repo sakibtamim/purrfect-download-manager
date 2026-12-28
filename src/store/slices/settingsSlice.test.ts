@@ -42,19 +42,35 @@ describe('settingsSlice - autostart sync', () => {
   it('toggles autostart and notifies tray via sync_tray_autostart when in Tauri environment', async () => {
     (globalThis as unknown as { window: unknown }).window = { __TAURI_INTERNALS__: {} };
 
+    const ops: string[] = [];
+    vi.mocked(autostartPlugin.enable).mockImplementationOnce(async () => {
+      ops.push('enable');
+    });
+    vi.mocked(autostartPlugin.disable).mockImplementationOnce(async () => {
+      ops.push('disable');
+    });
+    vi.mocked(coreApi.invoke).mockImplementation(async (cmd, args) => {
+      ops.push(`${cmd}:${String((args as { enabled?: boolean } | undefined)?.enabled)}`);
+    });
+
     const useTestStore = create<SettingsSlice>()((set, get, api) =>
       createSettingsSlice(set, get as () => DownloadState, api as unknown as StoreApi<DownloadState>)
     );
 
+    const states: boolean[] = [];
     await useTestStore.getState().setAutoStart(true);
-    expect(autostartPlugin.enable).toHaveBeenCalled();
-    expect(useTestStore.getState().autoStart).toBe(true);
-    expect(coreApi.invoke).toHaveBeenCalledWith('sync_tray_autostart', { enabled: true });
+    states.push(useTestStore.getState().autoStart);
 
     await useTestStore.getState().setAutoStart(false);
-    expect(autostartPlugin.disable).toHaveBeenCalled();
-    expect(useTestStore.getState().autoStart).toBe(false);
-    expect(coreApi.invoke).toHaveBeenCalledWith('sync_tray_autostart', { enabled: false });
+    states.push(useTestStore.getState().autoStart);
+
+    expect(states).toEqual([true, false]);
+    expect(ops).toEqual([
+      'enable',
+      'sync_tray_autostart:true',
+      'disable',
+      'sync_tray_autostart:false',
+    ]);
   });
 
   it('updates store without calling invoke when not in Tauri environment', async () => {
