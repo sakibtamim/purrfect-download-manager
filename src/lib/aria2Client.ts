@@ -239,7 +239,11 @@ export class Aria2Client {
           ) {
             throw err;
           }
-          response = await fetch(this.rpcUrl, fetchRequestOptions);
+          const msg = err instanceof Error ? err.message : String(err);
+          if (/connection refused|error sending request|econnrefused|failed to connect|network error/i.test(msg)) {
+            throw new Error('Download engine is unavailable or restarting.');
+          }
+          throw err;
         }
       } else {
         response = await fetch(this.rpcUrl, fetchRequestOptions);

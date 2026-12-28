@@ -80,6 +80,46 @@ function isLoopbackProxyUri(uri: string): boolean {
 }
 
 /**
+ * Returns a clean, token-free upstream hostname label (or a neutral fallback)
+ * for display in the progress server table.
+ */
+export function formatMaskedUpstreamLabel(displayUpstreamUrl?: string): string {
+  const candidate = displayUpstreamUrl?.trim();
+  if (candidate && !isLoopbackProxyUri(candidate)) {
+    try {
+      const host = new URL(candidate).hostname.replace(/^www\./i, '');
+      if (host) {
+        return host;
+      }
+    } catch {
+      // Fall through to generic label
+    }
+  }
+  return 'Download server';
+}
+
+/**
+ * Returns an honest status label for the placeholder server row when aria2 reports 0 active sockets.
+ */
+export function resolveEmptyServerStatusLabel(status?: Aria2Download['status']): string {
+  switch (status) {
+    case 'paused':
+      return 'Paused';
+    case 'waiting':
+      return 'Waiting...';
+    case 'active':
+      return 'Connecting...';
+    case 'error':
+    case 'removed':
+      return 'Stopped';
+    case 'complete':
+      return 'Complete';
+    default:
+      return 'No active connections';
+  }
+}
+
+/**
  * Replaces an internal loopback range-proxy URL (which contains a session token)
  * with a clean upstream host label.
  */
@@ -87,18 +127,8 @@ function formatServerDisplayUri(rawUri: string, displayUpstreamUrl?: string): st
   if (!isLoopbackProxyUri(rawUri)) {
     return rawUri;
   }
-  const candidate = displayUpstreamUrl?.trim();
-  if (candidate && !isLoopbackProxyUri(candidate)) {
-    try {
-      const host = new URL(candidate).hostname.replace(/^www\./i, '');
-      if (host) {
-        return `${host} (Range Proxy)`;
-      }
-    } catch {
-      // Fall through to generic proxy label
-    }
-  }
-  return 'PDM Range Proxy';
+  const host = formatMaskedUpstreamLabel(displayUpstreamUrl);
+  return host === 'Download server' ? 'PDM Range Proxy' : `${host} (Range Proxy)`;
 }
 
 /**

@@ -16,7 +16,7 @@ import { formatBytes, openDownloadFile, revealDownloadInFolder } from "@/lib/dow
 import { formatSpeed, type SpeedUnit } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
 import { Progress } from "@/components/ui/progress";
-import type { ProgressServerRow } from "./progressHelpers";
+import { resolveEmptyServerStatusLabel, type ProgressServerRow } from "./progressHelpers";
 
 export interface DownloadStatusTabProps {
   download: Aria2Download | null;
@@ -37,6 +37,7 @@ export interface DownloadStatusTabProps {
   onToggleDetails: () => void;
   segmentBuckets: number[];
   serverRows: ProgressServerRow[];
+  upstreamLabel: string;
   isTerminal: boolean;
   onTogglePause: () => void;
   onCancel: () => void;
@@ -62,6 +63,7 @@ export function DownloadStatusTab({
   onToggleDetails,
   segmentBuckets,
   serverRows,
+  upstreamLabel,
   isTerminal,
   onTogglePause,
   onCancel,
@@ -261,7 +263,7 @@ export function DownloadStatusTab({
           </div>
 
           <div className="rounded-md border border-border bg-card overflow-hidden">
-            <div className="max-h-[140px] overflow-y-auto">
+            <div className="h-[140px] min-h-[140px] max-h-[140px] overflow-y-auto">
               <table className="w-full table-fixed border-collapse text-left text-[11px]">
                 <thead className="bg-muted/95 text-muted-foreground sticky top-0 z-10">
                   <tr className="h-7 border-b border-border">
@@ -288,11 +290,14 @@ export function DownloadStatusTab({
                       </tr>
                     ))
                   ) : (
-                    <tr className="h-7">
-                      <td colSpan={4} className="px-2 text-center font-sans text-muted-foreground leading-none">
-                        {download?.status === "active"
-                          ? "Negotiating server connections..."
-                          : "No active server connections"}
+                    <tr className="h-7 border-b border-border/50 text-muted-foreground">
+                      <td className="px-2 leading-none">1</td>
+                      <td className="px-2 truncate leading-none" title={upstreamLabel}>
+                        {upstreamLabel}
+                      </td>
+                      <td className="px-2 leading-none">0 bps</td>
+                      <td className="px-2 font-sans leading-none truncate">
+                        {resolveEmptyServerStatusLabel(download?.status)}
                       </td>
                     </tr>
                   )}

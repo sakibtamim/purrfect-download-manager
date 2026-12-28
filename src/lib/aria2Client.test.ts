@@ -318,12 +318,9 @@ describe('Aria2Client', () => {
     expect(tauriFetchMock.mock.calls[0][0]).toBe('http://127.0.0.1:6800/jsonrpc');
   });
 
-  it('falls back to window.fetch when tauriFetch encounters an error', async () => {
-    const tauriFetchMock = vi.fn().mockRejectedValue(new Error('url not allowed on the configured scope'));
-    const windowFetchMock = vi.fn().mockResolvedValue({
-      ok: true,
-      json: async () => ({ id: 'pdm-fallback', jsonrpc: '2.0', result: '1' }),
-    });
+  it('surfaces clean engine error and avoids window.fetch fallback when tauriFetch fails', async () => {
+    const tauriFetchMock = vi.fn().mockRejectedValueOnce(new Error('error sending request: Connection refused'));
+    const windowFetchMock = vi.fn();
 
     vi.doMock('@tauri-apps/plugin-http', () => ({
       fetch: tauriFetchMock,
@@ -335,14 +332,10 @@ describe('Aria2Client', () => {
     };
 
     client.setSecret('native-secret');
-    const result = await client.pause('gid-fallback');
-
-    expect(result).toBe('1');
-    expect(tauriFetchMock).toHaveBeenCalledTimes(1);
-    expect(windowFetchMock).toHaveBeenCalledTimes(1);
-    const body = JSON.parse(windowFetchMock.mock.calls[0][1].body);
-    expect(body.method).toBe('aria2.pause');
-    expect(body.params).toEqual(['token:native-secret', 'gid-fallback']);
+    await expect(client.pause('gid-down')).rejects.toThrow('Download engine is unavailable or restarting.');
+    tauriFetchMock.mockRejectedValueOnce(new Error('url not allowed on the configured scope'));
+    await expect(client.pause('gid-scope')).rejects.toThrow('url not allowed on the configured scope');
+    expect(windowFetchMock).not.toHaveBeenCalled();
   });
 
   it('calls aria2.changeUri with gid, fileIndex, delUris, and addUris', async () => {

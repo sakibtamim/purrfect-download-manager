@@ -3,6 +3,8 @@ import {
   decodeBitfield,
   buildSegmentBuckets,
   mapServerRows,
+  formatMaskedUpstreamLabel,
+  resolveEmptyServerStatusLabel,
   formatProgressTitle,
   clampSpeedLimitKbps,
   parseAria2LimitToKbps,
@@ -113,6 +115,19 @@ describe('progressHelpers', () => {
     // Never leaks a proxy URL even if passed as displayUpstreamUrl
     const withProxyUpstream = mapServerRows(proxiedServers, proxyUri);
     expect(withProxyUpstream[0].uri).toBe('PDM Range Proxy');
+  });
+
+  it('formats masked upstream labels and empty server status labels cleanly', () => {
+    expect(formatMaskedUpstreamLabel('https://www.youtube.com/watch?v=abc')).toBe('youtube.com');
+    expect(formatMaskedUpstreamLabel('http://127.0.0.1:34921/stream/secret')).toBe('Download server');
+    expect(formatMaskedUpstreamLabel('')).toBe('Download server');
+
+    expect(resolveEmptyServerStatusLabel('paused')).toBe('Paused');
+    expect(resolveEmptyServerStatusLabel('waiting')).toBe('Waiting...');
+    expect(resolveEmptyServerStatusLabel('active')).toBe('Connecting...');
+    expect(resolveEmptyServerStatusLabel('error')).toBe('Stopped');
+    expect(resolveEmptyServerStatusLabel('removed')).toBe('Stopped');
+    expect(resolveEmptyServerStatusLabel(undefined)).toBe('No active connections');
   });
 
   it('formats compact progress window title with clamped percentage', () => {

@@ -24,6 +24,7 @@ import type { CachedMeta } from "@/store/slices/muxRunner";
 import { LOOPBACK_RANGE_PROXY_RE } from "@/store/slices/rangeProxyHelpers";
 import {
   buildSegmentBuckets,
+  formatMaskedUpstreamLabel,
   formatProgressTitle,
   mapServerRows,
   parseAria2LimitToKbps,
@@ -248,6 +249,7 @@ export function DownloadProgressView({ gid }: DownloadProgressViewProps) {
         ? sourceUrl
         : "";
   const serverRows = mapServerRows(fileServers, upstreamHostUrl);
+  const upstreamLabel = formatMaskedUpstreamLabel(upstreamHostUrl);
 
   const handleCopyUrl = () => {
     if (!displayUrl || displayUrl === "Unknown URL") return;
@@ -442,6 +444,7 @@ export function DownloadProgressView({ gid }: DownloadProgressViewProps) {
             onToggleDetails={() => setShowDetails((prev) => !prev)}
             segmentBuckets={segmentBuckets}
             serverRows={serverRows}
+            upstreamLabel={upstreamLabel}
             isTerminal={Boolean(isTerminal)}
             onTogglePause={() => void handleTogglePause()}
             onCancel={() => void handleCancel()}
