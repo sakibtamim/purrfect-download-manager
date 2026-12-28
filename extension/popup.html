@@ -68,28 +68,6 @@
           Reset muted sites (0)
         </button>
       </div>
-
-      <details class="legacy-details">
-        <summary>Legacy HTTP Token</summary>
-        <p class="legacy-note">Only needed if Native Messaging isn't registered.</p>
-        <label class="legacy-check-row">
-          <input type="checkbox" id="legacy-fallback-toggle">
-          <span>Enable legacy HTTP fallback</span>
-        </label>
-        <div class="pairing-row">
-          <input
-            type="password"
-            id="pairing-token-input"
-            placeholder="Paste token from PDM"
-            autocomplete="off"
-            spellcheck="false"
-            aria-label="Legacy HTTP pairing token"
-          >
-          <button type="button" id="save-token-btn" class="btn-secondary">Save</button>
-          <button type="button" id="clear-token-btn" class="btn-ghost">Clear</button>
-        </div>
-        <p class="pairing-feedback" id="pairing-feedback" role="status" aria-live="polite" hidden></p>
-      </details>
     </section>
   </main>
 

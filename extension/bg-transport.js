@@ -1,13 +1,8 @@
-// bg-transport.js - Native Messaging transport and gated legacy HTTP bridge fallback.
+// bg-transport.js - Native Messaging transport for Purrfect Download Manager.
 (function initPdmBgTransport(global) {
   const PDM_APP_ID = "purrfect-download-manager";
   const PDM_NATIVE_HOST = "com.purrfectsoftwareltd.pdm";
   const PDM_NATIVE_PROTOCOL_VERSION = 2;
-  const PDM_LEGACY_PROTOCOL_VERSION = 1;
-  const PDM_PORT_START = 6801;
-  const PDM_PORT_END = 6810;
-  const PDM_HEALTH_TIMEOUT_MS = 250;
-  const PDM_REQUEST_TIMEOUT_MS = 2000;
   const PDM_NATIVE_TIMEOUT_MS = 4000;
 
   const STORAGE_KEYS = {
@@ -15,9 +10,6 @@
     FLOATING_CHIP_ENABLED: "floatingChipEnabled",
     MEDIA_OVERLAY_ENABLED: "mediaOverlayEnabled",
     MUTED_HOSTS: "mutedHosts",
-    PAIRING_TOKEN: "pairingToken",
-    LEGACY_FALLBACK_ENABLED: "legacyFallbackEnabled",
-    TOKEN_REJECTED: "pdm_token_rejected",
   };
 
   function isValidNativeHealth(data) {
@@ -30,17 +22,7 @@
     );
   }
 
-  function isValidLegacyHealth(data) {
-    return Boolean(
-      data &&
-        typeof data === "object" &&
-        data.app === PDM_APP_ID &&
-        (data.protocol === PDM_LEGACY_PROTOCOL_VERSION ||
-          data.protocol === PDM_NATIVE_PROTOCOL_VERSION)
-    );
-  }
-
-  function sendNative(payload, timeoutMs = PDM_NATIVE_TIMEOUT_MS) {
+  function sendNativeMessage(payload, timeoutMs = PDM_NATIVE_TIMEOUT_MS) {
     return new Promise((resolve) => {
       if (
         typeof chrome === "undefined" ||
@@ -121,47 +103,78 @@
     });
   }
 
-  async function fetchWithTimeout(url, options, timeoutMs) {
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
-    try {
-      return await fetch(url, { ...options, signal: controller.signal });
-    } finally {
-      clearTimeout(timeoutId);
+  function normalizeNativeError(res, fallbackError, offlineError = "PDM is offline.") {
+    if (res && !res.nativeError) {
+      return {
+        ok: false,
+        reason: res.reason || "error",
+        ...(res.status !== undefined ? { status: res.status } : {}),
+        error: res.error || fallbackError,
+        transport: "native",
+      };
     }
+    return {
+      ok: false,
+      reason: "offline",
+      error: res?.error || offlineError,
+      transport: "native",
+    };
   }
 
-  async function findActivePdmPort(token) {
-    for (let port = PDM_PORT_START; port <= PDM_PORT_END; port++) {
-      try {
-        const response = await fetchWithTimeout(
-          `http://127.0.0.1:${port}/health`,
-          { method: "GET" },
-          PDM_HEALTH_TIMEOUT_MS
-        );
-        if (!response.ok) continue;
-        const data = await response.json();
-        if (!isValidLegacyHealth(data)) continue;
-
-        let paired = Boolean(data.paired);
-        if (token && !paired) {
-          const authResponse = await fetchWithTimeout(
-            `http://127.0.0.1:${port}/health`,
-            { method: "GET", headers: { "X-PDM-Token": token } },
-            PDM_HEALTH_TIMEOUT_MS
-          );
-          if (authResponse.ok) {
-            const authData = await authResponse.json();
-            if (isValidLegacyHealth(authData)) paired = Boolean(authData.paired);
-          }
-        }
-
-        return { port, paired };
-      } catch {
-        // Ignore unreachable or non-JSON ports and continue scanning
-      }
+  async function probeNativeHealth() {
+    const nativeHealth = await sendNativeMessage({ type: "health" });
+    if (isValidNativeHealth(nativeHealth)) {
+      return {
+        available: true,
+        running: Boolean(nativeHealth.running),
+        protocol: nativeHealth.protocol,
+      };
     }
-    return null;
+    return {
+      available: false,
+      running: false,
+      error: nativeHealth?.error || "Native Messaging host unavailable",
+    };
+  }
+
+  async function sendNativeDownload(payload) {
+    const res = await sendNativeMessage({ type: "download", ...payload });
+    if (res && res.ok === true) {
+      return { ok: true, transport: "native" };
+    }
+    return normalizeNativeError(
+      res,
+      "PDM rejected download request.",
+      "PDM desktop app is unreachable."
+    );
+  }
+
+  async function sendNativeBatch(body, fallbackCount = 0) {
+    const res = await sendNativeMessage({ type: "download_batch", ...body });
+    if (res && res.ok === true) {
+      return {
+        ok: true,
+        transport: "native",
+        count: typeof res.count === "number" ? res.count : fallbackCount,
+      };
+    }
+    return normalizeNativeError(res, "PDM rejected batch download.");
+  }
+
+  async function sendNativeGrabMedia(body) {
+    const res = await sendNativeMessage({ type: "grab_media", ...body });
+    if (res && res.ok === true) {
+      return { ok: true, transport: "native" };
+    }
+    return normalizeNativeError(res, "PDM rejected media grab.");
+  }
+
+  async function sendNativeShow() {
+    const res = await sendNativeMessage({ type: "show" });
+    if (res && res.ok === true) {
+      return { ok: true, transport: "native" };
+    }
+    return normalizeNativeError(res, "Could not open PDM.");
   }
 
   function getUserAgent() {
@@ -184,98 +197,17 @@
     return payload;
   }
 
-  async function postLegacyJson(port, path, body, token, onTokenRejected) {
-    try {
-      const response = await fetchWithTimeout(
-        `http://127.0.0.1:${port}${path}`,
-        {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            "X-PDM-Client": "purrfect-extension",
-            "X-PDM-Token": token,
-          },
-          body: JSON.stringify(body),
-        },
-        PDM_REQUEST_TIMEOUT_MS
-      );
-
-      if (response.ok) {
-        let data = {};
-        try {
-          data = await response.json();
-        } catch {
-          // empty JSON body allowed on 2xx
-        }
-        onTokenRejected(false);
-        return { ok: true, transport: "legacy-http", port, data };
-      }
-
-      if (response.status === 401 || response.status === 403) {
-        onTokenRejected(true);
-        return {
-          ok: false,
-          reason: "unauthorized",
-          status: response.status,
-          transport: "legacy-http",
-          port,
-        };
-      }
-
-      return {
-        ok: false,
-        reason: "error",
-        status: response.status,
-        transport: "legacy-http",
-        port,
-      };
-    } catch (err) {
-      console.error(`Error posting to legacy PDM endpoint ${path}:`, err);
-      return { ok: false, reason: "offline", transport: "legacy-http", port };
-    }
-  }
-
-  async function getLegacyShow(port, token, onTokenRejected) {
-    try {
-      const res = await fetchWithTimeout(
-        `http://127.0.0.1:${port}/show`,
-        {
-          method: "GET",
-          headers: {
-            "X-PDM-Client": "purrfect-extension",
-            "X-PDM-Token": token,
-          },
-        },
-        PDM_REQUEST_TIMEOUT_MS
-      );
-
-      if (res.ok) {
-        onTokenRejected(false);
-        return { ok: true, transport: "legacy-http", port };
-      }
-      if (res.status === 401 || res.status === 403) {
-        onTokenRejected(true);
-        return {
-          ok: false,
-          reason: "unauthorized",
-          status: res.status,
-          transport: "legacy-http",
-        };
-      }
-      return { ok: false, reason: "error", status: res.status, transport: "legacy-http" };
-    } catch {
-      return { ok: false, reason: "offline", transport: "legacy-http" };
-    }
-  }
-
   global.__pdmBg = Object.assign(global.__pdmBg || {}, {
     STORAGE_KEYS,
+    PDM_NATIVE_HOST,
     isValidNativeHealth,
-    sendNative,
-    findActivePdmPort,
+    sendNativeMessage,
+    probeNativeHealth,
+    sendNativeDownload,
+    sendNativeBatch,
+    sendNativeGrabMedia,
+    sendNativeShow,
     getUserAgent,
     buildDownloadPayload,
-    postLegacyJson,
-    getLegacyShow,
   });
 })(globalThis);

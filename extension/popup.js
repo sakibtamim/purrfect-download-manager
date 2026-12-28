@@ -3,9 +3,6 @@ const STORAGE_KEYS = {
   FLOATING_CHIP_ENABLED: "floatingChipEnabled",
   MEDIA_OVERLAY_ENABLED: "mediaOverlayEnabled",
   MUTED_HOSTS: "mutedHosts",
-  PAIRING_TOKEN: "pairingToken",
-  LEGACY_FALLBACK_ENABLED: "legacyFallbackEnabled",
-  TOKEN_REJECTED: "pdm_token_rejected",
 };
 
 function normalizeHost(rawHost) {
@@ -115,12 +112,6 @@ document.addEventListener("DOMContentLoaded", async () => {
   const mediaOverlayToggle = document.getElementById("media-overlay-toggle");
   const resetMutedBtn = document.getElementById("reset-muted-btn");
 
-  const legacyFallbackToggle = document.getElementById("legacy-fallback-toggle");
-  const tokenInput = document.getElementById("pairing-token-input");
-  const saveTokenBtn = document.getElementById("save-token-btn");
-  const clearTokenBtn = document.getElementById("clear-token-btn");
-  const pairingFeedback = document.getElementById("pairing-feedback");
-
   const muteSiteBtn = document.getElementById("mute-site-btn");
   const muteSiteLabel = document.getElementById("mute-site-label");
   const muteSiteHost = document.getElementById("mute-site-host");
@@ -146,19 +137,6 @@ document.addEventListener("DOMContentLoaded", async () => {
     actionFeedback.hidden = false;
     actionFeedback.textContent = message;
     actionFeedback.className = kind ? `action-feedback ${kind}` : "action-feedback";
-  }
-
-  function setPairingFeedback(message, isError = false) {
-    if (!message) {
-      pairingFeedback.hidden = true;
-      pairingFeedback.textContent = "";
-      return;
-    }
-    pairingFeedback.hidden = false;
-    pairingFeedback.textContent = message;
-    pairingFeedback.className = isError
-      ? "pairing-feedback error"
-      : "pairing-feedback";
   }
 
   function updateMutedUi() {
@@ -199,27 +177,9 @@ document.addEventListener("DOMContentLoaded", async () => {
         return;
       }
 
-      if (res.connected && res.transport === "legacy-http") {
-        setStatus(
-          "warning",
-          "Legacy HTTP",
-          `Connected via legacy HTTP bridge (port ${res.port || ""})`
-        );
-        return;
-      }
-
-      if (res.reason === "unauthorized") {
-        setStatus(
-          "offline",
-          "Offline",
-          "Legacy HTTP token rejected — update it in settings"
-        );
-        return;
-      }
-
       const tooltip = res.nativeHostAvailable
         ? "Native host available; start the PDM desktop app"
-        : "PDM is offline — start the desktop app or configure Legacy HTTP token";
+        : "PDM desktop app is unreachable. Make sure Purrfect Download Manager is installed and running.";
       setStatus("offline", "Offline", tooltip);
     } finally {
       isCheckingStatus = false;
@@ -259,8 +219,6 @@ document.addEventListener("DOMContentLoaded", async () => {
     STORAGE_KEYS.FLOATING_CHIP_ENABLED,
     STORAGE_KEYS.MEDIA_OVERLAY_ENABLED,
     STORAGE_KEYS.MUTED_HOSTS,
-    STORAGE_KEYS.PAIRING_TOKEN,
-    STORAGE_KEYS.LEGACY_FALLBACK_ENABLED,
   ]);
 
   const chipEnabled = data[STORAGE_KEYS.FLOATING_CHIP_ENABLED] !== false;
@@ -272,11 +230,6 @@ document.addEventListener("DOMContentLoaded", async () => {
   interceptToggle.checked = data[STORAGE_KEYS.ENABLED] !== false;
   overlayToggle.checked = chipEnabled || mediaEnabled;
   mediaOverlayToggle.checked = mediaEnabled;
-  legacyFallbackToggle.checked = data[STORAGE_KEYS.LEGACY_FALLBACK_ENABLED] !== false;
-  tokenInput.value =
-    typeof data[STORAGE_KEYS.PAIRING_TOKEN] === "string"
-      ? data[STORAGE_KEYS.PAIRING_TOKEN].trim()
-      : "";
 
   updateMutedUi();
 
@@ -287,13 +240,6 @@ document.addEventListener("DOMContentLoaded", async () => {
         const next = changes[STORAGE_KEYS.MUTED_HOSTS].newValue;
         mutedHosts = Array.isArray(next) ? next.map(normalizeHost).filter(Boolean) : [];
         updateMutedUi();
-      }
-      if (
-        changes[STORAGE_KEYS.PAIRING_TOKEN] ||
-        changes[STORAGE_KEYS.LEGACY_FALLBACK_ENABLED] ||
-        changes[STORAGE_KEYS.TOKEN_REJECTED]
-      ) {
-        refreshConnectionStatus();
       }
     });
   }
@@ -336,39 +282,6 @@ document.addEventListener("DOMContentLoaded", async () => {
     }
   });
 
-  // Legacy HTTP fallback controls inside settings drawer
-  legacyFallbackToggle.addEventListener("change", (e) => {
-    chrome.storage.local.set({
-      [STORAGE_KEYS.LEGACY_FALLBACK_ENABLED]: e.target.checked,
-    });
-    refreshConnectionStatus();
-  });
-
-  saveTokenBtn.addEventListener("click", async () => {
-    const trimmed = tokenInput.value.trim();
-    if (!trimmed) {
-      setPairingFeedback("Enter a token from PDM Settings.", true);
-      tokenInput.focus();
-      return;
-    }
-    await chrome.storage.local.set({
-      [STORAGE_KEYS.PAIRING_TOKEN]: trimmed,
-      [STORAGE_KEYS.TOKEN_REJECTED]: false,
-    });
-    setPairingFeedback("Token saved.");
-    refreshConnectionStatus();
-  });
-
-  clearTokenBtn.addEventListener("click", async () => {
-    tokenInput.value = "";
-    await chrome.storage.local.remove([
-      STORAGE_KEYS.PAIRING_TOKEN,
-      STORAGE_KEYS.TOKEN_REJECTED,
-    ]);
-    setPairingFeedback("Token cleared.");
-    refreshConnectionStatus();
-  });
-
   // Grab Page Links
   grabLinksBtn.addEventListener("click", async () => {
     if (!activeTab || typeof activeTab.id !== "number") return;
@@ -403,8 +316,6 @@ document.addEventListener("DOMContentLoaded", async () => {
       setActionFeedback(`Sent ${count} link${count === 1 ? "" : "s"} to PDM!`);
     } else if (batchRes?.reason === "offline") {
       setActionFeedback("PDM is offline.", "error");
-    } else if (batchRes?.reason === "unauthorized") {
-      setActionFeedback("Legacy token rejected.", "error");
     } else {
       setActionFeedback(batchRes?.error || "Could not send links.", "error");
     }
@@ -432,10 +343,6 @@ document.addEventListener("DOMContentLoaded", async () => {
     const res = await sendRuntimeMessage({ type: "OPEN_PDM" });
     if (res && res.ok) {
       if (typeof window.close === "function") window.close();
-      return;
-    }
-    if (res?.reason === "unauthorized") {
-      setActionFeedback("Legacy token rejected.", "error");
       return;
     }
     setActionFeedback("PDM is offline.", "error");

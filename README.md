@@ -50,7 +50,7 @@ Purrfect Download Manager is a cross-platform desktop application designed for h
 * **Dynamic Port Allocation**: Automatically probes and claims free local ports (`6800..=6820`) for the Aria2 RPC daemon to prevent port collisions.
 * **Mandatory Ephemeral Tokens**: Secures all Aria2 JSON-RPC communication behind high-entropy, per-session authentication secrets (`--rpc-secret`).
 * **Zero Wildcard CORS**: Aria2 RPC daemon restricts origin permissions; webview communication routes over native Rust sockets via `@tauri-apps/plugin-http` to shield the RPC port from browser web pages.
-* **Authenticated Extension Bridge**: The loopback-only (`127.0.0.1`) extension server enforces strict `Host` validation, `Origin` / extension-ID checks (`chrome-extension://`, `moz-extension://`, `safari-web-extension://`), and pairing token authentication (`X-PDM-Token`).
+* **Native Messaging Extension Bridge**: The companion extension connects strictly via browser Native Messaging (`com.purrfectsoftwareltd.pdm`) over a single-instance owner-only (`0600`) Unix domain socket — zero localhost extension TCP port and zero pairing token copy-paste. (`aria2c` JSON-RPC still binds locally on `127.0.0.1:6800–6820` with an ephemeral per-session `--rpc-secret`.)
 * **DNS-Resolving SSRF Defense**: Outbound proxy and fetch paths resolve target hostnames and block loopback, private, and link-local IP ranges before issuing requests.
 * **Path Traversal Defense**: Filename sanitization decodes multi-pass percent encodings, strips directory traversal sequences (`../`, `..\`), and removes trailing slashes before saving to disk.
 * **Scoped File Deletion Whitelist**: Deletion requests are strictly validated against configured download directories to prevent accidental deletion outside user-selected download roots.
@@ -96,7 +96,7 @@ Purrfect Download Manager is a cross-platform desktop application designed for h
    ```bash
    pnpm run setup
    ```
-   *Note: On Linux, if system packages are already installed, PDM automatically falls back to system `aria2c`, `yt-dlp`, and `ffmpeg` if sidecars are absent.*
+   *Note: PDM prefers bundled sidecars from `pnpm run setup`, and on Linux (e.g., Arch/EndeavourOS) automatically falls back to system `aria2c`, `yt-dlp`, and `ffmpeg` packages if bundled sidecars are absent.*
 
 3. **Start the development application**:
    ```bash
@@ -120,10 +120,9 @@ The browser extension source resides in the `extension/` directory.
 2. Enable **Developer mode** (toggle in top-right corner).
 3. Click **Load unpacked** and select the `extension/` folder.
 
-### Pairing the Extension with PDM
-1. Start the PDM desktop application.
-2. Open PDM Settings and copy the local extension **pairing token**.
-3. Open the extension popup/options page, paste the pairing token, and save so requests to the loopback bridge include the `X-PDM-Token` header.
+### Connecting the Extension with PDM
+1. Start the PDM desktop application — Native Messaging manifests for `com.purrfectsoftwareltd.pdm` are registered automatically over the local `0600` single-instance Unix socket (no localhost TCP port or pairing token required).
+2. The packaged extension ID (`jhkmpggcjoeiamjmefgeimckfjbiahdk`) is built in automatically. If you load an unpacked Chromium/Brave dev build with a different ID, add its `chrome-extension://...` origin under **Settings → Browser Extension (Native Messaging)** and click **Save Origins**.
 
 ---
 

@@ -111,21 +111,6 @@ pub fn run() {
                 desktop::ensure_linux_desktop_window_rules(enable_kwin_focus_rule);
             }
 
-            let rust_config_dir = bridge::resolve_rust_config_dir(app.handle()).map_err(|err| {
-                log::error!("{}", err);
-                std::io::Error::other(err)
-            })?;
-            let legacy_allowed_ids = bridge::read_legacy_allowed_extension_ids(app.handle());
-            let bridge_state = bridge::load_or_init_bridge_config(
-                rust_config_dir.join("bridge-config.json"),
-                legacy_allowed_ids,
-            )
-            .map_err(|err| {
-                log::error!("Failed to initialize bridge config: {}", err);
-                std::io::Error::other(err)
-            })?;
-            app.manage(Arc::clone(&bridge_state));
-
             if let Err(err) =
                 native_messaging::register_native_messaging_manifests(app.handle(), None)
             {
@@ -204,12 +189,6 @@ pub fn run() {
                 secret: secret_token,
             });
 
-            bridge::spawn_extension_http_server(
-                app.handle().clone(),
-                Arc::clone(&bridge_state),
-                aria2_port,
-            );
-
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -227,9 +206,6 @@ pub fn run() {
             aria2::get_aria2_secret,
             aria2::get_aria2_config,
             aria2::get_aria2_error,
-            bridge::get_bridge_config,
-            bridge::regenerate_bridge_token,
-            bridge::set_allowed_extension_ids,
             native_messaging::get_native_messaging_status,
             native_messaging::register_native_messaging_origins,
             net_security::fetch_public_url,

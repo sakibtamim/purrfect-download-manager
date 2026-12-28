@@ -19,12 +19,6 @@ export interface PublicUrlResponse {
   finalUrl: string;
 }
 
-export interface BridgeConfig {
-  token: string;
-  allowedExtensionIds: string[];
-  portRange: [number, number];
-}
-
 export interface NativeMessagingStatus {
   registered: boolean;
   hostName: string;
@@ -159,25 +153,6 @@ export async function fetchPublicUrl(request: PublicUrlRequest): Promise<PublicU
     body,
     finalUrl: res.url || cleanUrl,
   };
-}
-
-export async function getBridgeConfig(): Promise<BridgeConfig | null> {
-  if (!isTauri()) return null;
-  return invoke<BridgeConfig>('get_bridge_config');
-}
-
-export async function regenerateBridgeToken(): Promise<string> {
-  if (!isTauri()) {
-    throw new Error('Bridge token regeneration requires the Tauri desktop runtime.');
-  }
-  return invoke<string>('regenerate_bridge_token');
-}
-
-export async function setAllowedExtensionIds(ids: string[]): Promise<string[]> {
-  if (!isTauri()) {
-    throw new Error('Extension ID allowlist management requires the Tauri desktop runtime.');
-  }
-  return invoke<string[]>('set_allowed_extension_ids', { ids });
 }
 
 export async function openProgressWindow(gid: string): Promise<void> {

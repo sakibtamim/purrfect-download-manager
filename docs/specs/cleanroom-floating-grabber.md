@@ -2,7 +2,7 @@
 
 - **Status**: Draft (Cleanroom Behavioral Contract)
 - **Compliance**: `PSL-RE-001` (zero proprietary binaries, code, icons, trademarks, or raw dumps; neutral engineering vocabulary) · `PSL-INV-002` · `PSL-INV-007`
-- **Owner Surface**: `src-tauri/` (NMH binary + single-instance socket relay + optional legacy HTTP bridge) · `extension/` (Manifest V3)
+- **Owner Surface**: `src-tauri/` (NMH binary + single-instance socket relay) · `extension/` (Manifest V3)
 
 ## 1. Native Messaging Host (NMH) Contract
 
@@ -52,10 +52,10 @@ Desktop setup/startup writes the NMH manifest JSON (`name`, `description`, `path
 
 Manifest `path` must resolve to an absolute, existing executable path with no shell metacharacters.
 
-### 1.5 Optional Legacy Loopback HTTP Fallback
-- Retained strictly as a fallback when NMH is unavailable or unregistered.
-- Binds `127.0.0.1` within `BRIDGE_PORT_RANGE` (`6801–6810`), enforcing pairing token (constant-time comparison), strict `Origin` / `Sec-Fetch-Site` validation, `1 MiB` payload limit, and `20 req/s` rate limiting.
-- Transport selection order: **NMH (`com.purrfectsoftwareltd.pdm`)** → **Legacy HTTP bridge** → **Offline indicator**.
+### 1.5 Native Messaging Only (No Legacy Loopback HTTP Bridge)
+- The companion extension communicates exclusively via **Native Messaging (`com.purrfectsoftwareltd.pdm`)** over the single-instance `0600` Unix domain socket — zero localhost extension TCP port and zero pairing token copy-paste.
+- Note: the internal `aria2c` JSON-RPC daemon still binds `127.0.0.1:6800–6820` with an ephemeral per-session `--rpc-secret`.
+- Transport selection order: **NMH (`com.purrfectsoftwareltd.pdm`)** → **Offline indicator**.
 
 ### 1.6 Input Security Invariants
 - Accept only `http:` and `https:` URLs for downloads/media handoffs; reject `file:`, `javascript:`, `data:`, `chrome:`, and `about:`.
@@ -87,7 +87,7 @@ Manifest `path` must resolve to an absolute, existing executable path with no sh
 
 Fixed nominal width **`280px`** with dense, single-screen vertical rhythm:
 
-1. **Header (1 row)**: App title/icon + live connection status pill (`Connected · NMH`, `Connected · HTTP`, or `Offline`) + `⚙` settings button.
+1. **Header (1 row)**: App title/icon + live connection status pill (`Connected · NMH` or `Offline`) + `⚙` settings button.
 2. **Primary Action**: `Grab Page Links` (scans active tab links and invokes `download_batch` or opens the desktop grabber).
 3. **Quick Toggles**:
    - `Auto-intercept` (global browser download interception)
@@ -103,7 +103,7 @@ All toggles persist in `chrome.storage.local` / `browser.storage.local` and broa
 | :--- | :--- |
 | **V1 · Static Schema** | Assert `u32` LE header width, `1 MiB` cap, JSON schema discriminators, error codes, and manifest field sets (`allowed_origins` / `allowed_extensions`). |
 | **V2 · Golden Replay** | Hermetic fixture streams covering valid frames for all 5 message types, zero-length, `1 MiB + 1` oversize, truncated payload, and malformed JSON. |
-| **V3 · Branch-Gate Audit** | Verify transport fallback order (NMH → HTTP → Offline), `0600` socket permission/symlink rejection, `blob:` → `pageUrl` handoff, per-site mute suppression, and closed Shadow DOM attachment. |
+| **V3 · Branch-Gate Audit** | Verify transport state handling (NMH → Offline), `0600` socket permission/symlink rejection, `blob:` → `pageUrl` handoff, per-site mute suppression, and closed Shadow DOM attachment. |
 | **V4 · Automated E2E** | `pnpm test`, `pnpm package:extension`, `cargo test --manifest-path src-tauri/Cargo.toml`, and `agyis verify --spec` exit `0`. |
 
 ## 5. Residual Unknowns (`PSL-INV-002`)

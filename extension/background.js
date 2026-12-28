@@ -16,31 +16,19 @@ const {
   storeHash,
   lookupHash,
   collectCookiesForUrl,
-  isValidNativeHealth,
-  sendNative,
-  findActivePdmPort,
+  probeNativeHealth,
+  sendNativeDownload,
+  sendNativeBatch,
+  sendNativeGrabMedia,
+  sendNativeShow,
   getUserAgent,
   buildDownloadPayload,
-  postLegacyJson,
-  getLegacyShow,
 } = globalThis.__pdmBg;
 
 let pdmEnabled = false;
-let pairingToken = "";
-let legacyFallbackEnabled = true;
-let tokenRejected = false;
 let mutedHosts = [];
 let storageHydrated = false;
 let storageReadyPromise = null;
-
-function setTokenRejected(rejected) {
-  tokenRejected = Boolean(rejected);
-  chrome.storage.local.set({ [STORAGE_KEYS.TOKEN_REJECTED]: tokenRejected });
-}
-
-function canUseLegacyFallback() {
-  return Boolean(legacyFallbackEnabled && pairingToken);
-}
 
 function hydrateState() {
   if (!storageReadyPromise) {
@@ -48,18 +36,9 @@ function hydrateState() {
       try {
         const data = await chrome.storage.local.get([
           STORAGE_KEYS.ENABLED,
-          STORAGE_KEYS.PAIRING_TOKEN,
-          STORAGE_KEYS.LEGACY_FALLBACK_ENABLED,
-          STORAGE_KEYS.TOKEN_REJECTED,
           STORAGE_KEYS.MUTED_HOSTS,
         ]);
         pdmEnabled = data[STORAGE_KEYS.ENABLED] !== false;
-        pairingToken =
-          typeof data[STORAGE_KEYS.PAIRING_TOKEN] === "string"
-            ? data[STORAGE_KEYS.PAIRING_TOKEN].trim()
-            : "";
-        legacyFallbackEnabled = data[STORAGE_KEYS.LEGACY_FALLBACK_ENABLED] !== false;
-        tokenRejected = Boolean(data[STORAGE_KEYS.TOKEN_REJECTED]);
         mutedHosts = sanitizeMutedHosts(data[STORAGE_KEYS.MUTED_HOSTS]);
         storageHydrated = true;
       } catch (err) {
@@ -84,19 +63,6 @@ if (chrome.storage?.onChanged) {
       pdmEnabled = changes[STORAGE_KEYS.ENABLED].newValue !== false;
       storageHydrated = true;
     }
-    if (changes[STORAGE_KEYS.PAIRING_TOKEN]) {
-      const nextToken = changes[STORAGE_KEYS.PAIRING_TOKEN].newValue;
-      pairingToken = typeof nextToken === "string" ? nextToken.trim() : "";
-      storageHydrated = true;
-    }
-    if (changes[STORAGE_KEYS.LEGACY_FALLBACK_ENABLED]) {
-      legacyFallbackEnabled = changes[STORAGE_KEYS.LEGACY_FALLBACK_ENABLED].newValue !== false;
-      storageHydrated = true;
-    }
-    if (changes[STORAGE_KEYS.TOKEN_REJECTED]) {
-      tokenRejected = Boolean(changes[STORAGE_KEYS.TOKEN_REJECTED].newValue);
-      storageHydrated = true;
-    }
     if (changes[STORAGE_KEYS.MUTED_HOSTS]) {
       mutedHosts = sanitizeMutedHosts(changes[STORAGE_KEYS.MUTED_HOSTS].newValue);
       storageHydrated = true;
@@ -118,69 +84,29 @@ function notifyUser(message) {
 }
 
 function notifyDownloadFailure(result) {
-  if (result.reason === "unauthorized") {
-    console.error(`PDM rejected legacy pairing token (HTTP ${result.status}).`);
-    notifyUser("Legacy HTTP token rejected — update it in extension settings.");
-    return;
-  }
   if (result.status === 400) {
     console.error("PDM rejected download request (HTTP 400).");
     notifyUser("PDM rejected this download URL (unsupported or invalid request).");
     return;
   }
-  console.error("Failed to connect to PDM via Native Messaging or legacy HTTP bridge.");
-  notifyUser("Failed to send download to PDM. Make sure the app is running!");
+  console.error("Failed to connect to PDM via Native Messaging:", result.error || result.reason || "offline");
+  notifyUser(
+    "PDM desktop app is unreachable. Make sure Purrfect Download Manager is installed and running."
+  );
 }
 
 async function getConnectionStatus() {
   await ensureStateLoaded();
-  const nativeHealth = await sendNative({ type: "health" });
-  if (isValidNativeHealth(nativeHealth)) {
-    const running = Boolean(nativeHealth.running);
+  const health = await probeNativeHealth();
+  if (health.available) {
     return {
       ok: true,
-      connected: running,
-      running,
+      connected: health.running,
+      running: health.running,
       transport: "native",
-      protocol: nativeHealth.protocol,
+      protocol: health.protocol,
       nativeHostAvailable: true,
-      legacyConfigured: canUseLegacyFallback(),
-    };
-  }
-
-  if (canUseLegacyFallback()) {
-    const active = await findActivePdmPort(pairingToken);
-    if (!active) {
-      return {
-        ok: true,
-        connected: false,
-        running: false,
-        transport: "none",
-        nativeHostAvailable: false,
-        legacyConfigured: true,
-        reason: "offline",
-      };
-    }
-    if (tokenRejected || !active.paired) {
-      return {
-        ok: true,
-        connected: false,
-        running: true,
-        transport: "legacy-http",
-        port: active.port,
-        nativeHostAvailable: false,
-        legacyConfigured: true,
-        reason: "unauthorized",
-      };
-    }
-    return {
-      ok: true,
-      connected: true,
-      running: true,
-      transport: "legacy-http",
-      port: active.port,
-      nativeHostAvailable: false,
-      legacyConfigured: true,
+      ...(health.running ? {} : { reason: "offline" }),
     };
   }
 
@@ -190,7 +116,6 @@ async function getConnectionStatus() {
     running: false,
     transport: "none",
     nativeHostAvailable: false,
-    legacyConfigured: false,
     reason: "offline",
   };
 }
@@ -220,38 +145,18 @@ async function interceptAndSendDownload(downloadItem) {
   }
 
   await ensureStateLoaded();
-  const nativeHealth = await sendNative({ type: "health" });
-  if (isValidNativeHealth(nativeHealth)) {
-    if (!nativeHealth.running) {
-      return { ok: false, reason: "offline", transport: "native" };
-    }
-    const payload = await buildEnrichedDownloadPayload(downloadItem);
-    const nativeRes = await sendNative({ type: "download", ...payload });
-    if (nativeRes && nativeRes.ok === true) {
-      return { ok: true, transport: "native" };
-    }
-    if (!nativeRes?.nativeError) {
-      return {
-        ok: false,
-        reason: nativeRes?.reason || "error",
-        status: nativeRes?.status,
-        error: nativeRes?.error,
-        transport: "native",
-      };
-    }
-  }
-
-  if (!canUseLegacyFallback()) {
-    return { ok: false, reason: "offline", transport: "none" };
-  }
-
-  const active = await findActivePdmPort(pairingToken);
-  if (!active) {
-    return { ok: false, reason: "offline", transport: "legacy-http" };
+  const health = await probeNativeHealth();
+  if (!health.available || !health.running) {
+    return {
+      ok: false,
+      reason: "offline",
+      transport: health.available ? "native" : "none",
+      error: health.error,
+    };
   }
 
   const payload = await buildEnrichedDownloadPayload(downloadItem);
-  return postLegacyJson(active.port, "/download", payload, pairingToken, setTokenRejected);
+  return sendNativeDownload(payload);
 }
 
 async function handleDownloadBatch(message) {
@@ -266,46 +171,7 @@ async function handleDownloadBatch(message) {
   const cookies = await collectCookiesForUrl(pageUrl || urls[0].url);
   const body = { urls, referrer, cookies, userAgent: getUserAgent(), pageUrl };
 
-  const nativeRes = await sendNative({ type: "download_batch", ...body });
-  if (nativeRes && nativeRes.ok === true) {
-    return {
-      ok: true,
-      transport: "native",
-      count: typeof nativeRes.count === "number" ? nativeRes.count : urls.length,
-    };
-  }
-  if (nativeRes && !nativeRes.nativeError) {
-    return {
-      ok: false,
-      reason: nativeRes.reason || "error",
-      error: nativeRes.error || "PDM rejected batch download.",
-      transport: "native",
-    };
-  }
-
-  if (!canUseLegacyFallback()) {
-    return { ok: false, reason: "offline", error: "PDM is offline." };
-  }
-  const active = await findActivePdmPort(pairingToken);
-  if (!active) {
-    return { ok: false, reason: "offline", error: "PDM is offline." };
-  }
-
-  const legacyRes = await postLegacyJson(
-    active.port,
-    "/downloads/batch",
-    body,
-    pairingToken,
-    setTokenRejected
-  );
-  if (legacyRes.ok) {
-    return {
-      ok: true,
-      transport: "legacy-http",
-      count: typeof legacyRes.data?.count === "number" ? legacyRes.data.count : urls.length,
-    };
-  }
-  return legacyRes;
+  return sendNativeBatch(body, urls.length);
 }
 
 async function handleGrabMedia(message) {
@@ -328,50 +194,12 @@ async function handleGrabMedia(message) {
   };
   if (filename) body.filename = filename;
 
-  const nativeRes = await sendNative({ type: "grab_media", ...body });
-  if (nativeRes && nativeRes.ok === true) return { ok: true, transport: "native" };
-  if (nativeRes && !nativeRes.nativeError) {
-    return {
-      ok: false,
-      reason: nativeRes.reason || "error",
-      error: nativeRes.error || "PDM rejected media grab.",
-      transport: "native",
-    };
-  }
-
-  if (!canUseLegacyFallback()) {
-    return { ok: false, reason: "offline", error: "PDM is offline." };
-  }
-  const active = await findActivePdmPort(pairingToken);
-  if (!active) {
-    return { ok: false, reason: "offline", error: "PDM is offline." };
-  }
-
-  return postLegacyJson(active.port, "/grab-media", body, pairingToken, setTokenRejected);
+  return sendNativeGrabMedia(body);
 }
 
 async function handleOpenPdm() {
   await ensureStateLoaded();
-  const nativeRes = await sendNative({ type: "show" });
-  if (nativeRes && nativeRes.ok === true) return { ok: true, transport: "native" };
-  if (nativeRes && !nativeRes.nativeError) {
-    return {
-      ok: false,
-      reason: nativeRes.reason || "error",
-      error: nativeRes.error || "Could not open PDM.",
-      transport: "native",
-    };
-  }
-
-  if (!canUseLegacyFallback()) {
-    return { ok: false, reason: "offline", error: "PDM is offline." };
-  }
-  const active = await findActivePdmPort(pairingToken);
-  if (!active) {
-    return { ok: false, reason: "offline", error: "PDM is offline." };
-  }
-
-  return getLegacyShow(active.port, pairingToken, setTokenRejected);
+  return sendNativeShow();
 }
 
 async function handleMuteHost(rawHost, muted) {
@@ -538,7 +366,6 @@ if (chrome.runtime?.onInstalled) {
         [STORAGE_KEYS.FLOATING_CHIP_ENABLED]: true,
         [STORAGE_KEYS.MEDIA_OVERLAY_ENABLED]: true,
         [STORAGE_KEYS.MUTED_HOSTS]: [],
-        [STORAGE_KEYS.LEGACY_FALLBACK_ENABLED]: true,
       });
     }
 
