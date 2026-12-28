@@ -467,13 +467,15 @@ pub(crate) fn start_aria2_daemon(
         "--rpc-listen-all=false".to_string(),
         port_arg,
         "--check-certificate=true".to_string(),
-        "--file-allocation=falloc".to_string(),
+        // Avoid Btrfs COW/zstd extent flush bugs (aria2 errorCode 17 / SIGABRT on Pause)
+        // by delegating allocation and write caching to the OS kernel page cache.
+        "--file-allocation=none".to_string(),
         "--save-session-interval=10".to_string(),
         "--continue=true".to_string(),
         "--split=32".to_string(),
         "--max-connection-per-server=16".to_string(),
         "--min-split-size=1M".to_string(),
-        "--disk-cache=64M".to_string(),
+        "--disk-cache=0".to_string(),
         "--piece-length=1M".to_string(),
         "--stream-piece-selector=inorder".to_string(),
         stop_with_process_arg,
