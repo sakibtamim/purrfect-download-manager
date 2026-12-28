@@ -66,6 +66,7 @@ export function DownloadProgressView({ gid }: DownloadProgressViewProps) {
   const [copiedUrl, setCopiedUrl] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [sourceUrl, setSourceUrl] = useState<string | undefined>(undefined);
+  const [downloadUrl, setDownloadUrl] = useState<string | undefined>(undefined);
   const [metaTitle, setMetaTitle] = useState<string | undefined>(undefined);
   const [completionOptions, setCompletionOptions] = useState<CompletionOptions>({});
   const [limiterEnabled, setLimiterEnabled] = useState(false);
@@ -91,6 +92,7 @@ export function DownloadProgressView({ gid }: DownloadProgressViewProps) {
         const cached = await store.get<CachedMeta>(gid);
         if (!active || !cached) return;
         setSourceUrl(cached.sourceUrl || cached.downloadUrl);
+        setDownloadUrl(cached.downloadUrl);
         setMetaTitle(cached.title);
         if (cached.completionOptions) {
           setCompletionOptions(cached.completionOptions);
@@ -239,7 +241,13 @@ export function DownloadProgressView({ gid }: DownloadProgressViewProps) {
   const segmentBuckets = download
     ? buildSegmentBuckets(download.bitfield || "", parseInt(download.numPieces || "0", 10) || 0, 48)
     : [];
-  const serverRows = mapServerRows(fileServers);
+  const upstreamHostUrl =
+    downloadUrl && !LOOPBACK_RANGE_PROXY_RE.test(downloadUrl)
+      ? downloadUrl
+      : sourceUrl && !LOOPBACK_RANGE_PROXY_RE.test(sourceUrl)
+        ? sourceUrl
+        : "";
+  const serverRows = mapServerRows(fileServers, upstreamHostUrl);
 
   const handleCopyUrl = () => {
     if (!displayUrl || displayUrl === "Unknown URL") return;

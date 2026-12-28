@@ -74,6 +74,47 @@ describe('progressHelpers', () => {
     expect(mapServerRows(null)).toEqual([]);
   });
 
+  it('masks internal loopback range proxy URLs and tokens with clean upstream host labels', () => {
+    const proxyUri = 'http://127.0.0.1:34921/stream/53c39c47c8ce9999deadbeef';
+    const proxiedServers = [
+      {
+        index: '1',
+        servers: [
+          {
+            uri: proxyUri,
+            currentUri: proxyUri,
+            downloadSpeed: '512000',
+          },
+        ],
+      },
+    ];
+
+    const withCdn = mapServerRows(
+      proxiedServers,
+      'https://rr3---sn-abc.googlevideo.com/videoplayback?expire=1700000000'
+    );
+    expect(withCdn).toEqual([
+      {
+        index: 1,
+        uri: 'rr3---sn-abc.googlevideo.com (Range Proxy)',
+        speedBytesPerSec: 512000,
+        status: 'receiving',
+      },
+    ]);
+    expect(withCdn[0].uri).not.toContain('127.0.0.1');
+    expect(withCdn[0].uri).not.toContain('53c39c47c8ce');
+
+    const withSourcePage = mapServerRows(proxiedServers, 'https://www.youtube.com/watch?v=abc123');
+    expect(withSourcePage[0].uri).toBe('youtube.com (Range Proxy)');
+
+    const withoutUpstream = mapServerRows(proxiedServers);
+    expect(withoutUpstream[0].uri).toBe('PDM Range Proxy');
+
+    // Never leaks a proxy URL even if passed as displayUpstreamUrl
+    const withProxyUpstream = mapServerRows(proxiedServers, proxyUri);
+    expect(withProxyUpstream[0].uri).toBe('PDM Range Proxy');
+  });
+
   it('formats compact progress window title with clamped percentage', () => {
     expect(formatProgressTitle(42.6, 'ubuntu.iso')).toBe('43% ubuntu.iso');
     expect(formatProgressTitle(-5, 'file.zip')).toBe('0% file.zip');

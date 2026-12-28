@@ -1,5 +1,6 @@
 import type { Aria2Download, Aria2FileServers } from '@/lib/aria2Client';
 import type { CompletionOptions } from '@/store/types';
+import { LOOPBACK_RANGE_PROXY_RE } from '@/store/slices/rangeProxyHelpers';
 
 export interface ProgressServerRow {
   index: number;
@@ -72,12 +73,41 @@ export function buildSegmentBuckets(
   return result;
 }
 
+const STREAM_PROXY_PREFIX_RE = /^http:\/\/127\.0\.0\.1:\d+\/stream\//i;
+
+function isLoopbackProxyUri(uri: string): boolean {
+  return LOOPBACK_RANGE_PROXY_RE.test(uri) || STREAM_PROXY_PREFIX_RE.test(uri);
+}
+
+/**
+ * Replaces an internal loopback range-proxy URL (which contains a session token)
+ * with a clean upstream host label.
+ */
+function formatServerDisplayUri(rawUri: string, displayUpstreamUrl?: string): string {
+  if (!isLoopbackProxyUri(rawUri)) {
+    return rawUri;
+  }
+  const candidate = displayUpstreamUrl?.trim();
+  if (candidate && !isLoopbackProxyUri(candidate)) {
+    try {
+      const host = new URL(candidate).hostname.replace(/^www\./i, '');
+      if (host) {
+        return `${host} (Range Proxy)`;
+      }
+    } catch {
+      // Fall through to generic proxy label
+    }
+  }
+  return 'PDM Range Proxy';
+}
+
 /**
  * Maps raw aria2.getServers(gid) file server lists into honest display rows
- * without fabricating per-socket byte counts.
+ * without fabricating per-socket byte counts or leaking loopback proxy tokens.
  */
 export function mapServerRows(
-  fileServers: Aria2FileServers[] | null | undefined
+  fileServers: Aria2FileServers[] | null | undefined,
+  displayUpstreamUrl?: string
 ): ProgressServerRow[] {
   if (!Array.isArray(fileServers) || fileServers.length === 0) {
     return [];
@@ -88,8 +118,9 @@ export function mapServerRows(
     if (!fileEntry || !Array.isArray(fileEntry.servers)) continue;
     for (const srv of fileEntry.servers) {
       if (!srv) continue;
-      const uri = (srv.currentUri || srv.uri || '').trim();
-      if (!uri) continue;
+      const rawUri = (srv.currentUri || srv.uri || '').trim();
+      if (!rawUri) continue;
+      const uri = formatServerDisplayUri(rawUri, displayUpstreamUrl);
       const parsedSpeed = parseInt(srv.downloadSpeed, 10);
       const speedBytesPerSec = Number.isFinite(parsedSpeed) && parsedSpeed > 0 ? parsedSpeed : 0;
       rows.push({
