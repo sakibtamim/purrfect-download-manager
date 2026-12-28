@@ -109,12 +109,15 @@ function DownloadDetailsPanelContent({ selectedDownloadId }: { selectedDownloadI
 
   useEffect(() => {
     let isMounted = true;
-    if (selectedDownloadId) {
+    if (selectedDownloadId && showConnections) {
       aria2Client.getOption(selectedDownloadId).then(options => {
         if (isMounted) setChecksumOpt(options.checksum || null);
-      }).catch(err => {
-         console.warn("Failed to get option", err);
-         if (isMounted) setChecksumOpt(null);
+      }).catch((err: unknown) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (!/is not found/i.test(msg)) {
+          console.warn("Failed to get option", err);
+        }
+        if (isMounted) setChecksumOpt(null);
       });
     } else {
       Promise.resolve().then(() => {
@@ -122,7 +125,7 @@ function DownloadDetailsPanelContent({ selectedDownloadId }: { selectedDownloadI
       });
     }
     return () => { isMounted = false; };
-  }, [selectedDownloadId]);
+  }, [selectedDownloadId, showConnections]);
 
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
