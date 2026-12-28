@@ -11,6 +11,8 @@ use crate::bridge::{
 
 pub const NATIVE_HOST_NAME: &str = "com.purrfectsoftwareltd.pdm";
 pub const FIREFOX_EXTENSION_ID: &str = "pdm-extension@purrfecthq.com";
+pub const DEFAULT_CHROME_ALLOWED_ORIGINS: &[&str] =
+    &["chrome-extension://jhkmpggcjoeiamjmefgeimckfjbiahdk/"];
 pub const MAX_NMH_MESSAGE_BYTES: usize = 1_048_576;
 
 const NMH_CONFIG_FILE: &str = "native-messaging-config.json";
@@ -167,12 +169,21 @@ pub(crate) fn build_unix_wrapper_script(exe_path: &Path) -> Result<String, Strin
 }
 
 pub(crate) fn build_chromium_manifest(host_path: &Path, allowed_origins: &[String]) -> Value {
+    let mut merged: Vec<String> = DEFAULT_CHROME_ALLOWED_ORIGINS
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+    for origin in allowed_origins {
+        if !merged.iter().any(|existing| existing == origin) {
+            merged.push(origin.clone());
+        }
+    }
     json!({
         "name": NATIVE_HOST_NAME,
         "description": "Purrfect Download Manager Native Messaging Host",
         "path": host_path.to_string_lossy(),
         "type": "stdio",
-        "allowed_origins": allowed_origins,
+        "allowed_origins": merged,
     })
 }
 
@@ -819,7 +830,13 @@ mod tests {
         assert_eq!(chrome["name"], NATIVE_HOST_NAME);
         assert_eq!(chrome["type"], "stdio");
         assert_eq!(chrome["path"], host.to_string_lossy().as_ref());
-        assert_eq!(chrome["allowed_origins"], json!(origins));
+        assert_eq!(
+            chrome["allowed_origins"],
+            json!([
+                DEFAULT_CHROME_ALLOWED_ORIGINS[0],
+                "chrome-extension://abcdefghijklmnopabcdefghijklmnop/"
+            ])
+        );
         assert!(chrome.get("args").is_none());
         assert!(chrome.get("allowed_extensions").is_none());
 
@@ -875,7 +892,13 @@ mod tests {
 
         let chrome_json: Value =
             serde_json::from_str(&fs::read_to_string(&chrome_manifest).unwrap()).unwrap();
-        assert_eq!(chrome_json["allowed_origins"], json!(origins));
+        assert_eq!(
+            chrome_json["allowed_origins"],
+            json!([
+                DEFAULT_CHROME_ALLOWED_ORIGINS[0],
+                "chrome-extension://abcdefghijklmnopabcdefghijklmnop/"
+            ])
+        );
         assert!(chrome_json.get("args").is_none());
 
         let firefox_json: Value =

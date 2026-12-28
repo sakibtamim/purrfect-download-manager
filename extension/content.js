@@ -95,13 +95,20 @@
 
   const MEDIA_STYLES = `
     :host { all: initial; }
-    .pdm-media-btn { all: unset; position: fixed; top: -9999px; left: -9999px; display: none; align-items: center; gap: 5px; padding: 5px 10px; border-radius: 999px; background: rgba(18, 16, 26, 0.9); border: 1px solid rgba(139, 92, 246, 0.6); box-shadow: 0 6px 18px rgba(0, 0, 0, 0.45); backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px); color: #f4f4f5; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; font-size: 12px; font-weight: 600; line-height: 1; cursor: pointer; pointer-events: auto; white-space: nowrap; transition: background 0.15s ease, transform 0.12s ease; }
-    .pdm-media-btn.visible { display: inline-flex; }
-    .pdm-media-btn:hover { background: rgba(124, 58, 237, 0.95); color: #fff; }
-    .pdm-media-btn:active { transform: scale(0.97); }
-    .pdm-media-btn:focus-visible { outline: 2px solid #c4b5fd; outline-offset: 2px; }
-    .pdm-media-btn.sent { background: rgba(22, 163, 74, 0.95); border-color: rgba(74, 222, 128, 0.6); }
-    .pdm-media-btn.error { background: rgba(220, 38, 38, 0.95); border-color: rgba(248, 113, 113, 0.6); }
+    .pdm-media-wrap { position: fixed; top: -9999px; left: -9999px; display: none; flex-direction: column; align-items: flex-end; gap: 6px; pointer-events: auto; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
+    .pdm-media-wrap.visible { display: flex; }
+    .pdm-media-bar { display: inline-flex; align-items: center; gap: 4px; padding: 4px 5px 4px 6px; border-radius: 999px; background: rgba(18, 16, 26, 0.94); border: 1px solid rgba(139, 92, 246, 0.6); box-shadow: 0 8px 24px rgba(0, 0, 0, 0.5), 0 0 0 1px rgba(124, 58, 237, 0.18); backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px); color: #f4f4f5; }
+    .pdm-media-btn { all: unset; display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px; border-radius: 999px; background: linear-gradient(135deg, #7c3aed, #6d28d9); color: #fff; font-size: 12px; font-weight: 600; line-height: 1; letter-spacing: -0.01em; cursor: pointer; white-space: nowrap; transition: filter 0.15s ease, transform 0.12s ease; }
+    .pdm-media-btn:hover { filter: brightness(1.1); }
+    .pdm-media-btn:active { transform: scale(0.98); }
+    .pdm-media-btn:focus-visible, .pdm-media-icon:focus-visible { outline: 2px solid #c4b5fd; outline-offset: 2px; }
+    .pdm-media-btn.sent { background: linear-gradient(135deg, #16a34a, #15803d); }
+    .pdm-media-btn.error { background: linear-gradient(135deg, #dc2626, #b91c1c); }
+    .pdm-media-icon { all: unset; display: inline-flex; align-items: center; justify-content: center; width: 20px; height: 20px; border-radius: 999px; color: #c4b5fd; font-size: 11px; font-weight: 700; line-height: 1; cursor: pointer; transition: background 0.15s ease, color 0.15s ease; }
+    .pdm-media-icon:hover { background: rgba(139, 92, 246, 0.25); color: #fff; }
+    .pdm-media-tip { display: none; max-width: 220px; padding: 7px 10px; border-radius: 10px; background: rgba(18, 16, 26, 0.96); border: 1px solid rgba(139, 92, 246, 0.4); box-shadow: 0 8px 20px rgba(0, 0, 0, 0.45); color: #d4d4d8; font-size: 11px; line-height: 1.4; }
+    .pdm-media-tip.visible { display: block; }
+    .pdm-media-mute { all: unset; display: inline-block; margin-top: 4px; color: #a78bfa; font-weight: 600; text-decoration: underline; cursor: pointer; }
   `;
 
   function createOverlayHost(name, cssText) {
@@ -324,11 +331,14 @@
   document.addEventListener("selectionchange", scheduleSelectionCheck);
 
   let mediaHost = null;
+  let mediaWrap = null;
   let mediaPillBtn = null;
   let mediaPillLabel = null;
+  let mediaTipEl = null;
   let activeMediaEl = null;
   let mediaHideTimer = null;
   let mediaHoveringPill = false;
+  let dismissedMediaEl = null;
 
   function ensureMediaPill() {
     if (mediaHost && mediaHost.isConnected) return true;
@@ -336,27 +346,52 @@
     if (!created) return false;
     mediaHost = created.host;
 
+    mediaWrap = document.createElement("div");
+    mediaWrap.className = "pdm-media-wrap";
+
+    const bar = document.createElement("div");
+    bar.className = "pdm-media-bar";
+
     mediaPillBtn = document.createElement("button");
     mediaPillBtn.type = "button";
     mediaPillBtn.className = "pdm-media-btn";
-    mediaPillBtn.title = "Download media with Purrfect Download Manager";
+    mediaPillBtn.title = "Download this video/audio with PDM";
 
     const arrow = document.createElement("span");
-    arrow.textContent = "↓";
+    arrow.textContent = "▶";
     arrow.setAttribute("aria-hidden", "true");
     mediaPillLabel = document.createElement("span");
-    mediaPillLabel.textContent = "Download";
+    mediaPillLabel.textContent = "Download with PDM";
     mediaPillBtn.appendChild(arrow);
     mediaPillBtn.appendChild(mediaPillLabel);
 
-    mediaPillBtn.addEventListener("pointerenter", () => {
-      mediaHoveringPill = true;
-      clearTimeout(mediaHideTimer);
+    const helpBtn = document.createElement("button");
+    helpBtn.type = "button";
+    helpBtn.className = "pdm-media-icon";
+    helpBtn.textContent = "?";
+    helpBtn.title = "Help";
+    helpBtn.addEventListener("click", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (mediaTipEl) mediaTipEl.classList.toggle("visible");
     });
-    mediaPillBtn.addEventListener("pointerleave", () => {
-      mediaHoveringPill = false;
-      scheduleHideMediaPill();
+
+    const closeBtn = document.createElement("button");
+    closeBtn.type = "button";
+    closeBtn.className = "pdm-media-icon";
+    closeBtn.textContent = "×";
+    closeBtn.title = "Hide (Shift+click to mute this site)";
+    closeBtn.addEventListener("click", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (e.shiftKey) {
+        muteCurrentSite();
+      } else {
+        dismissedMediaEl = activeMediaEl;
+        hideMediaPill();
+      }
     });
+
     mediaPillBtn.addEventListener("click", async (e) => {
       e.preventDefault();
       e.stopPropagation();
@@ -367,28 +402,60 @@
       const res = await sendMessageAsync(payload);
       if (res && res.ok) {
         mediaPillBtn.classList.add("sent");
-        mediaPillLabel.textContent = "Sent";
+        mediaPillLabel.textContent = "Sent to PDM";
         setTimeout(() => {
           mediaPillBtn.classList.remove("sent");
-          mediaPillLabel.textContent = "Download";
+          mediaPillLabel.textContent = "Download with PDM";
         }, 1200);
       } else {
         mediaPillBtn.classList.add("error");
-        mediaPillLabel.textContent = res?.reason === "offline" ? "Offline" : "Error";
+        mediaPillLabel.textContent = res?.reason === "offline" ? "PDM Offline" : "Error";
         setTimeout(() => {
           mediaPillBtn.classList.remove("error");
-          mediaPillLabel.textContent = "Download";
+          mediaPillLabel.textContent = "Download with PDM";
         }, 1400);
       }
     });
 
-    created.root.appendChild(mediaPillBtn);
+    mediaTipEl = document.createElement("div");
+    mediaTipEl.className = "pdm-media-tip";
+    const tipText = document.createElement("div");
+    tipText.textContent =
+      "Sends this video/audio (or page URL for streams) to Purrfect Download Manager.";
+    const muteBtn = document.createElement("button");
+    muteBtn.type = "button";
+    muteBtn.className = "pdm-media-mute";
+    muteBtn.textContent = "Hide on this site";
+    muteBtn.addEventListener("click", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      muteCurrentSite();
+    });
+    mediaTipEl.appendChild(tipText);
+    mediaTipEl.appendChild(muteBtn);
+
+    bar.appendChild(mediaPillBtn);
+    bar.appendChild(helpBtn);
+    bar.appendChild(closeBtn);
+    mediaWrap.appendChild(bar);
+    mediaWrap.appendChild(mediaTipEl);
+
+    mediaWrap.addEventListener("pointerenter", () => {
+      mediaHoveringPill = true;
+      clearTimeout(mediaHideTimer);
+    });
+    mediaWrap.addEventListener("pointerleave", () => {
+      mediaHoveringPill = false;
+      scheduleHideMediaPill();
+    });
+
+    created.root.appendChild(mediaWrap);
     created.mountTarget.appendChild(mediaHost);
     return true;
   }
 
   function showMediaPillForElement(mediaEl) {
-    if (!mediaOverlayEnabled || isCurrentHostMuted()) {
+    if (!mediaOverlayEnabled || isCurrentHostMuted() || mediaEl === dismissedMediaEl) {
       hideMediaPill();
       return;
     }
@@ -397,22 +464,26 @@
     const vw = window.innerWidth || 1024;
     const vh = window.innerHeight || 768;
     const margin = 8;
-    const top = clamp(rect.top + 8, margin, Math.max(margin, vh - 26 - margin));
-    const left = clamp(rect.right - 98 - 8, margin, Math.max(margin, vw - 98 - margin));
+    const barW = 225;
+    const top = clamp(rect.top + 8, margin, Math.max(margin, vh - 36 - margin));
+    const left = clamp(rect.right - barW - 8, margin, Math.max(margin, vw - barW - margin));
 
     activeMediaEl = mediaEl;
     mediaPillBtn.classList.remove("sent", "error");
-    mediaPillLabel.textContent = "Download";
-    mediaPillBtn.style.top = `${Math.round(top)}px`;
-    mediaPillBtn.style.left = `${Math.round(left)}px`;
-    mediaPillBtn.classList.add("visible");
+    mediaPillLabel.textContent = "Download with PDM";
+    if (mediaTipEl) mediaTipEl.classList.remove("visible");
+    mediaWrap.style.top = `${Math.round(top)}px`;
+    mediaWrap.style.left = `${Math.round(left)}px`;
+    mediaWrap.classList.add("visible");
   }
 
   function hideMediaPill() {
     clearTimeout(mediaHideTimer);
     activeMediaEl = null;
     mediaHoveringPill = false;
-    if (mediaPillBtn) mediaPillBtn.classList.remove("visible", "sent", "error");
+    if (mediaWrap) mediaWrap.classList.remove("visible");
+    if (mediaTipEl) mediaTipEl.classList.remove("visible");
+    if (mediaPillBtn) mediaPillBtn.classList.remove("sent", "error");
   }
 
   function scheduleHideMediaPill() {
