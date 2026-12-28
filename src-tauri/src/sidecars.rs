@@ -19,9 +19,17 @@ const MAX_FORMAT_ID_LEN: usize = 64;
 const MAX_COOKIE_HEADER_BYTES: usize = 32 * 1024;
 const MAX_EXTRACT_HEADER_VALUE_BYTES: usize = 1024;
 
-const MULTI_LABEL_PUBLIC_SUFFIXES: &[&str] = &[
-    "co.uk", "org.uk", "ac.uk", "gov.uk", "com.au", "net.au", "org.au", "co.jp", "ne.jp", "or.jp",
-    "com.br", "co.in", "co.nz", "com.mx", "co.kr", "com.tw", "com.cn", "com.sg", "com.hk", "co.za",
+const SUBDOMAIN_COOKIE_ALLOWLIST: &[&str] = &[
+    "x.com",
+    "twitter.com",
+    "facebook.com",
+    "instagram.com",
+    "youtube.com",
+    "reddit.com",
+    "tiktok.com",
+    "vimeo.com",
+    "twitch.tv",
+    "dailymotion.com",
 ];
 
 #[derive(serde::Serialize)]
@@ -386,10 +394,39 @@ pub(crate) struct YtdlpExtractOptions<'a> {
 struct TempCookieFile(PathBuf);
 
 impl TempCookieFile {
+    // Ephemeral cookie jars are created with O_CREAT | O_EXCL (0600) and removed on Drop.
+    // Callers with an AppHandle prefer a 0700 subdirectory under app_local_data_dir()
+    // (falling back to temp_dir()); a startup sweep can prune orphaned `pdm-ytdlp-cookies-*.txt`
+    // files if the process is killed with SIGKILL mid-extraction.
     fn create(contents: &[u8]) -> Result<Self, String> {
         let token = crate::bridge::generate_ephemeral_token()?;
         let path = std::env::temp_dir().join(format!("pdm-ytdlp-cookies-{}.txt", token));
         Self::create_at(path, contents)
+    }
+
+    fn create_for_app(app: &tauri::AppHandle, contents: &[u8]) -> Result<Self, String> {
+        let token = crate::bridge::generate_ephemeral_token()?;
+        let file_name = format!("pdm-ytdlp-cookies-{}.txt", token);
+        if let Ok(base) = app.path().app_local_data_dir() {
+            let cookie_dir = base.join("cookies");
+            if fs::create_dir_all(&cookie_dir).is_ok() {
+                let is_real_dir = fs::symlink_metadata(&cookie_dir)
+                    .is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir());
+                if is_real_dir {
+                    #[cfg(unix)]
+                    let perms_ok = {
+                        use std::os::unix::fs::PermissionsExt;
+                        fs::set_permissions(&cookie_dir, fs::Permissions::from_mode(0o700)).is_ok()
+                    };
+                    #[cfg(not(unix))]
+                    let perms_ok = true;
+                    if perms_ok {
+                        return Self::create_at(cookie_dir.join(&file_name), contents);
+                    }
+                }
+            }
+        }
+        Self::create(contents)
     }
 
     fn create_at(path: PathBuf, contents: &[u8]) -> Result<Self, String> {
@@ -434,7 +471,7 @@ impl Drop for TempCookieFile {
     }
 }
 
-pub(crate) fn cookie_domain_for_host(raw_host: &str) -> Result<String, String> {
+fn normalize_cookie_host(raw_host: &str) -> Result<String, String> {
     let cleaned = raw_host
         .trim()
         .trim_start_matches('[')
@@ -461,17 +498,23 @@ pub(crate) fn cookie_domain_for_host(raw_host: &str) -> Result<String, String> {
     if labels.len() < 2 || labels.iter().any(|l| l.is_empty()) {
         return Err("Cookie target host must be a valid domain".to_string());
     }
-    if labels.len() == 2 {
-        return Ok(format!(".{}", cleaned));
+    Ok(cleaned)
+}
+
+/// Returns `(domain, include_subdomains)`.
+/// Defaults to host-only `(cleaned, false)` for IP literals and all unlisted domains
+/// to prevent cross-tenant cookie widening (e.g. `.github.io`, `.com.bd`, `.amazonaws.com`).
+pub(crate) fn cookie_domain_for_host(raw_host: &str) -> Result<(String, bool), String> {
+    let cleaned = normalize_cookie_host(raw_host)?;
+    if cleaned.parse::<std::net::IpAddr>().is_ok() {
+        return Ok((cleaned, false));
     }
-    let last_two = format!("{}.{}", labels[labels.len() - 2], labels[labels.len() - 1]);
-    let take_count = if MULTI_LABEL_PUBLIC_SUFFIXES.contains(&last_two.as_str()) {
-        3
-    } else {
-        2
-    };
-    let registrable = labels[labels.len() - take_count..].join(".");
-    Ok(format!(".{}", registrable))
+    for &base in SUBDOMAIN_COOKIE_ALLOWLIST {
+        if cleaned == base || cleaned.ends_with(&format!(".{}", base)) {
+            return Ok((format!(".{}", base), true));
+        }
+    }
+    Ok((cleaned, false))
 }
 
 fn is_valid_cookie_name(name: &str) -> bool {
@@ -517,12 +560,8 @@ pub(crate) fn format_netscape_cookies(
     let host = target_url
         .host_str()
         .ok_or_else(|| "Target URL missing host for cookies".to_string())?;
-    let domain = cookie_domain_for_host(host)?;
-    let include_subdomains = if domain.starts_with('.') {
-        "TRUE"
-    } else {
-        "FALSE"
-    };
+    let exact_host = normalize_cookie_host(host)?;
+    let (scoped_domain, scoped_subdomains) = cookie_domain_for_host(&exact_host)?;
     let is_secure = if target_url.scheme() == "https" {
         "TRUE"
     } else {
@@ -547,9 +586,16 @@ pub(crate) fn format_netscape_cookies(
         if !is_valid_cookie_name(name) || value.chars().any(|c| c.is_control()) {
             continue;
         }
+        let (cookie_domain, include_subdomains) = if name.starts_with("__Host-") {
+            (exact_host.as_str(), "FALSE")
+        } else if scoped_subdomains {
+            (scoped_domain.as_str(), "TRUE")
+        } else {
+            (scoped_domain.as_str(), "FALSE")
+        };
         out.push_str(&format!(
             "{}\t{}\t/\t{}\t0\t{}\t{}\n",
-            domain, include_subdomains, is_secure, name, value
+            cookie_domain, include_subdomains, is_secure, name, value
         ));
         wrote_any = true;
     }
@@ -564,20 +610,33 @@ pub(crate) fn format_netscape_cookies(
 pub(crate) fn sanitize_extract_header_value(raw: Option<&str>) -> Option<String> {
     let value = raw?;
     let mut cleaned = String::with_capacity(value.len().min(MAX_EXTRACT_HEADER_VALUE_BYTES));
+    let mut pending_space = false;
     for ch in value.chars() {
-        if matches!(ch, '\r' | '\n' | '\0') {
+        if ch.is_control() {
             continue;
+        }
+        if ch.is_whitespace() {
+            if !cleaned.is_empty() {
+                pending_space = true;
+            }
+            continue;
+        }
+        if pending_space {
+            if cleaned.len() + 1 > MAX_EXTRACT_HEADER_VALUE_BYTES {
+                break;
+            }
+            cleaned.push(' ');
+            pending_space = false;
         }
         if cleaned.len() + ch.len_utf8() > MAX_EXTRACT_HEADER_VALUE_BYTES {
             break;
         }
         cleaned.push(ch);
     }
-    let trimmed = cleaned.trim();
-    if trimmed.is_empty() || trimmed.starts_with('-') {
+    if cleaned.is_empty() || cleaned.starts_with('-') {
         None
     } else {
-        Some(trimmed.to_string())
+        Some(cleaned)
     }
 }
 
@@ -1306,7 +1365,7 @@ pub async fn ytdlp_extract_info(
     let parsed = validate_public_http_url_with_dns(&video_url).await?;
     let cookie_file = match cookies.as_deref() {
         Some(raw) => match format_netscape_cookies(raw, &parsed)? {
-            Some(jar) => Some(TempCookieFile::create(jar.as_bytes())?),
+            Some(jar) => Some(TempCookieFile::create_for_app(&app, jar.as_bytes())?),
             None => None,
         },
         None => None,
@@ -1776,31 +1835,73 @@ mod tests {
     fn test_cookie_domain_for_host_scoping() {
         assert_eq!(
             cookie_domain_for_host("www.facebook.com").unwrap(),
-            ".facebook.com"
+            (".facebook.com".to_string(), true)
         );
-        assert_eq!(cookie_domain_for_host("x.com").unwrap(), ".x.com");
+        assert_eq!(
+            cookie_domain_for_host("x.com").unwrap(),
+            (".x.com".to_string(), true)
+        );
         assert_eq!(
             cookie_domain_for_host("mobile.twitter.com").unwrap(),
-            ".twitter.com"
+            (".twitter.com".to_string(), true)
         );
         assert_eq!(
             cookie_domain_for_host("www.instagram.com").unwrap(),
-            ".instagram.com"
+            (".instagram.com".to_string(), true)
         );
         assert_eq!(
             cookie_domain_for_host("www.youtube.com").unwrap(),
-            ".youtube.com"
+            (".youtube.com".to_string(), true)
         );
         assert_eq!(
             cookie_domain_for_host("old.reddit.com").unwrap(),
-            ".reddit.com"
+            (".reddit.com".to_string(), true)
+        );
+        assert_eq!(
+            cookie_domain_for_host("www.tiktok.com").unwrap(),
+            (".tiktok.com".to_string(), true)
+        );
+        assert_eq!(
+            cookie_domain_for_host("player.vimeo.com").unwrap(),
+            (".vimeo.com".to_string(), true)
+        );
+        assert_eq!(
+            cookie_domain_for_host("www.twitch.tv").unwrap(),
+            (".twitch.tv".to_string(), true)
+        );
+        assert_eq!(
+            cookie_domain_for_host("www.dailymotion.com").unwrap(),
+            (".dailymotion.com".to_string(), true)
+        );
+        // Unlisted domains and multi-tenant suffixes MUST stay host-only
+        assert_eq!(
+            cookie_domain_for_host("alice.github.io").unwrap(),
+            ("alice.github.io".to_string(), false)
+        );
+        assert_eq!(
+            cookie_domain_for_host("shop.com.bd").unwrap(),
+            ("shop.com.bd".to_string(), false)
+        );
+        assert_eq!(
+            cookie_domain_for_host("bucket.s3.amazonaws.com").unwrap(),
+            ("bucket.s3.amazonaws.com".to_string(), false)
         );
         assert_eq!(
             cookie_domain_for_host("www.bbc.co.uk").unwrap(),
-            ".bbc.co.uk"
+            ("www.bbc.co.uk".to_string(), false)
         );
-        assert_eq!(cookie_domain_for_host("127.0.0.1").unwrap(), "127.0.0.1");
-        assert_eq!(cookie_domain_for_host("[::1]").unwrap(), "::1");
+        assert_eq!(
+            cookie_domain_for_host("evil-x.com").unwrap(),
+            ("evil-x.com".to_string(), false)
+        );
+        assert_eq!(
+            cookie_domain_for_host("127.0.0.1").unwrap(),
+            ("127.0.0.1".to_string(), false)
+        );
+        assert_eq!(
+            cookie_domain_for_host("[::1]").unwrap(),
+            ("::1".to_string(), false)
+        );
         assert!(cookie_domain_for_host("localhost").is_err());
         assert!(cookie_domain_for_host("sub.localhost").is_err());
         assert!(cookie_domain_for_host("printer.local").is_err());
@@ -1810,9 +1911,9 @@ mod tests {
 
     #[test]
     fn test_format_netscape_cookies_sanitizes_and_bounds() {
-        let https_url = reqwest::Url::parse("https://x.com/user/status/123").unwrap();
+        let https_url = reqwest::Url::parse("https://mobile.x.com/user/status/123").unwrap();
         let jar = format_netscape_cookies(
-            "auth_token=abc123; ct0=xyz=456==; bad\nline=1; tab\tval=2; cr\r=3; nul\0=4; =empty; noeq; ok=final",
+            "auth_token=abc123; __Host-csrf=tok99; ct0=xyz=456==; bad\nline=1; tab\tval=2; cr\r=3; nul\0=4; =empty; noeq; ok=final",
             &https_url,
         )
         .unwrap()
@@ -1820,9 +1921,22 @@ mod tests {
         let lines: Vec<&str> = jar.lines().collect();
         assert_eq!(lines[0], "# Netscape HTTP Cookie File");
         assert_eq!(lines[1], ".x.com\tTRUE\t/\tTRUE\t0\tauth_token\tabc123");
-        assert_eq!(lines[2], ".x.com\tTRUE\t/\tTRUE\t0\tct0\txyz=456==");
-        assert_eq!(lines[3], ".x.com\tTRUE\t/\tTRUE\t0\tok\tfinal");
-        assert_eq!(lines.len(), 4);
+        assert_eq!(
+            lines[2],
+            "mobile.x.com\tFALSE\t/\tTRUE\t0\t__Host-csrf\ttok99"
+        );
+        assert_eq!(lines[3], ".x.com\tTRUE\t/\tTRUE\t0\tct0\txyz=456==");
+        assert_eq!(lines[4], ".x.com\tTRUE\t/\tTRUE\t0\tok\tfinal");
+        assert_eq!(lines.len(), 5);
+
+        let gh_url = reqwest::Url::parse("https://alice.github.io/video").unwrap();
+        let gh_jar = format_netscape_cookies("sid=gh", &gh_url)
+            .unwrap()
+            .expect("gh cookie jar");
+        assert_eq!(
+            gh_jar,
+            "# Netscape HTTP Cookie File\nalice.github.io\tFALSE\t/\tTRUE\t0\tsid\tgh\n"
+        );
 
         let ip_http_url = reqwest::Url::parse("http://127.0.0.1:8080/video").unwrap();
         let ip_jar = format_netscape_cookies("sid=hello", &ip_http_url)
@@ -1892,6 +2006,11 @@ mod tests {
                 .unwrap()
                 .len(),
             MAX_EXTRACT_HEADER_VALUE_BYTES
+        );
+        // All ASCII control chars are stripped and whitespace is collapsed
+        assert_eq!(
+            sanitize_extract_header_value(Some("  Agent/1.0\x1b[31m\x07\x7f   Extra\tTab  ")),
+            Some("Agent/1.0[31m ExtraTab".to_string())
         );
     }
 

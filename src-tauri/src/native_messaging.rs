@@ -43,12 +43,22 @@ pub struct NativeMessagingStatus {
 
 pub(crate) fn read_nmh_message<R: Read>(reader: &mut R) -> Result<Option<Value>, String> {
     let mut len_buf = [0u8; 4];
-    match reader.read_exact(&mut len_buf) {
-        Ok(()) => {}
-        Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => {
-            return Ok(None);
+    let mut read_so_far = 0usize;
+    while read_so_far < len_buf.len() {
+        match reader.read(&mut len_buf[read_so_far..]) {
+            Ok(0) => {
+                if read_so_far == 0 {
+                    return Ok(None);
+                }
+                return Err(format!(
+                    "Truncated native messaging length header: got {} of 4 bytes",
+                    read_so_far
+                ));
+            }
+            Ok(n) => read_so_far += n,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(format!("Failed to read native messaging length: {}", err)),
         }
-        Err(err) => return Err(format!("Failed to read native messaging length: {}", err)),
     }
 
     let msg_len = u32::from_le_bytes(len_buf) as usize;
@@ -238,72 +248,199 @@ fn candidate_linux_manifest_dirs(home_dir: &Path) -> Vec<(BrowserKind, PathBuf, 
     ]
 }
 
+fn validate_appimage_path(path: &Path) -> Option<PathBuf> {
+    if !path.is_absolute() {
+        return None;
+    }
+    let canon = fs::canonicalize(path).ok()?;
+    let meta = fs::metadata(&canon).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = meta.permissions().mode();
+        if (mode & 0o111) == 0 || (mode & 0o022) != 0 {
+            return None;
+        }
+        let parent_meta = fs::metadata(canon.parent()?).ok()?;
+        if !parent_meta.is_dir() || (parent_meta.permissions().mode() & 0o022) != 0 {
+            return None;
+        }
+    }
+    Some(canon)
+}
+
 fn resolve_executable_path() -> Result<PathBuf, String> {
     if let Some(appimage) = std::env::var_os("APPIMAGE").filter(|v| !v.is_empty()) {
-        return Ok(PathBuf::from(appimage));
+        let candidate = PathBuf::from(&appimage);
+        if let Some(valid) = validate_appimage_path(&candidate) {
+            return Ok(valid);
+        }
+        log::warn!(
+            "Ignoring invalid/unsafe APPIMAGE path '{}'; falling back to current executable",
+            candidate.display()
+        );
     }
     std::env::current_exe().map_err(|err| format!("Failed to resolve current executable: {}", err))
 }
 
 #[cfg(unix)]
-fn write_wrapper_script_0700(config_dir: &Path, exe_path: &Path) -> Result<PathBuf, String> {
+fn ensure_non_symlink_dir(dir: &Path, enforce_0700: bool) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+
+    if let Ok(meta) = fs::symlink_metadata(dir) {
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(format!(
+                "Directory '{}' must be a regular non-symlink directory",
+                dir.display()
+            ));
+        }
+    } else {
+        fs::create_dir_all(dir)
+            .map_err(|err| format!("Failed to create directory '{}': {}", dir.display(), err))?;
+        let meta = fs::symlink_metadata(dir)
+            .map_err(|err| format!("Failed to stat directory '{}': {}", dir.display(), err))?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(format!(
+                "Created directory '{}' is not a regular non-symlink directory",
+                dir.display()
+            ));
+        }
+    }
+
+    if enforce_0700 {
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).map_err(|err| {
+            format!(
+                "Failed to set 0700 permissions on directory '{}': {}",
+                dir.display(),
+                err
+            )
+        })?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn write_file_atomic_mode(
+    target_path: &Path,
+    contents: &[u8],
+    mode: u32,
+    label: &str,
+) -> Result<(), String> {
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
-    fs::create_dir_all(config_dir).map_err(|err| {
+    let parent = target_path.parent().ok_or_else(|| {
         format!(
-            "Failed to create config directory '{}': {}",
-            config_dir.display(),
-            err
+            "{} '{}' has no parent directory",
+            label,
+            target_path.display()
         )
     })?;
+    if let Ok(meta) = fs::symlink_metadata(target_path) {
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "Refusing to overwrite symlink {} '{}'",
+                label,
+                target_path.display()
+            ));
+        }
+    }
 
-    let wrapper_path = config_dir.join(NMH_WRAPPER_SCRIPT);
-    let content = build_unix_wrapper_script(exe_path)?;
-    let tmp_path = config_dir.join(format!(
-        ".{}.{}.tmp",
-        NMH_WRAPPER_SCRIPT,
-        std::process::id()
-    ));
+    let token = crate::bridge::generate_ephemeral_token()?;
+    let file_name = target_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("pdm-tmp");
+    let tmp_path = parent.join(format!(".{}.{}.tmp", file_name, token));
 
     let write_res = fs::OpenOptions::new()
         .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o700)
+        .create_new(true)
+        .mode(mode)
         .open(&tmp_path)
         .and_then(|mut file| {
-            file.write_all(content.as_bytes())?;
+            file.write_all(contents)?;
             file.sync_all()
         });
 
     if let Err(err) = write_res {
         let _ = fs::remove_file(&tmp_path);
         return Err(format!(
-            "Failed to write native messaging wrapper '{}': {}",
-            wrapper_path.display(),
+            "Failed to write {} '{}': {}",
+            label,
+            target_path.display(),
             err
         ));
     }
 
-    if let Err(err) = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o700)) {
+    if let Err(err) = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(mode)) {
         let _ = fs::remove_file(&tmp_path);
         return Err(format!(
-            "Failed to set 0700 permissions on '{}': {}",
+            "Failed to set {:o} permissions on '{}': {}",
+            mode,
             tmp_path.display(),
             err
         ));
     }
 
-    if let Err(err) = fs::rename(&tmp_path, &wrapper_path) {
+    if let Err(err) = fs::rename(&tmp_path, target_path) {
         let _ = fs::remove_file(&tmp_path);
         return Err(format!(
-            "Failed to finalize native messaging wrapper '{}': {}",
-            wrapper_path.display(),
+            "Failed to finalize {} '{}': {}",
+            label,
+            target_path.display(),
             err
         ));
     }
 
+    Ok(())
+}
+
+#[cfg(unix)]
+fn write_wrapper_script_0700(config_dir: &Path, exe_path: &Path) -> Result<PathBuf, String> {
+    ensure_non_symlink_dir(config_dir, true)?;
+    let wrapper_path = config_dir.join(NMH_WRAPPER_SCRIPT);
+    let content = build_unix_wrapper_script(exe_path)?;
+    write_file_atomic_mode(
+        &wrapper_path,
+        content.as_bytes(),
+        0o700,
+        "native messaging wrapper",
+    )?;
     Ok(wrapper_path)
+}
+
+#[cfg(unix)]
+fn write_manifest_atomic(manifest_path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let parent = manifest_path.parent().ok_or_else(|| {
+        format!(
+            "Native messaging manifest '{}' has no parent directory",
+            manifest_path.display()
+        )
+    })?;
+    ensure_non_symlink_dir(parent, false)?;
+    write_file_atomic_mode(manifest_path, bytes, 0o600, "native messaging manifest")
+}
+
+#[cfg(not(unix))]
+fn write_manifest_atomic(manifest_path: &Path, bytes: &[u8]) -> Result<(), String> {
+    if let Ok(meta) = fs::symlink_metadata(manifest_path) {
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "Refusing to overwrite symlink native messaging manifest '{}'",
+                manifest_path.display()
+            ));
+        }
+    }
+    fs::write(manifest_path, bytes).map_err(|err| {
+        format!(
+            "Failed to write native messaging manifest '{}': {}",
+            manifest_path.display(),
+            err
+        )
+    })
 }
 
 fn load_nmh_config(config_path: &Path) -> NativeMessagingConfigFile {
@@ -370,13 +507,7 @@ pub(crate) fn register_manifests_for_home(
         };
         let bytes = serde_json::to_vec_pretty(manifest_value)
             .map_err(|err| format!("Failed to serialize manifest: {}", err))?;
-        fs::write(&manifest_path, bytes).map_err(|err| {
-            format!(
-                "Failed to write native messaging manifest '{}': {}",
-                manifest_path.display(),
-                err
-            )
-        })?;
+        write_manifest_atomic(&manifest_path, &bytes)?;
         written.push(manifest_path);
     }
 
@@ -514,11 +645,12 @@ fn is_pdm_running() -> bool {
 
 #[cfg(unix)]
 fn relay_ipc_or_launch(line: &str, background_launch: bool) -> Result<(), String> {
-    if let Ok(Some(resp)) = crate::single_instance::send_ipc_line(line) {
-        if resp == "OK" {
-            return Ok(());
-        }
-        return Err(format!("PDM rejected IPC command: {}", resp));
+    // Only launch a new instance when the socket is absent/connection refused (Ok(None)).
+    // Propagate Err(_) so a live-but-slow/errored instance never triggers a duplicate spawn.
+    match crate::single_instance::send_ipc_line(line)? {
+        Some(resp) if resp == "OK" => return Ok(()),
+        Some(resp) => return Err(format!("PDM rejected IPC command: {}", resp)),
+        None => {}
     }
 
     spawn_pdm_detached(background_launch)?;
@@ -685,6 +817,52 @@ mod tests {
         let zero = 0u32.to_le_bytes();
         let mut zero_cursor = Cursor::new(zero.to_vec());
         assert!(read_nmh_message(&mut zero_cursor).is_err());
+
+        // Partial 1-3 byte headers before EOF must return a framing error (not clean EOF)
+        for partial in [vec![1u8], vec![1u8, 2], vec![1u8, 2, 3]] {
+            let mut partial_cursor = Cursor::new(partial);
+            assert!(read_nmh_message(&mut partial_cursor).is_err());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_validate_appimage_path_and_symlink_manifest_rejection() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let temp_dir =
+            std::env::temp_dir().join(format!("pdm_test_nmh_sec_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp_dir);
+        fs::create_dir_all(&temp_dir).unwrap();
+        fs::set_permissions(&temp_dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let valid_bin = temp_dir.join("PDM.AppImage");
+        fs::write(&valid_bin, b"#!/bin/sh\n").unwrap();
+        fs::set_permissions(&valid_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(validate_appimage_path(&valid_bin).is_some());
+        assert!(validate_appimage_path(Path::new("relative.AppImage")).is_none());
+
+        fs::set_permissions(&valid_bin, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(validate_appimage_path(&valid_bin).is_none());
+
+        fs::set_permissions(&valid_bin, fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(validate_appimage_path(&valid_bin).is_none());
+
+        // Reject symlink manifest target
+        let target = temp_dir.join("real.json");
+        let link = temp_dir.join(NMH_MANIFEST_FILENAME);
+        fs::write(&target, b"{}").unwrap();
+        symlink(&target, &link).unwrap();
+        assert!(write_manifest_atomic(&link, b"{\"name\":\"x\"}").is_err());
+
+        // Reject symlink config dir
+        let real_cfg = temp_dir.join("real_cfg");
+        let link_cfg = temp_dir.join("link_cfg");
+        fs::create_dir_all(&real_cfg).unwrap();
+        symlink(&real_cfg, &link_cfg).unwrap();
+        assert!(write_wrapper_script_0700(&link_cfg, &valid_bin).is_err());
+
+        let _ = fs::remove_dir_all(temp_dir);
     }
 
     #[test]

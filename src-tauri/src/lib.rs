@@ -44,9 +44,9 @@ pub fn run() {
         Arc::new(std::sync::Mutex::new(None));
     let aria2_conf_for_setup = Arc::clone(&aria2_conf_cleanup);
     let aria2_conf_for_exit = Arc::clone(&aria2_conf_cleanup);
-    let aria2_shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let aria2_shutdown_for_setup = Arc::clone(&aria2_shutdown);
-    let aria2_shutdown_for_exit = Arc::clone(&aria2_shutdown);
+    let aria2_lifecycle = aria2::Aria2Lifecycle::default();
+    let aria2_lifecycle_for_setup = aria2_lifecycle.clone();
+    let aria2_lifecycle_for_exit = aria2_lifecycle.clone();
 
     tauri::Builder::default()
         .plugin(tauri_plugin_autostart::Builder::new().build())
@@ -186,7 +186,7 @@ pub fn run() {
                 &error_state,
                 &secret_token,
                 &aria2_conf_for_setup,
-                &aria2_shutdown_for_setup,
+                &aria2_lifecycle_for_setup,
             )?;
             app.manage(aria2::Aria2Config {
                 port: aria2_port,
@@ -223,7 +223,7 @@ pub fn run() {
         .expect("error while building tauri application")
         .run(move |_app_handle, event| {
             if let tauri::RunEvent::Exit = event {
-                aria2_shutdown_for_exit.store(true, std::sync::atomic::Ordering::Release);
+                aria2_lifecycle_for_exit.shutdown_and_kill();
                 if let Ok(mut conf_opt) = aria2_conf_for_exit.lock() {
                     if let Some(conf_path) = conf_opt.take() {
                         let _ = fs::remove_file(conf_path);
@@ -237,7 +237,7 @@ pub fn run() {
                 }
             }
         });
-    aria2_shutdown.store(true, std::sync::atomic::Ordering::Release);
+    aria2_lifecycle.shutdown_and_kill();
     if let Ok(mut conf_opt) = aria2_conf_cleanup.lock() {
         if let Some(conf_path) = conf_opt.take() {
             let _ = fs::remove_file(conf_path);

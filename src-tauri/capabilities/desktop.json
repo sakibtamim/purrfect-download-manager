@@ -6,8 +6,7 @@
     "macOS"
   ],
   "windows": [
-    "main",
-    "progress-*"
+    "main"
   ],
   "permissions": [
     "autostart:default"

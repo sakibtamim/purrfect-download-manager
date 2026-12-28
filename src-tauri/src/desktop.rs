@@ -325,6 +325,8 @@ pub(crate) fn validate_progress_gid(gid: &str) -> Result<String, String> {
     Ok(gid.to_ascii_lowercase())
 }
 
+const MAX_PROGRESS_WINDOWS: usize = 16;
+
 #[tauri::command]
 pub fn open_progress_window(app: tauri::AppHandle, gid: String) -> Result<(), String> {
     let gid_lower = validate_progress_gid(&gid)?;
@@ -342,6 +344,12 @@ pub fn open_progress_window(app: tauri::AppHandle, gid: String) -> Result<(), St
         .keys()
         .filter(|k| k.starts_with("progress-"))
         .count();
+    if existing_count >= MAX_PROGRESS_WINDOWS {
+        return Err(format!(
+            "Maximum number of progress windows ({}) already open",
+            MAX_PROGRESS_WINDOWS
+        ));
+    }
     let step = (existing_count % 8) as f64;
     let pos_x = 120.0 + step * 28.0;
     let pos_y = 120.0 + step * 28.0;

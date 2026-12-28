@@ -200,6 +200,21 @@ fn is_safe_temp_dir(path: &std::path::Path) -> bool {
 }
 
 #[cfg(unix)]
+fn ensure_private_app_dir_0700(dir: &std::path::Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    if fs::create_dir_all(dir).is_err() {
+        return false;
+    }
+    let Ok(meta) = fs::symlink_metadata(dir) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return false;
+    }
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).is_ok()
+}
+
+#[cfg(unix)]
 fn resolve_single_instance_socket_path_from_env(
     xdg_runtime_dir: Option<std::path::PathBuf>,
     xdg_data_home: Option<std::path::PathBuf>,
@@ -217,10 +232,7 @@ fn resolve_single_instance_socket_path_from_env(
     if let Some(data_home) = xdg_data_home.filter(|p| !p.as_os_str().is_empty()) {
         let app_dir = data_home.join("com.purrfectsoftwareltd.pdm");
         let candidate = app_dir.join("pdm.sock");
-        if fits_unix_socket_path(&candidate)
-            && fs::create_dir_all(&app_dir).is_ok()
-            && app_dir.is_dir()
-        {
+        if fits_unix_socket_path(&candidate) && ensure_private_app_dir_0700(&app_dir) {
             return candidate;
         }
     }
@@ -228,10 +240,7 @@ fn resolve_single_instance_socket_path_from_env(
     if let Some(home_dir) = home.filter(|p| !p.as_os_str().is_empty()) {
         let app_dir = home_dir.join(".local/share/com.purrfectsoftwareltd.pdm");
         let candidate = app_dir.join("pdm.sock");
-        if fits_unix_socket_path(&candidate)
-            && fs::create_dir_all(&app_dir).is_ok()
-            && app_dir.is_dir()
-        {
+        if fits_unix_socket_path(&candidate) && ensure_private_app_dir_0700(&app_dir) {
             return candidate;
         }
     }
@@ -406,7 +415,18 @@ pub(crate) fn acquire_or_forward_single_instance(
 
         match UnixListener::bind(socket_path) {
             Ok(listener) => {
-                let _ = fs::set_permissions(socket_path, fs::Permissions::from_mode(0o600));
+                if let Err(err) =
+                    fs::set_permissions(socket_path, fs::Permissions::from_mode(0o600))
+                {
+                    drop(listener);
+                    let _ = fs::remove_file(socket_path);
+                    drop(lock_guard);
+                    return Err(format!(
+                        "Failed to set 0600 permissions on single-instance socket {}: {}",
+                        socket_path.display(),
+                        err
+                    ));
+                }
                 let inode = fs::symlink_metadata(socket_path)
                     .ok()
                     .map(|m| (m.dev(), m.ino()));
@@ -624,6 +644,35 @@ fn parse_ipc_line(line: &str) -> Result<Option<SingleInstanceIpcMessage>, ()> {
     Err(())
 }
 
+#[cfg(target_os = "linux")]
+fn verify_peer_uid(stream: &std::os::unix::net::UnixStream) -> bool {
+    use std::os::unix::io::AsRawFd;
+    let mut cred = libc::ucred {
+        pid: 0,
+        uid: u32::MAX,
+        gid: u32::MAX,
+    };
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    let rc = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&mut cred as *mut libc::ucred).cast::<libc::c_void>(),
+            &mut len,
+        )
+    };
+    if rc != 0 || len as usize != std::mem::size_of::<libc::ucred>() {
+        return false;
+    }
+    cred.uid == unsafe { libc::geteuid() }
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn verify_peer_uid(_stream: &std::os::unix::net::UnixStream) -> bool {
+    true
+}
+
 #[cfg(unix)]
 pub(crate) fn spawn_single_instance_ipc_server<F>(
     listener: std::os::unix::net::UnixListener,
@@ -636,6 +685,10 @@ pub(crate) fn spawn_single_instance_ipc_server<F>(
         for stream in listener.incoming() {
             match stream {
                 Ok(mut stream) => {
+                    if !verify_peer_uid(&stream) {
+                        log::warn!("Rejected single-instance IPC connection from mismatched UID");
+                        continue;
+                    }
                     let timeout = Some(std::time::Duration::from_secs(2));
                     let _ = stream.set_read_timeout(timeout);
                     let _ = stream.set_write_timeout(timeout);
@@ -647,12 +700,16 @@ pub(crate) fn spawn_single_instance_ipc_server<F>(
                         match stream.read(&mut chunk) {
                             Ok(0) => break,
                             Ok(n) => {
-                                if buf.len() + n > MAX_IPC_LINE_BYTES {
-                                    too_large = true;
+                                if let Some(pos) = chunk[..n].iter().position(|&b| b == b'\n') {
+                                    if buf.len() + pos > MAX_IPC_LINE_BYTES {
+                                        too_large = true;
+                                    } else {
+                                        buf.extend_from_slice(&chunk[..pos]);
+                                    }
                                     break;
                                 }
-                                if let Some(pos) = chunk[..n].iter().position(|&b| b == b'\n') {
-                                    buf.extend_from_slice(&chunk[..pos]);
+                                if buf.len() + n > MAX_IPC_LINE_BYTES {
+                                    too_large = true;
                                     break;
                                 }
                                 buf.extend_from_slice(&chunk[..n]);
