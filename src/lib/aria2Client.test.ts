@@ -373,10 +373,10 @@ describe('Aria2Client', () => {
     ]);
   });
 
-  it('passes connectTimeout without signal to tauriFetch, enforces timeout via Promise.race without window.fetch fallback, and clears standard fetch timeout on completion', async () => {
+  it('passes connectTimeout and signal to tauriFetch, enforces timeout via Promise.race without window.fetch fallback, and clears standard fetch timeout on completion', async () => {
     vi.useFakeTimers();
     try {
-      // 1. Tauri fetch: receives connectTimeout: 8000 and NO signal (avoids plugin:http|fetch_cancel rid rejections)
+      // 1. Tauri fetch: receives connectTimeout: 8000 and an AbortSignal
       const tauriFetchMock = vi.fn().mockResolvedValueOnce({
         ok: true,
         json: async () => ({ id: 'pdm-1', jsonrpc: '2.0', result: [] }),
@@ -398,7 +398,8 @@ describe('Aria2Client', () => {
       expect(tauriFetchMock).toHaveBeenCalledTimes(1);
       const tauriInit = tauriFetchMock.mock.calls[0][1] as RequestInit & { connectTimeout?: number };
       expect(tauriInit.connectTimeout).toBe(8000);
-      expect(tauriInit.signal).toBeUndefined();
+      expect(tauriInit.signal).toBeInstanceOf(AbortSignal);
+      expect(tauriInit.signal?.aborted).toBe(false);
       expect(windowFetchMock).not.toHaveBeenCalled();
 
       // 2. Simulated slow tauriFetch rejects with TimeoutError without falling back to window.fetch
@@ -411,7 +412,8 @@ describe('Aria2Client', () => {
       await vi.advanceTimersByTimeAsync(2500);
       await slowExpectation;
       expect(tauriFetchMock.mock.calls[1][1].connectTimeout).toBe(2500);
-      expect(tauriFetchMock.mock.calls[1][1].signal).toBeUndefined();
+      expect(tauriFetchMock.mock.calls[1][1].signal).toBeInstanceOf(AbortSignal);
+      expect(tauriFetchMock.mock.calls[1][1].signal?.aborted).toBe(true);
       expect(windowFetchMock).not.toHaveBeenCalled();
 
       // 3. Direct TimeoutError / AbortError thrown by tauriFetch does not fall back to window.fetch
@@ -671,7 +673,8 @@ describe('Aria2Client', () => {
     expect(fallbackSnapshot.active).toEqual([{ gid: 'a2' }]);
     expect(fetchMock).toHaveBeenCalledTimes(5);
 
-    // Instance spy compatibility: delegates to Promise.all of spied methods instead of multicall
+    // Explicit DI toggle: delegates to Promise.all of individual methods instead of multicall
+    client.setUseMulticall(false);
     const multicallSpy = vi.spyOn(client, 'multicall');
     const tellActiveSpy = vi.spyOn(client, 'tellActive').mockResolvedValue([]);
     const tellWaitingSpy = vi.spyOn(client, 'tellWaiting').mockResolvedValue([]);
@@ -686,5 +689,6 @@ describe('Aria2Client', () => {
     expect(tellWaitingSpy).toHaveBeenCalledWith(0, 10, ['gid']);
     expect(tellStoppedSpy).toHaveBeenCalledWith(0, 20, ['gid']);
     expect(getGlobalStatSpy).toHaveBeenCalled();
+    client.setUseMulticall(true);
   });
 });

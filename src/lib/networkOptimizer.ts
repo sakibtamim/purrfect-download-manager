@@ -12,22 +12,25 @@ export interface SplitResult {
   minSplitSize: string;
 }
 
+/**
+ * Deterministic connection profile helper for aria2 split settings.
+ * Returns the user's clamped manual setting when `dynamicEnabled` is false,
+ * or the maximum throughput profile (32 splits, 16 per server, 1M min split) when enabled.
+ */
 export function calculateOptimalSplit(options: DynamicSplitOptions): SplitResult {
   const { userSetting = 16, dynamicEnabled = true } = options;
-  // If dynamic is disabled by user, honor their manual setting
   if (!dynamicEnabled) {
-    const fixed = Math.max(1, Math.min(32, userSetting));
+    const fixed = Math.max(1, Math.min(32, Math.round(userSetting)));
     return {
       split: fixed,
       maxConnectionPerServer: Math.min(fixed, 16),
-      minSplitSize: '1M'
+      minSplitSize: '1M',
     };
   }
 
-  // Standardize to max 32 connections for full line speed and BDIX cache saturation
   return {
     split: 32,
     maxConnectionPerServer: 16,
-    minSplitSize: '1M'
+    minSplitSize: '1M',
   };
 }

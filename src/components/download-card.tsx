@@ -9,7 +9,7 @@ import { Card, CardContent } from "@/components/ui/card";
 import { Progress } from "@/components/ui/progress";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Play, Pause, X, FolderOpen, File, RefreshCw, Trash2 } from "lucide-react";
+import { Play, Pause, X, FolderOpen, RefreshCw, Trash2, AlertCircle } from "lucide-react";
 import { cn, formatSpeed } from "@/lib/utils";
 import {
   copyTextToClipboard,
@@ -19,6 +19,8 @@ import {
   getDownloadByteMetrics,
   getDownloadFileName,
   getDownloadFilePath,
+  getFileIcon,
+  getStatusText,
   openDownloadFile,
   revealDownloadInFolder,
 } from "@/lib/downloadUiHelpers";
@@ -36,9 +38,10 @@ export function DownloadCard({ download }: { download: Aria2Download }) {
 
   const [isDeleteDialogOpen, setIsDeleteDialogOpen] = useState(false);
   const [isRedownloading, setIsRedownloading] = useState(false);
+  const [actionError, setActionError] = useState<string | null>(null);
   const isRedownloadingRef = useRef(false);
   const [contextMenuPos, setContextMenuPos] = useState<{ x: number; y: number } | null>(null);
-  const isMuxing = (download.status as string) === "muxing";
+  const isMuxing = download.status === "muxing";
 
   const handleCloseContextMenu = useCallback(() => {
     setContextMenuPos(null);
@@ -47,9 +50,12 @@ export function DownloadCard({ download }: { download: Aria2Download }) {
   const handleRedownload = useCallback(async () => {
     if (isRedownloadingRef.current) return;
     isRedownloadingRef.current = true;
+    setActionError(null);
     setIsRedownloading(true);
     try {
       await redownload(download.gid);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : "Failed to restart download.");
     } finally {
       isRedownloadingRef.current = false;
       setIsRedownloading(false);
@@ -57,10 +63,10 @@ export function DownloadCard({ download }: { download: Aria2Download }) {
   }, [download.gid, redownload]);
 
   const handleDelete = async (shouldDelete: boolean) => {
+    await deleteDownload(download.gid, shouldDelete);
     if (isSelected) {
       setSelectedDownload(null);
     }
-    await deleteDownload(download.gid, shouldDelete);
   };
 
   const { totalLength, completedLength } = getDownloadByteMetrics(download);
@@ -70,34 +76,12 @@ export function DownloadCard({ download }: { download: Aria2Download }) {
 
   const speed = parseInt(download.downloadSpeed, 10) || 0;
 
-  const getStatusText = () => {
-    if (download.fileMissing) {
-      return isPlayfulMode ? "Where did it go? 🐾 (Missing)" : "File Missing";
-    }
-    if (isPlayfulMode) {
-      switch (download.status) {
-        case "muxing": return "Merging your catch... 🎬";
-        case "active": return "Your cat is on the hunt 🐾";
-        case "paused": return "Cat is sleeping 💤";
-        case "complete": return "Caught it! 😻";
-        case "error": return "Oops, slipped away 😿";
-        case "removed": return "Lost interest 🐈";
-        case "waiting": return "Waiting to pounce 🐈‍⬛";
-        default: return "Observing...";
-      }
-    } else {
-      switch (download.status) {
-        case "muxing": return isMuxing && download.muxProgress !== undefined ? `Merging Audio & Video (${download.muxProgress}%)... 🎬` : "Merging Audio & Video... 🎬";
-        case "active": return "Downloading";
-        case "paused": return "Paused";
-        case "complete": return "Completed";
-        case "error": return "Failed";
-        case "removed": return "Cancelled";
-        case "waiting": return "Waiting";
-        default: return "Unknown";
-      }
-    }
-  };
+  const statusText = getStatusText(download.status, {
+    fileMissing: download.fileMissing,
+    isPlayfulMode,
+    variant: "card",
+    muxProgress: download.muxProgress,
+  });
 
   const etaLabel = download.status === "active"
     ? formatEta(totalLength - completedLength, speed, "left")
@@ -138,29 +122,32 @@ export function DownloadCard({ download }: { download: Aria2Download }) {
   const fileName = getDownloadFileName(download);
 
   return (
-    <Card 
-      role="button"
-      tabIndex={0}
+    <Card
+      role="group"
+      aria-label={`Download ${fileName}`}
+      data-selected={isSelected || undefined}
       onClick={() => setSelectedDownload(isSelected ? null : download.gid)}
       onContextMenu={(e) => {
         e.preventDefault();
         e.stopPropagation();
         setContextMenuPos({ x: e.clientX, y: e.clientY });
       }}
-      onKeyDown={(e) => {
-        if (e.key === 'Enter' || e.key === ' ') {
-          e.preventDefault();
-          setSelectedDownload(isSelected ? null : download.gid);
-        }
-      }}
       className={`bg-card border hover:border-primary/50 transition-all duration-200 overflow-hidden group border-l-[3px] ${getLeftBorderColor()} cursor-pointer ${isSelected ? 'border-primary ring-1 ring-primary' : 'border-border'}`}
     >
       <CardContent className="p-3">
         <div className="flex flex-col gap-2.5">
           <div className="flex justify-between items-start gap-3">
-            <div className="flex items-start gap-2.5 overflow-hidden">
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                setSelectedDownload(isSelected ? null : download.gid);
+              }}
+              aria-pressed={isSelected}
+              className="flex items-start gap-2.5 overflow-hidden text-left min-w-0 flex-1 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-primary rounded-sm"
+            >
               <div className="p-1.5 bg-muted rounded-md mt-0.5 shrink-0">
-                <File className="h-4 w-4 text-muted-foreground" />
+                {getFileIcon(fileName, "h-4 w-4")}
               </div>
               <div className="min-w-0">
                 <h3 className="text-sm font-medium text-foreground truncate" title={fileName}>
@@ -168,7 +155,7 @@ export function DownloadCard({ download }: { download: Aria2Download }) {
                 </h3>
                 <div className="flex items-center gap-2 mt-0.5">
                   <Badge variant="outline" className={`text-[10px] px-1.5 py-0 ${getStatusColor()} ${isPlayfulMode && download.status === "paused" ? "animate-breathe" : ""}`}>
-                    {getStatusText()}
+                    {statusText}
                   </Badge>
                   <span className="text-[11px] text-muted-foreground">
                     {formatBytes(completedLength)} / {formatBytes(totalLength)}
@@ -183,9 +170,9 @@ export function DownloadCard({ download }: { download: Aria2Download }) {
                   )}
                 </div>
               </div>
-            </div>
-            
-            <div className="flex items-center gap-0.5 shrink-0 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 focus-within:opacity-100 transition-opacity duration-200">
+            </button>
+
+            <div className="flex items-center gap-0.5 shrink-0 opacity-100 sm:opacity-0 sm:group-hover:opacity-100 sm:group-focus-within:opacity-100 focus-within:opacity-100 transition-opacity duration-200">
               {download.status === "active" && (
                 <Button disabled={isMuxing} variant="ghost" size="icon-xs" className="h-7 w-7 text-muted-foreground hover:text-amber-500 dark:hover:text-amber-400 hover:bg-amber-500/10" title="Pause" aria-label="Pause download" onClick={(e) => { e.stopPropagation(); if (isMuxing) return; pauseDownload(download.gid); }}>
                   <Pause className="h-3.5 w-3.5" />
@@ -264,6 +251,13 @@ export function DownloadCard({ download }: { download: Aria2Download }) {
               </Button>
             </div>
           </div>
+
+          {actionError && (
+            <p role="alert" className="text-xs text-destructive flex items-center gap-1.5">
+              <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+              <span>{actionError}</span>
+            </p>
+          )}
 
           {(download.status === "active" || download.status === "paused" || download.status === "waiting" || download.status === "muxing") && (
             <div className="space-y-1.5">

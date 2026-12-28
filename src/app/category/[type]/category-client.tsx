@@ -10,7 +10,8 @@ import { useMemo } from "react";
 
 export function CategoryClient() {
   const params = useParams();
-  const type = params.type as string;
+  const rawType = params?.type;
+  const type = typeof rawType === "string" ? rawType : Array.isArray(rawType) ? rawType[0] || "all" : "all";
 
   const active = useActiveDownloads();
   const completed = useCompletedDownloads();
@@ -22,14 +23,16 @@ export function CategoryClient() {
   );
 
   const filteredDownloads = useMemo(() => {
+    const normalized = type.toLowerCase();
     return allDownloads.filter((d) => {
+      if (normalized === "all") return true;
       const filePath = d.files?.[0]?.path || "";
       const category = getFileCategory(filePath);
-      return category === type.toLowerCase();
+      return category === normalized;
     });
   }, [allDownloads, type]);
 
-  const categoryName = type.charAt(0).toUpperCase() + type.slice(1);
+  const categoryName = type ? type.charAt(0).toUpperCase() + type.slice(1) : "All";
 
   return (
     <DownloadListView

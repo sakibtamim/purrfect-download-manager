@@ -96,7 +96,7 @@ export function getDownloadContextMenuActions(
   options?: { isPlayfulMode?: boolean }
 ) {
   const isPlayful = options?.isPlayfulMode ?? false;
-  const isMuxing = (download.status as string) === "muxing";
+  const isMuxing = download.status === "muxing";
   const filePath = download.files?.[0]?.path || undefined;
   const rawUrl = download.files?.[0]?.uris?.[0]?.uri;
   const downloadUrl = rawUrl && rawUrl !== "Unknown URL" ? rawUrl : undefined;

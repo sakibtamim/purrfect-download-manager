@@ -1,5 +1,5 @@
 ---
-trigger: always_on
+trigger: manual
 ---
 
 # Issue Execution Protocol
@@ -22,15 +22,18 @@ gh issue view <ISSUE_NUMBER> --comments
 - Map issue scope to concrete files first.
 - Keep changes focused; avoid unrelated refactors.
 - Reuse existing architecture patterns in:
-  - `src/components/providers/`
+  - `src/lib/`
   - `src/store/`
-  - `src/types/`
+  - `src/components/`
+  - `src-tauri/src/`
+  - `extension/`
 
 ## 3. Validation Rules
 
-- Always run `pnpm lint`.
-- Run the available test command for domain logic, calculations, auth/settings, or utilities.
-- For deploy-sensitive work, run `pnpm build` or `pnpm predeploy:check`.
+- Always run `pnpm lint` and `pnpm typecheck`.
+- Run `pnpm test` for domain logic, calculations, download/settings state, or utilities.
+- Run `cargo test --manifest-path src-tauri/Cargo.toml` and `cargo clippy --manifest-path src-tauri/Cargo.toml` for Rust changes.
+- For build- or release-sensitive work, run `pnpm build` (and `pnpm package:extension` for extension changes).
 
 ## 4. Completion Criteria
 
@@ -38,4 +41,4 @@ Before marking done, ensure:
 
 - Acceptance criteria are explicitly satisfied.
 - Any skipped/deferred item is documented with reason and follow-up path.
-- Relevant docs are updated when behavior changes (`README.md`, `DEPLOYMENT.md`, dashboard docs).
+- Relevant docs are updated when behavior changes (`README.md`, `ROADMAP.md`, `docs/taxonomy/project-ledger.md`, `.github/SECURITY.md`).

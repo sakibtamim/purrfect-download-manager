@@ -40,8 +40,12 @@ describe('getFileCategory', () => {
     expect(getFileCategory('files.zip')).toBe('archives');
   });
 
-  it('falls back to other for unknown extensions', () => {
+  it('falls back to other for unknown or extensionless filenames', () => {
     expect(getFileCategory('unknown.xyz')).toBe('other');
+    expect(getFileCategory('mp4')).toBe('other');
+    expect(getFileCategory('/downloads/pdf')).toBe('other');
+    expect(getFileCategory('.gitignore')).toBe('other');
+    expect(getFileCategory('README')).toBe('other');
   });
 });
 
@@ -82,8 +86,12 @@ describe('formatChecksum', () => {
     expect(formatChecksum(valid)).toBe('sha-256=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855');
   });
 
-  it('returns undefined for invalid checksum object', () => {
+  it('returns undefined for invalid checksum object or invalid legacy string', () => {
     expect(formatChecksum(undefined)).toBeUndefined();
+    expect(formatChecksum('not-a-valid-hex-digest')).toBeUndefined();
+    expect(formatChecksum('sha256=zzzz')).toBeUndefined();
+    expect(formatChecksum('unknown=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855')).toBeUndefined();
+    expect(formatChecksum('d41d8cd98f00b204e9800998ecf8427e')).toBe('md5=d41d8cd98f00b204e9800998ecf8427e');
   });
 });
 
@@ -259,6 +267,8 @@ describe('isSafeHttpUrl', () => {
     expect(isSafeHttpUrl('file:///etc/passwd')).toBe(false);
     expect(isSafeHttpUrl('ftp://example.com/file.zip')).toBe(false);
     expect(isSafeHttpUrl('http_evil://example.com')).toBe(false);
+    expect(isSafeHttpUrl('https://user:pass@example.com/file.zip')).toBe(false);
+    expect(isSafeHttpUrl('https://example.com/a\r\nb')).toBe(false);
     expect(isSafeHttpUrl('')).toBe(false);
   });
 });

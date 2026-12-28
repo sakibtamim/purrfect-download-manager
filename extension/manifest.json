@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "Purrfect Download Manager",
   "version": "0.1.2",
-  "description": "Intercepts downloads and sends them to PDM.",
+  "description": "Intercepts downloads and sends them to your local Purrfect Download Manager app using a pairing token.",
   "icons": {
     "16": "icons/icon16.png",
     "48": "icons/icon48.png",
@@ -17,8 +17,7 @@
   ],
   "host_permissions": [
     "<all_urls>",
-    "http://127.0.0.1/*",
-    "http://localhost/*"
+    "http://127.0.0.1/*"
   ],
   "browser_specific_settings": {
     "gecko": {

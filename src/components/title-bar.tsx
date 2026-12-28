@@ -3,36 +3,50 @@
 import { useEffect, useState, useRef } from "react";
 import Image from "next/image";
 import { Minus, Plus, Copy, X } from "lucide-react";
+import { isTauri } from "@/lib/platform";
 
 export function TitleBar() {
   const [isMaximized, setIsMaximized] = useState(false);
   const isTogglingRef = useRef(false);
+  const toggleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
+    let isMounted = true;
     let unlisten: (() => void) | undefined;
 
     const setupWindow = async () => {
       try {
-        if (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
+        if (isTauri()) {
           const { getCurrentWindow } = await import("@tauri-apps/api/window");
           const appWindow = getCurrentWindow();
 
-          setIsMaximized(await appWindow.isMaximized());
+          const maximized = await appWindow.isMaximized();
+          if (isMounted) setIsMaximized(maximized);
 
-          unlisten = await appWindow.onResized(async () => {
-            setIsMaximized(await appWindow.isMaximized());
+          const unlistenFn = await appWindow.onResized(async () => {
+            const nextMaximized = await appWindow.isMaximized();
+            if (isMounted) setIsMaximized(nextMaximized);
           });
+          if (isMounted) {
+            unlisten = unlistenFn;
+          } else {
+            unlistenFn();
+          }
         }
       } catch (err) {
         console.warn("Tauri window APIs not available:", err);
       }
     };
 
-    setupWindow();
+    void setupWindow();
 
     return () => {
+      isMounted = false;
       if (unlisten) {
         unlisten();
+      }
+      if (toggleTimerRef.current) {
+        clearTimeout(toggleTimerRef.current);
       }
     };
   }, []);
@@ -57,8 +71,12 @@ export function TitleBar() {
     } catch (err) {
       console.warn("Toggle maximize error:", err);
     } finally {
-      setTimeout(() => {
+      if (toggleTimerRef.current) {
+        clearTimeout(toggleTimerRef.current);
+      }
+      toggleTimerRef.current = setTimeout(() => {
         isTogglingRef.current = false;
+        toggleTimerRef.current = null;
       }, 350);
     }
   };

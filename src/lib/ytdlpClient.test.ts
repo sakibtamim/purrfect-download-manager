@@ -367,6 +367,51 @@ describe('ytdlpClient.downloadMediaStream', () => {
     expect(f137?.httpHeaders).toEqual({ 'User-Agent': 'yt-dlp-format-ua', Accept: '*/*' });
     expect(f22?.httpHeaders).toEqual({ 'User-Agent': 'yt-dlp-top-ua' });
   });
+
+  it('sanitizes unsafe thumbnail URLs, avoids 1920xundefined, and sorts labeled resolutions accurately', async () => {
+    vi.mocked(invoke).mockResolvedValue(
+      JSON.stringify({
+        title: 'Resolution Test',
+        thumbnail: 'javascript:alert(1)',
+        formats: [
+          {
+            format_id: 'f-720-note',
+            format_note: '2024 HDR 720p',
+            vcodec: 'avc1',
+            acodec: 'mp4a',
+            protocol: 'https',
+            url: 'https://video.example.com/720.mp4',
+            filesize: 100,
+          },
+          {
+            format_id: 'f-4k-note',
+            format_note: '4K',
+            vcodec: 'avc1',
+            acodec: 'mp4a',
+            protocol: 'https',
+            url: 'https://video.example.com/4k.mp4',
+            filesize: 500,
+          },
+          {
+            format_id: 'f-width-only',
+            width: 1920,
+            vcodec: 'avc1',
+            acodec: 'mp4a',
+            protocol: 'https',
+            url: 'https://video.example.com/1080.mp4',
+            filesize: 300,
+          },
+        ],
+      })
+    );
+
+    const info = await ytdlpClient.extractVideoInfo('https://www.youtube.com/watch?v=res-test');
+    expect(info.thumbnail).toBe('');
+    expect(info.formats.some((f) => f.resolution.includes('undefined'))).toBe(false);
+    expect(info.formats[0].format_id).toBe('f-4k-note');
+    expect(info.formats[1].format_id).toBe('f-width-only');
+    expect(info.formats[2].format_id).toBe('f-720-note');
+  });
 });
 
 describe('multi-language audio track discovery & grouping', () => {

@@ -8,7 +8,7 @@ import { DeleteDownloadDialog } from "@/components/delete-download-dialog";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Progress } from "@/components/ui/progress";
-import { Play, Pause, X, FolderOpen, File, RefreshCw, Trash2, Film, Music, Archive, Code, FileText, Image as ImageIcon } from "lucide-react";
+import { Play, Pause, X, FolderOpen, RefreshCw, Trash2, AlertCircle } from "lucide-react";
 import { formatSpeed, cn } from "@/lib/utils";
 import {
   copyTextToClipboard,
@@ -18,6 +18,8 @@ import {
   getDownloadByteMetrics,
   getDownloadFileName,
   getDownloadFilePath,
+  getFileIcon,
+  getStatusText,
   openDownloadFile,
   revealDownloadInFolder,
 } from "@/lib/downloadUiHelpers";
@@ -39,6 +41,7 @@ export function DownloadTable({ downloads }: DownloadTableProps) {
 
   const [deleteTargetGid, setDeleteTargetGid] = useState<string | null>(null);
   const [pendingRedownloads, setPendingRedownloads] = useState<Record<string, boolean>>({});
+  const [actionError, setActionError] = useState<string | null>(null);
   const pendingRedownloadSetRef = useRef<Set<string>>(new Set());
   const [contextMenu, setContextMenu] = useState<{
     gid: string;
@@ -60,9 +63,12 @@ export function DownloadTable({ downloads }: DownloadTableProps) {
     async (gid: string) => {
       if (pendingRedownloadSetRef.current.has(gid)) return;
       pendingRedownloadSetRef.current.add(gid);
+      setActionError(null);
       setPendingRedownloads((prev) => ({ ...prev, [gid]: true }));
       try {
         await redownload(gid);
+      } catch (err) {
+        setActionError(err instanceof Error ? err.message : "Failed to restart download.");
       } finally {
         pendingRedownloadSetRef.current.delete(gid);
         setPendingRedownloads((prev) => {
@@ -76,63 +82,13 @@ export function DownloadTable({ downloads }: DownloadTableProps) {
   );
 
   const handleDelete = async (shouldDeleteLocal: boolean) => {
-    if (deleteTargetGid) {
-      if (selectedDownloadId === deleteTargetGid) {
-        setSelectedDownload(null);
-      }
-      const targetGid = deleteTargetGid;
-      setDeleteTargetGid(null);
-      await deleteDownload(targetGid, shouldDeleteLocal);
+    if (!deleteTargetGid) return;
+    const targetGid = deleteTargetGid;
+    await deleteDownload(targetGid, shouldDeleteLocal);
+    if (selectedDownloadId === targetGid) {
+      setSelectedDownload(null);
     }
-  };
-
-  const getFileIcon = (fileName: string) => {
-    const ext = fileName.split(".").pop()?.toLowerCase();
-    switch (ext) {
-      case "mp4": case "mkv": case "avi": case "webm": case "mov":
-        return <Film className="h-3.5 w-3.5 text-blue-500 shrink-0" />;
-      case "mp3": case "flac": case "wav": case "ogg": case "m4a":
-        return <Music className="h-3.5 w-3.5 text-purple-500 shrink-0" />;
-      case "zip": case "rar": case "7z": case "tar": case "gz":
-        return <Archive className="h-3.5 w-3.5 text-amber-500 shrink-0" />;
-      case "jpg": case "jpeg": case "png": case "gif": case "webp": case "svg":
-        return <ImageIcon className="h-3.5 w-3.5 text-emerald-500 shrink-0" />;
-      case "js": case "ts": case "json": case "html": case "css": case "rs": case "py":
-        return <Code className="h-3.5 w-3.5 text-yellow-500 shrink-0" />;
-      case "pdf": case "doc": case "docx": case "txt": case "md":
-        return <FileText className="h-3.5 w-3.5 text-slate-400 shrink-0" />;
-      default:
-        return <File className="h-3.5 w-3.5 text-muted-foreground shrink-0" />;
-    }
-  };
-
-  const getStatusText = (status: string, fileMissing?: boolean) => {
-    if (fileMissing) {
-      return isPlayfulMode ? "Missing 🐾" : "File Missing";
-    }
-    if (isPlayfulMode) {
-      switch (status) {
-        case "muxing": return "Merging 🎬";
-        case "active": return "Hunting 🐾";
-        case "paused": return "Sleeping 💤";
-        case "complete": return "Caught! 😻";
-        case "error": return "Slipped 😿";
-        case "removed": return "Lost 🐈";
-        case "waiting": return "Waiting 🐈‍⬛";
-        default: return "Observing";
-      }
-    } else {
-      switch (status) {
-        case "muxing": return "Merging";
-        case "active": return "Downloading";
-        case "paused": return "Paused";
-        case "complete": return "Complete";
-        case "error": return "Failed";
-        case "removed": return "Cancelled";
-        case "waiting": return "Waiting";
-        default: return "Unknown";
-      }
-    }
+    setDeleteTargetGid(null);
   };
 
   const getStatusBadgeVariant = (status: string): "default" | "secondary" | "destructive" | "outline" => {
@@ -146,6 +102,22 @@ export function DownloadTable({ downloads }: DownloadTableProps) {
 
   return (
     <div className="w-full rounded-lg border border-border bg-card/60 overflow-hidden shadow-xs">
+      {actionError && (
+        <div role="alert" className="flex items-center justify-between gap-2 px-3 py-2 text-xs text-destructive bg-destructive/10 border-b border-destructive/20">
+          <span className="flex items-center gap-1.5 min-w-0 truncate">
+            <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+            {actionError}
+          </span>
+          <button
+            type="button"
+            onClick={() => setActionError(null)}
+            className="text-destructive/80 hover:text-destructive shrink-0"
+            aria-label="Dismiss error"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
       <table className="table-fixed w-full text-left text-xs">
         <thead className="bg-muted/40 text-muted-foreground border-b border-border font-medium select-none">
           <tr>
@@ -163,7 +135,7 @@ export function DownloadTable({ downloads }: DownloadTableProps) {
             const filePath = getDownloadFilePath(download);
             const fileName = getDownloadFileName(download);
             const { totalLength, completedLength } = getDownloadByteMetrics(download);
-            const isMuxing = (download.status as string) === "muxing";
+            const isMuxing = download.status === "muxing";
             const isRedownloading = Boolean(pendingRedownloads[download.gid]);
             const progress = isMuxing
               ? (download.muxProgress ?? 0)
@@ -259,7 +231,11 @@ export function DownloadTable({ downloads }: DownloadTableProps) {
                       !download.fileMissing && download.status === "complete" && "bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 border-emerald-500/20"
                     )}
                   >
-                    {getStatusText(download.status, download.fileMissing)}
+                    {getStatusText(download.status, {
+                      fileMissing: download.fileMissing,
+                      isPlayfulMode,
+                      variant: "compact",
+                    })}
                   </Badge>
                 </td>
 
@@ -384,14 +360,18 @@ export function DownloadTable({ downloads }: DownloadTableProps) {
         isRedownloading={Boolean(contextMenuDownload && pendingRedownloads[contextMenuDownload.gid])}
         onPause={(gid) => {
           const dl = uniqueDownloads.find((d) => d.gid === gid);
-          if (dl && (dl.status as string) !== "muxing") {
-            pauseDownload(gid);
+          if (dl && dl.status !== "muxing") {
+            void pauseDownload(gid).catch((err) =>
+              setActionError(err instanceof Error ? err.message : "Failed to pause download.")
+            );
           }
         }}
         onResume={(gid) => {
           const dl = uniqueDownloads.find((d) => d.gid === gid);
-          if (dl && (dl.status as string) !== "muxing") {
-            resumeDownload(gid);
+          if (dl && dl.status !== "muxing") {
+            void resumeDownload(gid).catch((err) =>
+              setActionError(err instanceof Error ? err.message : "Failed to resume download.")
+            );
           }
         }}
         onOpenFile={(path) => void openDownloadFile(path)}

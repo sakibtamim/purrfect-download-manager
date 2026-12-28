@@ -1,11 +1,11 @@
-import { StateCreator } from 'zustand';
-import { aria2Client, Aria2Download } from '@/lib/aria2Client';
+import type { StateCreator } from 'zustand';
+import { aria2Client, type Aria2Download } from '@/lib/aria2Client';
 import { isPermissionGranted, requestPermission, sendNotification } from '@tauri-apps/plugin-notification';
-import { Store, load } from '@tauri-apps/plugin-store';
+import { type Store, load } from '@tauri-apps/plugin-store';
 import { getCurrentWindow, UserAttentionType } from '@tauri-apps/api/window';
 import { invoke } from '@tauri-apps/api/core';
 import { join } from '@tauri-apps/api/path';
-import { fetch as tauriFetch } from '@tauri-apps/plugin-http';
+import { fetchPublicUrl, hasTauriIpc, isTauri, redactUrlForLog } from '@/lib/platform';
 import {
   formatChecksum,
   decodeFilename,
@@ -18,7 +18,7 @@ import {
 } from '@/lib/utils';
 import { calculateOptimalSplit } from '@/lib/networkOptimizer';
 import { toIso639_2 } from '@/lib/audioLanguages';
-import {
+import type {
   AudioDownloadInput,
   DownloadMetadata,
   DownloadState,
@@ -45,6 +45,21 @@ import {
   resolveAria2DownloadUrl,
   rebindStaleProxyUri,
 } from './rangeProxyHelpers';
+import {
+  stripSensitiveHeaders,
+  setActiveHeaders,
+  getActiveHeaders,
+  deleteActiveHeaders,
+  clearActiveHeaders,
+  getCachedFileExists,
+  recordFileExists,
+  invalidateFileExists,
+  parseSafeInt,
+} from './downloadMetaCache';
+
+const MAX_UNIQUE_FILENAME_ATTEMPTS = 10_000;
+const HEAD_REQUEST_TIMEOUT_MS = 8_000;
+const STARTUP_ENGINE_ERROR_RE = /port|collision|occupied|bind|spawn|sidecar|failed to start|failed to find available/i;
 
 export type { CachedMeta, MuxFfmpegAudioInput };
 export { getMuxAudioTracks, getMuxAudioGids, buildMuxFfmpegArgs, isGooglevideoUrl };
@@ -94,10 +109,7 @@ async function isCompanionAudioAlreadyFinished(
 
 export async function getMetaStore(): Promise<Store> {
   if (!metaStoreCache) {
-    const win = typeof window !== 'undefined'
-      ? (window as unknown as { __TAURI_INTERNALS__?: { invoke?: unknown } })
-      : undefined;
-    if (win && typeof win.__TAURI_INTERNALS__?.invoke === 'function') {
+    if (hasTauriIpc()) {
       metaStoreCache = await load('download-meta.json');
     } else {
       metaStoreCache = {
@@ -117,6 +129,8 @@ export function _resetMetaStoreForTesting() {
   mockMetaStore.clear();
   activeMuxLocks.clear();
   clearReboundProxyGids();
+  clearActiveHeaders();
+  invalidateFileExists();
   cancelledCompanionAudioGids.clear();
   isInitialFetch = false;
 }
@@ -165,6 +179,7 @@ export const createDownloadSlice: StateCreator<DownloadState, [], [], DownloadDa
   let rerunFetchDownloadsRequested = false;
   let fetchGeneration = 0;
   const reservedFilenames = new Set<string>();
+  const stagedQueue: StagedDownload[] = [];
 
   const bumpMutationGeneration = () => {
     fetchGeneration++;
@@ -191,7 +206,7 @@ export const createDownloadSlice: StateCreator<DownloadState, [], [], DownloadDa
       }
     }
 
-    if (!targetDir || typeof window === 'undefined' || !('__TAURI_INTERNALS__' in window)) {
+    if (!targetDir || !isTauri()) {
       return { uniqueName: name };
     }
 
@@ -210,7 +225,7 @@ export const createDownloadSlice: StateCreator<DownloadState, [], [], DownloadDa
     }
 
     try {
-      while (true) {
+      for (let attempt = 0; attempt < MAX_UNIQUE_FILENAME_ATTEMPTS; attempt++) {
         const key = makeReservationKey(targetDir, uniqueName);
         if (reservedFilenames.has(key)) {
           uniqueName = `${base} (${counter})${ext}`;
@@ -262,7 +277,7 @@ export const createDownloadSlice: StateCreator<DownloadState, [], [], DownloadDa
 
       if (isInitialFetch) {
         isInitialFetch = false;
-        if (typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window && active.length > 0) {
+        if (isTauri() && active.length > 0) {
           for (const dl of active) {
             try {
               await aria2Client.pause(dl.gid);
@@ -276,31 +291,70 @@ export const createDownloadSlice: StateCreator<DownloadState, [], [], DownloadDa
         }
       }
 
+      if (myGen !== fetchGeneration) {
+        return;
+      }
+
       const combinedActive = [...active, ...waiting];
       const completed = stopped.filter(d => d.status === 'complete');
       const failed = stopped.filter(d => d.status === 'error' || d.status === 'removed');
 
       const metaStore = await getMetaStore();
       const allDownloads = [...combinedActive, ...completed, ...failed];
+      const metaByGid = new Map<string, CachedMeta | null>();
+      const getCachedMeta = async (gid: string): Promise<CachedMeta | null> => {
+        if (metaByGid.has(gid)) {
+          return metaByGid.get(gid) ?? null;
+        }
+        const entry = await metaStore.get<CachedMeta>(gid);
+        const cloned = entry ? { ...entry } : null;
+        metaByGid.set(gid, cloned);
+        return cloned;
+      };
+      const setCachedMeta = async (gid: string, value: CachedMeta): Promise<void> => {
+        const snapshot = { ...value };
+        metaByGid.set(gid, snapshot);
+        if (myGen === fetchGeneration) {
+          await metaStore.set(gid, snapshot);
+        }
+      };
+
+      // Batch-read all known metadata for this poll cycle once.
+      await Promise.all(
+        allDownloads.map(async (dl) => {
+          if (!metaByGid.has(dl.gid)) {
+            const entry = await metaStore.get<CachedMeta>(dl.gid);
+            metaByGid.set(dl.gid, entry ? { ...entry } : null);
+          }
+        })
+      );
+
+      if (myGen !== fetchGeneration) {
+        return;
+      }
+
       let hasChanges = false;
       const fetchedMetadataUpdates: Record<string, DownloadMetadata> = {};
 
       for (const dl of allDownloads) {
+        if (myGen !== fetchGeneration) {
+          return;
+        }
         if (cancelledCompanionAudioGids.has(dl.gid)) {
           continue;
         }
-        const total = parseInt(dl.totalLength, 10);
-        const done = parseInt(dl.completedLength, 10);
+        const total = parseSafeInt(dl.totalLength);
+        const done = parseSafeInt(dl.completedLength);
 
-        let cached = await metaStore.get<CachedMeta>(dl.gid);
+        let cached = await getCachedMeta(dl.gid);
 
         if (!cached) {
           cached = { totalLength: dl.totalLength, completedLength: dl.completedLength, addedAt: Date.now() };
-          await metaStore.set(dl.gid, cached);
+          await setCachedMeta(dl.gid, cached);
           hasChanges = true;
         } else if (!cached.addedAt) {
-          cached.addedAt = Date.now();
-          await metaStore.set(dl.gid, cached);
+          cached = { ...cached, addedAt: Date.now() };
+          await setCachedMeta(dl.gid, cached);
           hasChanges = true;
         }
 
@@ -313,7 +367,7 @@ export const createDownloadSlice: StateCreator<DownloadState, [], [], DownloadDa
 
         dl.addedAt = cached.addedAt;
 
-        if (dl.status === 'paused' || dl.status === 'waiting') {
+        if ((dl.status === 'paused' || dl.status === 'waiting') && myGen === fetchGeneration) {
           await rebindStaleProxyUri(dl.gid, getMetaStore, dl, cached);
         }
 
@@ -330,16 +384,13 @@ export const createDownloadSlice: StateCreator<DownloadState, [], [], DownloadDa
 
           // HTML Trap Detection: Check if media or binary file is under 4KB (masquerading HTML error page)
           const filePathOrTitle = resolvedPath || resolvedTitle || '';
-          const totalBytes = parseInt(dl.totalLength || cached.totalLength || '0', 10);
+          const totalBytes = parseSafeInt(dl.totalLength || cached.totalLength);
           const isBinaryMedia = BINARY_MEDIA_EXTENSIONS.test(filePathOrTitle);
           const isHtmlTrap = isBinaryMedia && totalBytes > 0 && totalBytes < 4096;
 
           if (isHtmlTrap) {
             dl.fileCorrupt = true;
             dl.fileMissing = true;
-            cached.isCorrupted = true;
-            cached.fileCorrupt = true;
-            cached.fileMissing = true;
           }
 
           if (
@@ -349,6 +400,7 @@ export const createDownloadSlice: StateCreator<DownloadState, [], [], DownloadDa
             cached.title !== resolvedTitle ||
             cached.downloadUrl !== resolvedDownloadUrl ||
             cached.isCorrupted !== (isHtmlTrap || Boolean(cached.isCorrupted)) ||
+            (isHtmlTrap && (!cached.fileCorrupt || !cached.fileMissing)) ||
             (!cached.files && resolvedFiles) ||
             (resolvedFiles && cached.files && cached.files.length !== resolvedFiles.length)
           ) {
@@ -365,7 +417,7 @@ export const createDownloadSlice: StateCreator<DownloadState, [], [], DownloadDa
               fileCorrupt: isHtmlTrap || Boolean(cached.fileCorrupt),
               fileMissing: isHtmlTrap ? true : cached.fileMissing,
             };
-            await metaStore.set(dl.gid, cached);
+            await setCachedMeta(dl.gid, cached);
             hasChanges = true;
           }
         }
@@ -388,12 +440,16 @@ export const createDownloadSlice: StateCreator<DownloadState, [], [], DownloadDa
 
         if (total > 0 && (cached.totalLength !== dl.totalLength || (dl.status !== 'active' && cached.completedLength !== dl.completedLength))) {
           cached = { ...cached, totalLength: dl.totalLength, completedLength: dl.completedLength };
-          await metaStore.set(dl.gid, cached);
+          await setCachedMeta(dl.gid, cached);
           hasChanges = true;
         }
       }
-      if (hasChanges) {
+      if (hasChanges && myGen === fetchGeneration) {
         await metaStore.save();
+      }
+
+      if (myGen !== fetchGeneration) {
+        return;
       }
 
       const prevCompleted = get().completed || [];
@@ -403,13 +459,14 @@ export const createDownloadSlice: StateCreator<DownloadState, [], [], DownloadDa
       const newFailed = failed.filter(f => !prevFailed.find(p => p.gid === f.gid));
 
       const notify = async (title: string, body: string) => {
+        if (myGen !== fetchGeneration) return;
         try {
           let permissionGranted = await isPermissionGranted();
           if (!permissionGranted) {
             const permission = await requestPermission();
             permissionGranted = permission === 'granted';
           }
-          if (permissionGranted) {
+          if (permissionGranted && myGen === fetchGeneration) {
             sendNotification({ title, body });
           }
         } catch (e) {
@@ -427,8 +484,8 @@ export const createDownloadSlice: StateCreator<DownloadState, [], [], DownloadDa
           companionAudioGids.add(dl.gid);
           continue;
         }
-        const cached = await metaStore.get<CachedMeta>(dl.gid);
-        if (cached?.isCompanionAudio || cached?.companionVideoGid) { // agyis: no-mutant
+        const cached = await getCachedMeta(dl.gid);
+        if (cached?.isCompanionAudio || cached?.companionVideoGid) {
           companionAudioGids.add(dl.gid);
         }
         if (cached?.companionAudioTracks) {
@@ -448,7 +505,7 @@ export const createDownloadSlice: StateCreator<DownloadState, [], [], DownloadDa
           audioGid = cached.companionAudioTracks[0].gid;
           finalFilename = decodeFilename(cached.muxFinalFilename);
         } else if ((cached?.isCompanionAudio || cached?.companionVideoGid) && cached?.companionVideoGid) {
-          const vCached = await metaStore.get<CachedMeta>(cached.companionVideoGid);
+          const vCached = await getCachedMeta(cached.companionVideoGid);
           if (vCached?.companionAudioTracks && vCached.companionAudioTracks.length > 0 && (vCached.muxFinalFilename || cached.muxFinalFilename)) {
             videoGid = cached.companionVideoGid;
             audioTracks = vCached.companionAudioTracks;
@@ -471,7 +528,7 @@ export const createDownloadSlice: StateCreator<DownloadState, [], [], DownloadDa
           videoGid = dl.gid;
           audioGid = cached.companionAudioGid;
           finalFilename = decodeFilename(cached.muxFinalFilename);
-          const aCached = await metaStore.get<CachedMeta>(audioGid);
+          const aCached = await getCachedMeta(audioGid);
           if (aCached && (aCached.audioLanguage || aCached.audioLabel || aCached.isDefaultAudio !== undefined)) {
             audioTracks = [{
               gid: audioGid,
@@ -480,13 +537,13 @@ export const createDownloadSlice: StateCreator<DownloadState, [], [], DownloadDa
               isDefault: aCached.isDefaultAudio ?? true,
             }];
           }
-        } else if (cached?.companionGid && cached?.muxFinalFilename) { // agyis: no-mutant
-          const isAudio = Boolean( // agyis: no-mutant
-            cached.isCompanionAudio || // agyis: no-mutant
-            cached.companionVideoGid || // agyis: no-mutant
-            cached.downloadUrl?.includes('itag=140') || // agyis: no-mutant
-            dl.files?.[0]?.path?.includes('.audio.') || // agyis: no-mutant
-            cached.path?.includes('.audio.') // agyis: no-mutant
+        } else if (cached?.companionGid && cached?.muxFinalFilename) {
+          const isAudio = Boolean(
+            cached.isCompanionAudio ||
+            cached.companionVideoGid ||
+            cached.downloadUrl?.includes('itag=140') ||
+            dl.files?.[0]?.path?.includes('.audio.') ||
+            cached.path?.includes('.audio.')
           );
           if (!isAudio) {
             videoGid = dl.gid;
@@ -498,10 +555,10 @@ export const createDownloadSlice: StateCreator<DownloadState, [], [], DownloadDa
           finalFilename = decodeFilename(cached.muxFinalFilename);
         }
 
-        if (videoGid && audioGid && finalFilename) { // agyis: no-mutant
-          const alreadyTracked = currentPendingMuxes.some( // agyis: no-mutant
-            m => m.videoGid === videoGid || // agyis: no-mutant
-                 (m.videoGid === audioGid && m.audioGid === videoGid) // agyis: no-mutant
+        if (videoGid && audioGid && finalFilename) {
+          const alreadyTracked = currentPendingMuxes.some(
+            m => m.videoGid === videoGid ||
+                 (m.videoGid === audioGid && m.audioGid === videoGid)
           );
           if (!alreadyTracked) {
             const newMux: PendingMux = {
@@ -517,13 +574,13 @@ export const createDownloadSlice: StateCreator<DownloadState, [], [], DownloadDa
         }
       }
 
-      if (newlyDiscoveredMuxes.length > 0) {
+      if (newlyDiscoveredMuxes.length > 0 && myGen === fetchGeneration) {
         const verifiedNewMuxes: PendingMux[] = [];
         for (const m of newlyDiscoveredMuxes) {
           if (activeMuxLocks.has(m.videoGid)) continue;
-          const vCached = await metaStore.get<CachedMeta>(m.videoGid);
+          const vCached = await getCachedMeta(m.videoGid);
           const trackGids = getMuxAudioGids(m);
-          const aCachedList = await Promise.all(trackGids.map(g => metaStore.get<CachedMeta>(g)));
+          const aCachedList = await Promise.all(trackGids.map(g => getCachedMeta(g)));
           const hasCompanionMeta = Boolean(
             ((vCached?.companionAudioTracks?.length || vCached?.companionAudioGid || vCached?.companionGid) && vCached?.muxFinalFilename) ||
             aCachedList.some(aCached => (aCached?.companionVideoGid || aCached?.companionGid) && aCached?.muxFinalFilename)
@@ -565,24 +622,25 @@ export const createDownloadSlice: StateCreator<DownloadState, [], [], DownloadDa
         notify('Download Failed', 'A download has failed or encountered an error.');
       }
 
-      if (pendingMuxes.length > 0) {
+      if (pendingMuxes.length > 0 && myGen === fetchGeneration) {
         const resolveCompleted = async (gid: string): Promise<Aria2Download | undefined> => {
-          const direct = completed.find(c => c.gid === gid); // agyis: no-mutant
+          const direct = completed.find(c => c.gid === gid);
           if (direct) return direct;
-          const cached = await metaStore.get<CachedMeta>(gid); // agyis: no-mutant
-          const filePath = cached?.path || cached?.files?.[0]?.path; // agyis: no-mutant
-          const isDone = cached && ( // agyis: no-mutant
-            cached.status === 'complete' || // agyis: no-mutant
-            (Boolean(cached.totalLength) && cached.totalLength !== '0' && cached.totalLength === cached.completedLength) // agyis: no-mutant
-          ); // agyis: no-mutant
+          const cached = await getCachedMeta(gid);
+          const filePath = cached?.path || cached?.files?.[0]?.path;
+          const isDone = cached && (
+            cached.status === 'complete' ||
+            (Boolean(cached.totalLength) && cached.totalLength !== '0' && cached.totalLength === cached.completedLength)
+          );
           if (isDone && filePath) {
             let exists = true;
-            if (typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window) { // agyis: no-mutant
+            if (isTauri()) {
               try {
-                exists = await invoke<boolean>('check_downloaded_file_exists', { path: filePath }); // agyis: no-mutant
+                exists = await invoke<boolean>('check_downloaded_file_exists', { path: filePath });
+                recordFileExists(filePath, exists);
               } catch (err) {
                 console.warn(`Failed to verify downloaded file existence for ${filePath}:`, err);
-                exists = false; // agyis: no-mutant
+                exists = false;
               }
             }
             if (exists) {
@@ -709,7 +767,7 @@ export const createDownloadSlice: StateCreator<DownloadState, [], [], DownloadDa
                   const derivedFallbackName = decodeFilename((vPath.replace(/\.video\.[^.]+$/, '') + '.mp4').split(/[/\\]/).pop() || 'video.mp4');
                   const baseFinalFilename = mux.finalFilename ? decodeFilename(mux.finalFilename) : derivedFallbackName;
                   let resolvedFinalFilename = baseFinalFilename;
-                  if (typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window && targetDir) {
+                  if (isTauri() && targetDir) {
                     const resolved = await resolveUniqueFilename(baseFinalFilename, targetDir, true);
                     resolvedFinalFilename = resolved.uniqueName;
                     muxReservationKey = resolved.reservationKey;
@@ -717,6 +775,10 @@ export const createDownloadSlice: StateCreator<DownloadState, [], [], DownloadDa
                   const finalPath = targetDir
                     ? `${targetDir}/${resolvedFinalFilename}`
                     : (vPath.replace(/\.video\.[^.]+$/, '') + '.mp4');
+
+                  if (myGen !== fetchGeneration) {
+                    continue;
+                  }
 
                   mux.finalFilename = resolvedFinalFilename;
                   mux.status = 'muxing';
@@ -726,8 +788,8 @@ export const createDownloadSlice: StateCreator<DownloadState, [], [], DownloadDa
                     ),
                   }));
 
-                  const vTotal = parseInt(vComplete.totalLength || '0', 10);
-                  const aTotal = aCompletes.reduce((sum, a) => sum + parseInt(a.totalLength || '0', 10), 0);
+                  const vTotal = parseSafeInt(vComplete.totalLength);
+                  const aTotal = aCompletes.reduce((sum, a) => sum + parseSafeInt(a.totalLength), 0);
                   const totalBytesToMux = (vTotal + aTotal) || 1;
 
                   launchedMux = true;
@@ -797,12 +859,12 @@ export const createDownloadSlice: StateCreator<DownloadState, [], [], DownloadDa
           .map(aGid => allDownloads.find(d => d.gid === aGid))
           .filter((d): d is Aria2Download => Boolean(d));
 
-        const vTotal = parseInt(dl.totalLength || '0', 10);
-        const aTotal = companionAudioList.reduce((sum, d) => sum + parseInt(d.totalLength || '0', 10), 0);
-        const vDone = parseInt(dl.completedLength || '0', 10);
-        const aDone = companionAudioList.reduce((sum, d) => sum + parseInt(d.completedLength || '0', 10), 0);
-        const vSpeed = parseInt(dl.downloadSpeed || '0', 10);
-        const aSpeed = companionAudioList.reduce((sum, d) => sum + parseInt(d.downloadSpeed || '0', 10), 0);
+        const vTotal = parseSafeInt(dl.totalLength);
+        const aTotal = companionAudioList.reduce((sum, d) => sum + parseSafeInt(d.totalLength), 0);
+        const vDone = parseSafeInt(dl.completedLength);
+        const aDone = companionAudioList.reduce((sum, d) => sum + parseSafeInt(d.completedLength), 0);
+        const vSpeed = parseSafeInt(dl.downloadSpeed);
+        const aSpeed = companionAudioList.reduce((sum, d) => sum + parseSafeInt(d.downloadSpeed), 0);
 
         dl.totalLength = String(vTotal + aTotal);
         dl.completedLength = String(vDone + aDone);
@@ -810,8 +872,8 @@ export const createDownloadSlice: StateCreator<DownloadState, [], [], DownloadDa
 
         const hasConnData = dl.connections !== undefined || companionAudioList.some(d => d.connections !== undefined);
         if (hasConnData) {
-          const vConn = parseInt(dl.connections || '0', 10) || 0;
-          const aConn = companionAudioList.reduce((sum, d) => sum + (parseInt(d.connections || '0', 10) || 0), 0);
+          const vConn = parseSafeInt(dl.connections);
+          const aConn = companionAudioList.reduce((sum, d) => sum + parseSafeInt(d.connections), 0);
           dl.connections = String(vConn + aConn);
         }
 
@@ -839,9 +901,9 @@ export const createDownloadSlice: StateCreator<DownloadState, [], [], DownloadDa
       filteredFailed.forEach(processMuxedVideo);
 
       // Keep actively muxing video in active downloads so user sees progress
-      const activelyMuxing = filteredCompleted.filter(d => (d.status as string) === 'muxing');
+      const activelyMuxing = filteredCompleted.filter(d => d.status === 'muxing');
       if (activelyMuxing.length > 0) {
-        filteredCompleted = filteredCompleted.filter(d => (d.status as string) !== 'muxing');
+        filteredCompleted = filteredCompleted.filter(d => d.status !== 'muxing');
         for (const dl of activelyMuxing) {
           if (!filteredActive.some(a => a.gid === dl.gid)) {
             filteredActive.push(dl);
@@ -849,30 +911,35 @@ export const createDownloadSlice: StateCreator<DownloadState, [], [], DownloadDa
         }
       }
 
+      const isTauriEnv = isTauri();
+      const nowMs = Date.now();
+
       if (typeof metaStore.keys === 'function') {
         const allStoreKeys = await metaStore.keys();
         const liveGids = new Set(allDownloads.map(d => d.gid));
         const livePendingMuxes = get().pendingMuxes || [];
         const pendingMuxGids = new Set(livePendingMuxes.flatMap(m => [m.videoGid, ...getMuxAudioGids(m)]));
-        const isTauriEnv = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
         let storeMutated = false;
 
         for (const key of allStoreKeys) {
+          if (myGen !== fetchGeneration) {
+            return;
+          }
           if (!liveGids.has(key) && !audioGidSet.has(key) && !pendingMuxGids.has(key)) {
-            const cached = await metaStore.get<CachedMeta>(key);
+            const cached = await getCachedMeta(key);
             if (cached) {
               const safeTitle = cached.title ? decodeFilename(cached.title) : undefined;
               const isComplete = cached.status === 'complete' ||
                 (!cached.status && Boolean(cached.totalLength) && cached.totalLength !== '0' && cached.totalLength === cached.completedLength);
 
               if (isComplete) {
-                // Disk Reality Check: Verify candidate paths to ensure the file was not deleted from disk
+                // Disk Reality Check: Verify candidate paths with 30s TTL cache
                 let resolvedFilePath: string | null = null;
                 let resolvedDir = cached.dir;
                 let isFileMissing = false;
 
                 const checkPathOrTitle = cached.path || safeTitle || '';
-                const totalBytes = parseInt(cached.totalLength || '0', 10);
+                const totalBytes = parseSafeInt(cached.totalLength);
                 const isBinaryMedia = BINARY_MEDIA_EXTENSIONS.test(checkPathOrTitle);
                 const isHtmlTrap = isBinaryMedia && totalBytes > 0 && totalBytes < 4096;
                 const isCorrupted = isHtmlTrap || Boolean(cached.isCorrupted || cached.fileCorrupt);
@@ -880,10 +947,13 @@ export const createDownloadSlice: StateCreator<DownloadState, [], [], DownloadDa
                 if (isCorrupted) {
                   isFileMissing = true;
                   if (!cached.isCorrupted || !cached.fileMissing) {
-                    cached.isCorrupted = true;
-                    cached.fileCorrupt = true;
-                    cached.fileMissing = true;
-                    await metaStore.set(key, cached);
+                    const updated: CachedMeta = {
+                      ...cached,
+                      isCorrupted: true,
+                      fileCorrupt: true,
+                      fileMissing: true,
+                    };
+                    await setCachedMeta(key, updated);
                     storeMutated = true;
                   }
                 }
@@ -903,8 +973,19 @@ export const createDownloadSlice: StateCreator<DownloadState, [], [], DownloadDa
                   }
 
                   for (const candPath of candidatePaths) {
+                    const cachedExists = getCachedFileExists(candPath, nowMs);
+                    if (cachedExists !== null) {
+                      if (cachedExists) {
+                        resolvedFilePath = candPath;
+                        const lastSlash = Math.max(candPath.lastIndexOf('/'), candPath.lastIndexOf('\\'));
+                        resolvedDir = lastSlash !== -1 ? candPath.substring(0, lastSlash) : resolvedDir;
+                        break;
+                      }
+                      continue;
+                    }
                     try {
                       const exists = await invoke<boolean>('check_downloaded_file_exists', { path: candPath });
+                      recordFileExists(candPath, exists, nowMs);
                       if (exists) {
                         resolvedFilePath = candPath;
                         const lastSlash = Math.max(candPath.lastIndexOf('/'), candPath.lastIndexOf('\\'));
@@ -922,23 +1003,23 @@ export const createDownloadSlice: StateCreator<DownloadState, [], [], DownloadDa
                     isFileMissing = true;
                     resolvedFilePath = cached.path || (safeTitle ? `${(get().defaultDownloadDir || '').replace(/\\/g, '/').replace(/\/+$/, '')}/${safeTitle}` : '');
                     if (cached.fileMissing !== true) {
-                      cached.fileMissing = true;
-                      await metaStore.set(key, cached);
+                      await setCachedMeta(key, { ...cached, fileMissing: true });
                       storeMutated = true;
                     }
                   } else {
+                    const nextMeta: CachedMeta = { ...cached };
                     let shouldUpdate = false;
-                    if (cached.path !== resolvedFilePath || cached.dir !== resolvedDir) {
-                      cached.path = resolvedFilePath;
-                      cached.dir = resolvedDir;
+                    if (nextMeta.path !== resolvedFilePath || nextMeta.dir !== resolvedDir) {
+                      nextMeta.path = resolvedFilePath;
+                      nextMeta.dir = resolvedDir;
                       shouldUpdate = true;
                     }
-                    if (cached.fileMissing) {
-                      delete cached.fileMissing;
+                    if (nextMeta.fileMissing) {
+                      delete nextMeta.fileMissing;
                       shouldUpdate = true;
                     }
                     if (shouldUpdate) {
-                      await metaStore.set(key, cached);
+                      await setCachedMeta(key, nextMeta);
                       storeMutated = true;
                     }
                   }
@@ -1019,7 +1100,7 @@ export const createDownloadSlice: StateCreator<DownloadState, [], [], DownloadDa
           }
         }
 
-        if (storeMutated) {
+        if (storeMutated && myGen === fetchGeneration) {
           await metaStore.save();
         }
 
@@ -1027,15 +1108,26 @@ export const createDownloadSlice: StateCreator<DownloadState, [], [], DownloadDa
         filteredFailed.sort((a, b) => (b.addedAt || 0) - (a.addedAt || 0));
       }
 
-      // Live disk check for all completed downloads to catch deletions during active session
-      if (typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window) {
+      // Check completed downloads on disk only on transition to complete or after 30s TTL
+      if (isTauriEnv) {
+        const newlyCompletedGids = new Set(newCompleted.map(c => c.gid));
+        const liveMuxes = get().pendingMuxes || [];
         for (const dl of filteredCompleted) {
-          const isPendingMux = (get().pendingMuxes || []).some(m => m.videoGid === dl.gid); // agyis: no-mutant
-          if (!isPendingMux && !dl.fileCorrupt) { // agyis: no-mutant
+          if (myGen !== fetchGeneration) {
+            return;
+          }
+          const isPendingMux = liveMuxes.some(m => m.videoGid === dl.gid);
+          if (!isPendingMux && !dl.fileCorrupt) {
             const p = dl.files && dl.files[0] ? dl.files[0].path : null;
             if (p) {
+              const cachedExists = newlyCompletedGids.has(dl.gid) ? null : getCachedFileExists(p, nowMs);
+              if (cachedExists !== null) {
+                dl.fileMissing = !cachedExists;
+                continue;
+              }
               try {
                 const exists = await invoke<boolean>('check_downloaded_file_exists', { path: p });
+                recordFileExists(p, exists, nowMs);
                 dl.fileMissing = !exists;
               } catch (err) {
                 console.warn(`Failed to verify completed file existence for ${p}:`, err);
@@ -1127,7 +1219,13 @@ export const createDownloadSlice: StateCreator<DownloadState, [], [], DownloadDa
     } catch (error) {
       const err = error as Error;
       const priorError = get().engineError;
-      const errorMessage = priorError || err?.message || 'Failed to connect to aria2 engine';
+      const nextMessage = err?.message || 'Failed to connect to aria2 engine';
+      const keepPriorError = Boolean(
+        priorError &&
+        STARTUP_ENGINE_ERROR_RE.test(priorError) &&
+        !STARTUP_ENGINE_ERROR_RE.test(nextMessage)
+      );
+      const errorMessage = keepPriorError ? priorError! : nextMessage;
 
       set({
         engineStatus: 'error',
@@ -1156,10 +1254,15 @@ export const createDownloadSlice: StateCreator<DownloadState, [], [], DownloadDa
     },
 
     stageDownload: async (download) => {
+      if (get().stagedDownload) {
+        stagedQueue.push(download);
+        return;
+      }
+
       set({ stagedDownload: download });
 
       try {
-        if (typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window) {
+        if (isTauri()) {
           try {
             await invoke('raise_window');
           } catch {
@@ -1181,7 +1284,7 @@ export const createDownloadSlice: StateCreator<DownloadState, [], [], DownloadDa
       }
 
       try {
-        if (typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window) {
+        if (isTauri()) {
           let permissionGranted = await isPermissionGranted();
           if (!permissionGranted) {
             const permission = await requestPermission();
@@ -1200,9 +1303,13 @@ export const createDownloadSlice: StateCreator<DownloadState, [], [], DownloadDa
     },
 
     clearStagedDownload: async () => {
-      set({ stagedDownload: null });
+      const nextQueued = stagedQueue.shift() ?? null;
+      set({ stagedDownload: nextQueued });
+      if (nextQueued) {
+        return;
+      }
       try {
-        if (typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window) {
+        if (isTauri()) {
           const appWindow = getCurrentWindow();
           await appWindow.setAlwaysOnTop(false);
         }
@@ -1261,7 +1368,7 @@ export const createDownloadSlice: StateCreator<DownloadState, [], [], DownloadDa
       const safeSourceUrl = sourceUrl && isSafeHttpUrl(sourceUrl) ? sourceUrl.trim() : undefined;
 
       if (cleanUrl.includes('.m3u8') || cleanUrl.includes('/hls_playlist/')) {
-        console.warn('Attempted to download HLS manifest directly with aria2:', cleanUrl);
+        console.warn('Attempted to download HLS manifest directly with aria2:', redactUrlForLog(cleanUrl));
       }
 
       let resolvedFileSize = fileSize;
@@ -1334,7 +1441,7 @@ export const createDownloadSlice: StateCreator<DownloadState, [], [], DownloadDa
           let videoFilename = `${base}.video.${ext}`;
           let finalFilename = sanitizedFilename;
 
-          const isTauriEnv = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
+          const isTauriEnv = isTauri();
           if (isTauriEnv) {
             const vRes = await resolveUniqueFilename(videoFilename, targetDir, true);
             videoFilename = vRes.uniqueName;
@@ -1437,14 +1544,21 @@ export const createDownloadSlice: StateCreator<DownloadState, [], [], DownloadDa
             }]
           }));
 
-          if (safeSourceUrl || sanitizedFilename) { // agyis: no-mutant
+          if (safeSourceUrl || sanitizedFilename) {
             try {
               const metaStore = await getMetaStore();
               const now = Date.now();
+              const persistedHeaders = stripSensitiveHeaders(effectiveHeaders);
+              if (effectiveHeaders.length > 0) {
+                setActiveHeaders(videoGid, effectiveHeaders);
+                for (const aGid of audioGids) {
+                  setActiveHeaders(aGid, effectiveHeaders);
+                }
+              }
               await metaStore.set(videoGid, {
                 sourceUrl: safeSourceUrl,
                 downloadUrl: cleanUrl,
-                headers: effectiveHeaders,
+                headers: persistedHeaders,
                 title: sanitizedFilename,
                 ...(targetDir ? { dir: targetDir } : {}),
                 companionAudioGid: primaryAudioGid,
@@ -1454,13 +1568,13 @@ export const createDownloadSlice: StateCreator<DownloadState, [], [], DownloadDa
                 totalLength: '0',
                 completedLength: '0',
                 addedAt: now
-              }); // agyis: no-mutant
+              });
               for (let idx = 0; idx < audioGids.length; idx++) {
                 const trackMeta = audioTracksMeta[idx];
                 await metaStore.set(audioGids[idx], {
                   sourceUrl: safeSourceUrl,
                   downloadUrl: normalizedAudioInputs[idx].url.trim(),
-                  headers: effectiveHeaders,
+                  headers: persistedHeaders,
                   title: sanitizedFilename,
                   ...(targetDir ? { dir: targetDir } : {}),
                   companionVideoGid: videoGid,
@@ -1473,7 +1587,7 @@ export const createDownloadSlice: StateCreator<DownloadState, [], [], DownloadDa
                   totalLength: '0',
                   completedLength: '0',
                   addedAt: now
-                }); // agyis: no-mutant
+                });
               }
               await metaStore.save();
             } catch (e) {
@@ -1483,38 +1597,49 @@ export const createDownloadSlice: StateCreator<DownloadState, [], [], DownloadDa
         } else {
           let finalFilename = sanitizedFilename;
 
-          if (!finalFilename && typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window) {
+          if (!finalFilename && isTauri()) {
             if (isPublicHttpUrl(cleanUrl)) {
+              const headController = typeof AbortController !== 'undefined' ? new AbortController() : undefined;
+              const headTimeout = setTimeout(() => headController?.abort(), HEAD_REQUEST_TIMEOUT_MS);
               try {
-                const res = await tauriFetch(cleanUrl, { method: 'HEAD' });
-                const cl = res.headers.get('content-length');
-                if (cl && !resolvedFileSize) {
-                  const parsed = parseInt(cl, 10);
-                  if (!isNaN(parsed) && parsed > 0) {
-                    resolvedFileSize = parsed;
-                    const recomputed = calculateOptimalSplit({
-                      fileSize: resolvedFileSize,
-                      url: cleanUrl,
-                      sourceUrl: safeSourceUrl,
-                      userSetting: get().splitConnections,
-                      dynamicEnabled: get().dynamicConnections
-                    });
-                    options['split'] = String(recomputed.split);
-                    options['max-connection-per-server'] = String(recomputed.maxConnectionPerServer);
-                    options['min-split-size'] = recomputed.minSplitSize;
+                const res = await fetchPublicUrl({
+                  url: cleanUrl,
+                  method: 'HEAD',
+                  signal: headController?.signal,
+                });
+                if (res.ok) {
+                  const cl = res.headers['content-length'];
+                  if (cl && !resolvedFileSize) {
+                    const parsed = parseSafeInt(cl);
+                    if (parsed > 0) {
+                      resolvedFileSize = parsed;
+                      const recomputed = calculateOptimalSplit({
+                        fileSize: resolvedFileSize,
+                        url: cleanUrl,
+                        sourceUrl: safeSourceUrl,
+                        userSetting: get().splitConnections,
+                        dynamicEnabled: get().dynamicConnections
+                      });
+                      options['split'] = String(recomputed.split);
+                      options['max-connection-per-server'] = String(recomputed.maxConnectionPerServer);
+                      options['min-split-size'] = recomputed.minSplitSize;
+                    }
                   }
-                }
-                const dispHeader = res.headers.get('content-disposition');
-                if (dispHeader) {
-                  const parsed = parseContentDispositionFilename(dispHeader);
-                  if (parsed) {
-                    finalFilename = parsed;
+                  const dispHeader = res.headers['content-disposition'];
+                  if (dispHeader) {
+                    const parsed = parseContentDispositionFilename(dispHeader);
+                    if (parsed) {
+                      finalFilename = parsed;
+                    }
                   }
-                }
-                if (!finalFilename) {
-                  const pathname = new URL(res.url || cleanUrl).pathname;
-                  const extracted = pathname.split('/').pop();
-                  finalFilename = extracted ? decodeFilename(extracted) : undefined;
+                  if (!finalFilename) {
+                    const pathname = new URL(res.finalUrl || cleanUrl).pathname;
+                    const extracted = pathname.split('/').pop();
+                    finalFilename = extracted ? decodeFilename(extracted) : undefined;
+                  }
+                } else {
+                  const fallback = new URL(cleanUrl).pathname.split('/').pop();
+                  finalFilename = fallback ? decodeFilename(fallback) : undefined;
                 }
               } catch (e) {
                 console.warn('Failed to fetch HEAD for filename', e);
@@ -1524,6 +1649,8 @@ export const createDownloadSlice: StateCreator<DownloadState, [], [], DownloadDa
                 } catch (err) {
                   console.warn('Failed to parse fallback URL for filename', err);
                 }
+              } finally {
+                clearTimeout(headTimeout);
               }
             } else {
               try {
@@ -1536,7 +1663,7 @@ export const createDownloadSlice: StateCreator<DownloadState, [], [], DownloadDa
           }
 
           if (finalFilename) {
-            if (typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window) {
+            if (isTauri()) {
               const sRes = await resolveUniqueFilename(finalFilename, targetDir, true);
               finalFilename = sRes.uniqueName;
               if (sRes.reservationKey) localReservationKeys.push(sRes.reservationKey);
@@ -1545,6 +1672,10 @@ export const createDownloadSlice: StateCreator<DownloadState, [], [], DownloadDa
           }
           const proxiedUrl = await resolveAria2DownloadUrl(cleanUrl, effectiveHeaders);
           const gid = await aria2Client.addUri([proxiedUrl], options);
+
+          if (effectiveHeaders.length > 0) {
+            setActiveHeaders(gid, effectiveHeaders);
+          }
 
           const safeSingleDownloadUrl = cleanUrl && !LOOPBACK_RANGE_PROXY_RE.test(cleanUrl) ? cleanUrl : undefined;
           if (safeSourceUrl || finalFilename || isGooglevideoUrl(cleanUrl) || targetDir) {
@@ -1564,7 +1695,7 @@ export const createDownloadSlice: StateCreator<DownloadState, [], [], DownloadDa
               await metaStore.set(gid, {
                 sourceUrl: safeSourceUrl,
                 downloadUrl: cleanUrl,
-                headers: effectiveHeaders,
+                headers: stripSensitiveHeaders(effectiveHeaders),
                 title: sanitizedFilename || finalFilename,
                 ...(targetDir ? { dir: targetDir } : {}),
                 totalLength: resolvedFileSize ? String(resolvedFileSize) : '0',
@@ -1944,18 +2075,26 @@ export const createDownloadSlice: StateCreator<DownloadState, [], [], DownloadDa
         }
 
         // 5. Delete all candidate files, folders, and .aria2 control files
-        for (const filePath of Array.from(pathsToDelete)) {
-          try {
-            await invoke('delete_downloaded_file', { path: filePath, customDir: taskDir });
-          } catch (e) {
-            console.error('Failed to delete local file:', filePath, e);
-          }
-          try {
-            await invoke('delete_downloaded_file', { path: `${filePath}.aria2`, customDir: taskDir });
-          } catch (e) {
-            console.warn('Failed to delete .aria2 control file:', `${filePath}.aria2`, e);
+        if (isTauri()) {
+          for (const filePath of Array.from(pathsToDelete)) {
+            invalidateFileExists(filePath);
+            try {
+              await invoke('delete_downloaded_file', { path: filePath, customDir: taskDir });
+            } catch (e) {
+              console.error('Failed to delete local file:', filePath, e);
+            }
+            try {
+              await invoke('delete_downloaded_file', { path: `${filePath}.aria2`, customDir: taskDir });
+            } catch (e) {
+              console.warn('Failed to delete .aria2 control file:', `${filePath}.aria2`, e);
+            }
           }
         }
+      }
+
+      deleteActiveHeaders(gid);
+      for (const cGid of companionGids) {
+        deleteActiveHeaders(cGid);
       }
 
       const nextMeta = { ...get().downloadMetadata };
@@ -2012,41 +2151,60 @@ export const createDownloadSlice: StateCreator<DownloadState, [], [], DownloadDa
       const pendingMuxes = get().pendingMuxes || [];
       const pendingMuxGids = new Set(pendingMuxes.flatMap(m => [m.videoGid, ...getMuxAudioGids(m)]));
 
-      // Identify completed downloads that are not currently part of an active mux merge
-      const gidsToDelete = new Set<string>();
+      // Identify completed downloads that are not currently part of an active mux merge.
+      // Remove ONLY completed GIDs via removeDownloadResult so failed/removed diagnostics stay intact.
+      const completedGidsToRemove = new Set<string>();
       for (const d of completedList) {
-        if (!pendingMuxGids.has(d.gid)) {
-          gidsToDelete.add(d.gid);
+        if (d.status === 'complete' && !pendingMuxGids.has(d.gid)) {
+          completedGidsToRemove.add(d.gid);
         }
       }
 
-      await aria2Client.purgeDownloadResult();
+      for (const gid of completedGidsToRemove) {
+        try {
+          await aria2Client.removeDownloadResult(gid);
+        } catch (err) {
+          if (!isBenignAria2TransitionError(err)) {
+            console.warn(`Failed to remove completed aria2 result ${gid}:`, err);
+          }
+        }
+      }
+
+      const gidsToDelete = new Set<string>(completedGidsToRemove);
 
       try {
         const metaStore = await getMetaStore();
 
         if (typeof metaStore.keys === 'function') {
           const allKeys = await metaStore.keys();
-          const activeOrWaitingGids = new Set([
+          const protectedGids = new Set([
             ...(get().active || []).map(d => d.gid),
             ...(get().failed || []).map(d => d.gid),
             ...pendingMuxGids,
           ]);
           for (const key of allKeys) {
-            if (!activeOrWaitingGids.has(key)) {
+            if (!protectedGids.has(key)) {
+              const cached = await metaStore.get<CachedMeta>(key);
+              if (cached?.status === 'error' || cached?.status === 'removed') {
+                continue;
+              }
               gidsToDelete.add(key);
             }
           }
         }
 
-        // Explicitly protect any GIDs associated with in-flight pending muxes
+        // Explicitly protect any GIDs associated with in-flight pending muxes and failed items
         for (const gid of pendingMuxGids) {
           gidsToDelete.delete(gid);
+        }
+        for (const f of get().failed || []) {
+          gidsToDelete.delete(f.gid);
         }
 
         if (gidsToDelete.size > 0) {
           for (const gid of gidsToDelete) {
             pruneReboundProxyGid(gid);
+            deleteActiveHeaders(gid);
             await metaStore.delete(gid);
           }
           await metaStore.save();
@@ -2092,14 +2250,14 @@ export const createDownloadSlice: StateCreator<DownloadState, [], [], DownloadDa
       const rawFileName = meta?.title || cached?.title || (lastSlash !== -1 ? rawPath.substring(lastSlash + 1) : rawPath);
       const fileName = rawFileName ? decodeFilename(rawFileName) : undefined;
       const dir = dl.dir || cached?.dir || state.defaultDownloadDir || undefined;
-      const sanitizedHeaders = sanitizeHeaderLines(cached?.headers || []);
+      const sanitizedHeaders = sanitizeHeaderLines(getActiveHeaders(gid) ?? cached?.headers ?? []);
 
       if (!sourceUrl && !cachedDownloadUrl && !nonProxyDlUri && !nonProxyCachedUri) {
         console.warn('Cannot redownload: source URL not found for gid', gid);
         return;
       }
 
-      // If it is a YouTube / stream URL, stage it or re-extract
+      // If it is a YouTube / stream URL, stage it and defer deletion until user confirms
       if (sourceUrl && isYouTubePageUrl(sourceUrl)) {
         try {
           const { ytdlpClient } = await import('@/lib/ytdlpClient');
@@ -2111,8 +2269,8 @@ export const createDownloadSlice: StateCreator<DownloadState, [], [], DownloadDa
               headers: sanitizedHeaders,
               filename: fileName || decodeFilename(info.title),
               mediaFormats: info.formats,
+              replaceGid: gid,
             });
-            await state.deleteDownload(gid, false);
             return;
           }
         } catch (e) {

@@ -111,6 +111,17 @@ function normalizeRepoUrl(rawUrl, serverUrl = 'https://github.com') {
   return null;
 }
 
+function validateGitRef(ref, label = 'git ref') {
+  if (typeof ref !== 'string') {
+    throw new Error(`Invalid ${label}: expected string.`);
+  }
+  const trimmed = ref.trim();
+  if (!trimmed || trimmed.startsWith('-') || trimmed.includes('..') || /[\s\0]/.test(trimmed)) {
+    throw new Error(`Unsafe ${label} rejected: "${ref}"`);
+  }
+  return trimmed;
+}
+
 function runGit(cwd, args) {
   return childProcess.execFileSync('git', args, {
     cwd,
@@ -120,8 +131,9 @@ function runGit(cwd, args) {
 }
 
 function getTagsPointingAt(cwd, targetRef = 'HEAD') {
+  const safeTarget = validateGitRef(targetRef, 'targetRef');
   try {
-    const stdout = runGit(cwd, ['tag', '--points-at', targetRef]);
+    const stdout = runGit(cwd, ['tag', `--points-at=${safeTarget}`]);
     return stdout
       .split(/\r?\n/)
       .map((tag) => tag.trim())
@@ -132,10 +144,11 @@ function getTagsPointingAt(cwd, targetRef = 'HEAD') {
 }
 
 function findPreviousTag(cwd, currentTag, targetRef = 'HEAD') {
+  const safeTarget = validateGitRef(targetRef, 'targetRef');
   const excludedTags = new Set();
   if (currentTag && currentTag !== 'HEAD') {
     excludedTags.add(currentTag);
-    const tagsAtTarget = getTagsPointingAt(cwd, targetRef);
+    const tagsAtTarget = getTagsPointingAt(cwd, safeTarget);
     if (tagsAtTarget.includes(currentTag)) {
       for (const tag of tagsAtTarget) {
         excludedTags.add(tag);
@@ -147,7 +160,7 @@ function findPreviousTag(cwd, currentTag, targetRef = 'HEAD') {
   for (const tag of excludedTags) {
     args.push(`--exclude=${tag}`);
   }
-  args.push(targetRef);
+  args.push('--', safeTarget);
 
   try {
     const stdout = runGit(cwd, args).trim();
@@ -158,10 +171,12 @@ function findPreviousTag(cwd, currentTag, targetRef = 'HEAD') {
 }
 
 function getCommitsInRange({ cwd, prevTag, targetRef = 'HEAD' }) {
-  const range = prevTag ? `${prevTag}..${targetRef}` : targetRef;
+  const safeTarget = validateGitRef(targetRef, 'targetRef');
+  const safePrev = prevTag ? validateGitRef(prevTag, 'prevTag') : null;
+  const range = safePrev ? `${safePrev}..${safeTarget}` : safeTarget;
   let stdout = '';
   try {
-    stdout = runGit(cwd, ['log', range, '--no-merges', '--pretty=format:%h%x1f%s']);
+    stdout = runGit(cwd, ['log', '--no-merges', '--pretty=format:%h%x1f%s', range, '--']);
   } catch (err) {
     const message = err && err.stderr ? String(err.stderr).trim() : String(err);
     throw new Error(`Failed to read git log for range "${range}": ${message}`);
@@ -367,4 +382,5 @@ module.exports = {
   parseCliArgs,
   parseConventionalCommit,
   resolveRepoUrl,
+  validateGitRef,
 };

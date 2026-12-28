@@ -7,9 +7,9 @@
 @theme inline {
   --color-background: var(--background);
   --color-foreground: var(--foreground);
-  --font-sans: var(--font-sans);
-  --font-mono: var(--font-geist-mono);
-  --font-heading: var(--font-sans);
+  --font-sans: "Inter", ui-sans-serif, system-ui, -apple-system, sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  --font-heading: "Inter", ui-sans-serif, system-ui, -apple-system, sans-serif;
   --color-sidebar-ring: var(--sidebar-ring);
   --color-sidebar-border: var(--sidebar-border);
   --color-sidebar-accent-foreground: var(--sidebar-accent-foreground);
@@ -200,19 +200,6 @@
 .glass {
   backdrop-filter: blur(12px) saturate(1.6);
   -webkit-backdrop-filter: blur(12px) saturate(1.6);
-}
-
-/* ──────────────────────────────────────────────
-   Subtle glow for accent elements
-   ────────────────────────────────────────────── */
-.glow-accent {
-  box-shadow: 0 0 20px oklch(0.68 0.22 275 / 12%),
-              0 0 4px oklch(0.68 0.22 275 / 8%);
-}
-
-.dark .glow-accent {
-  box-shadow: 0 0 24px oklch(0.68 0.22 275 / 20%),
-              0 0 6px oklch(0.68 0.22 275 / 15%);
 }
 
 /* ──────────────────────────────────────────────

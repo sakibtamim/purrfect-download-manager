@@ -86,4 +86,40 @@ describe('packageExtension', () => {
 
     expect(() => packageExtension(extDir, distDir)).toThrow(/missing a valid "version"/);
   });
+
+  it('rejects path-traversal or unsafe version strings in manifest.json', () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'pdm-ext-traversal-'));
+    tempDirs.push(tmpRoot);
+    const extDir = path.join(tmpRoot, 'extension');
+    const distDir = path.join(tmpRoot, 'dist');
+    fs.mkdirSync(extDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(extDir, 'manifest.json'),
+      JSON.stringify({ ...sampleManifest, version: '../../evil' }, null, 2)
+    );
+
+    expect(() => packageExtension(extDir, distDir)).toThrow(/missing a valid "version"/);
+  });
+
+  it('produces reproducible zip bytes across different file mtimes', () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'pdm-ext-repro-'));
+    tempDirs.push(tmpRoot);
+    const extDir = path.join(tmpRoot, 'extension');
+    const distA = path.join(tmpRoot, 'distA');
+    const distB = path.join(tmpRoot, 'distB');
+    fs.mkdirSync(extDir, { recursive: true });
+    const manifestFile = path.join(extDir, 'manifest.json');
+    const bgFile = path.join(extDir, 'background.js');
+    fs.writeFileSync(manifestFile, JSON.stringify(sampleManifest, null, 2));
+    fs.writeFileSync(bgFile, 'console.log("repro");\n');
+
+    fs.utimesSync(bgFile, new Date('2025-01-01T00:00:00Z'), new Date('2025-01-01T00:00:00Z'));
+    const outA = packageExtension(extDir, distA);
+
+    fs.utimesSync(bgFile, new Date('2027-06-15T12:34:56Z'), new Date('2027-06-15T12:34:56Z'));
+    const outB = packageExtension(extDir, distB);
+
+    expect(fs.readFileSync(outA[0]).equals(fs.readFileSync(outB[0]))).toBe(true);
+    expect(fs.readFileSync(outA[1]).equals(fs.readFileSync(outB[1]))).toBe(true);
+  });
 });

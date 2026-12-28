@@ -25,6 +25,6 @@ trigger: always_on
 
 ## 4. Verification and Docs
 
-- Run `pnpm lint` for code-quality validation.
-- Run the available test command when behavior or business logic changes, or note that no dedicated test suite exists yet.
-- Keep docs in sync when behavior changes (`README.md`, `DEPLOYMENT.md`, dashboard QA/style docs).
+- Run `pnpm lint` and `pnpm typecheck` for code-quality and static type validation.
+- Run `pnpm test` (Vitest) and `cargo test --manifest-path src-tauri/Cargo.toml` (for Rust changes) when behavior or business logic changes.
+- Keep docs in sync when behavior changes (`README.md`, `ROADMAP.md`, `docs/taxonomy/project-ledger.md`, `.github/SECURITY.md`).

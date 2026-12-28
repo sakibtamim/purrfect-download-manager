@@ -34,7 +34,7 @@ Purrfect Download Manager is a cross-platform desktop application designed for h
 * **Taskbar Progress Indicator**: Reflects active queue progress, pause states, and error alerts directly on the native OS taskbar and dock icons.
 * **System Tray Service**: Runs quietly in the background with a live tray menu displaying transfer rates, queue counts, and quick pause/resume controls. Closing the main window cleanly minimizes to tray.
 * **Slide-Over Inspector**: Slide-over drawer providing chunk visualization, transfer metrics, connection statuses, and one-click file reveal in your system file manager (Explorer, Finder, xdg-open).
-* **Dual Layout Options**: High-density tabular view with zero horizontal scrolling (optimized for viewports down to 920×560) and a grid card view.
+* **Dual Layout Options**: High-density tabular view with zero horizontal scrolling (optimized for viewports down to `700×450`, default `920×560`) and a grid card view.
 * **Google Safe Browsing**: Optional automated threat inspection against Google Safe Browsing APIs before download staging.
 * **Desktop Notifications**: System notifications for completed, failed, or staged downloads requiring operator confirmation.
 
@@ -50,6 +50,8 @@ Purrfect Download Manager is a cross-platform desktop application designed for h
 * **Dynamic Port Allocation**: Automatically probes and claims free local ports (`6800..=6820`) for the Aria2 RPC daemon to prevent port collisions.
 * **Mandatory Ephemeral Tokens**: Secures all Aria2 JSON-RPC communication behind high-entropy, per-session authentication secrets (`--rpc-secret`).
 * **Zero Wildcard CORS**: Aria2 RPC daemon restricts origin permissions; webview communication routes over native Rust sockets via `@tauri-apps/plugin-http` to shield the RPC port from browser web pages.
+* **Authenticated Extension Bridge**: The loopback-only (`127.0.0.1`) extension server enforces strict `Host` validation, `Origin` / extension-ID checks (`chrome-extension://`, `moz-extension://`, `safari-web-extension://`), and pairing token authentication (`X-PDM-Token`).
+* **DNS-Resolving SSRF Defense**: Outbound proxy and fetch paths resolve target hostnames and block loopback, private, and link-local IP ranges before issuing requests.
 * **Path Traversal Defense**: Filename sanitization decodes multi-pass percent encodings, strips directory traversal sequences (`../`, `..\`), and removes trailing slashes before saving to disk.
 * **Scoped File Deletion Whitelist**: Deletion requests are strictly validated against configured download directories to prevent accidental deletion outside user-selected download roots.
 
@@ -73,8 +75,8 @@ Purrfect Download Manager is a cross-platform desktop application designed for h
 
 ### Prerequisites
 
-* **Node.js**: v20 or later
-* **pnpm**: v9 or later (`corepack enable && corepack prepare pnpm@latest --activate`)
+* **Node.js**: `>=20.18.0` or `>=22.12.0`
+* **pnpm**: `>=10.0.0` (`corepack enable && corepack prepare pnpm@10 --activate`)
 * **Rust Toolchain**: Stable (`rustup default stable`)
 * **System Dependencies (Linux)**:
   * Debian / Ubuntu: `sudo apt install libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf`
@@ -117,6 +119,11 @@ The browser extension source resides in the `extension/` directory.
 1. Navigate to `chrome://extensions/`.
 2. Enable **Developer mode** (toggle in top-right corner).
 3. Click **Load unpacked** and select the `extension/` folder.
+
+### Pairing the Extension with PDM
+1. Start the PDM desktop application.
+2. Open PDM Settings and copy the local extension **pairing token**.
+3. Open the extension popup/options page, paste the pairing token, and save so requests to the loopback bridge include the `X-PDM-Token` header.
 
 ---
 

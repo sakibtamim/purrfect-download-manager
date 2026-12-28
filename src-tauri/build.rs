@@ -3,6 +3,7 @@ use std::fs;
 use std::path::PathBuf;
 
 fn main() {
+    println!("cargo:rerun-if-changed=bin/");
     tauri_build::build();
 
     // Ensure sidecars from bin/ are copied to the active cargo target directory (target/debug or target/release)
@@ -13,8 +14,11 @@ fn main() {
         while let Some(parent) = curr.parent() {
             if curr.file_name().and_then(|s| s.to_str()) == Some("build") {
                 let profile_dir = parent;
-                let target_triple = env::var("TARGET").unwrap_or_else(|_| "x86_64-unknown-linux-gnu".to_string());
-                let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap_or_else(|_| ".".to_string()));
+                let target_triple =
+                    env::var("TARGET").unwrap_or_else(|_| "x86_64-unknown-linux-gnu".to_string());
+                let manifest_dir = PathBuf::from(
+                    env::var("CARGO_MANIFEST_DIR").unwrap_or_else(|_| ".".to_string()),
+                );
                 let bin_dir = manifest_dir.join("bin");
 
                 for bin_name in &["pdm-aria2c", "pdm-ffmpeg", "pdm-yt-dlp"] {
@@ -23,11 +27,27 @@ fn main() {
                     let dest_file = profile_dir.join(bin_name);
 
                     if src_file.exists() {
-                        let _ = fs::copy(&src_file, &dest_file);
+                        if let Err(err) = fs::copy(&src_file, &dest_file) {
+                            println!(
+                                "cargo:warning=Failed to copy sidecar '{}' to '{}': {}",
+                                src_file.display(),
+                                dest_file.display(),
+                                err
+                            );
+                            continue;
+                        }
                         #[cfg(unix)]
                         {
                             use std::os::unix::fs::PermissionsExt;
-                            let _ = fs::set_permissions(&dest_file, fs::Permissions::from_mode(0o755));
+                            if let Err(err) =
+                                fs::set_permissions(&dest_file, fs::Permissions::from_mode(0o755))
+                            {
+                                println!(
+                                    "cargo:warning=Failed to chmod sidecar '{}': {}",
+                                    dest_file.display(),
+                                    err
+                                );
+                            }
                         }
                     }
                 }

@@ -6,7 +6,7 @@ use std::thread;
 mod range_proxy;
 mod sidecars;
 use tauri::{
-    menu::{Menu, MenuItem, CheckMenuItem, PredefinedMenuItem},
+    menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem},
     tray::TrayIconBuilder,
     window::{ProgressBarState, ProgressBarStatus},
     Emitter, Manager, WindowEvent,
@@ -21,9 +21,6 @@ pub struct Aria2Config {
     pub port: u16,
     pub secret: String,
 }
-
-#[derive(Clone)]
-pub struct Aria2Secret(pub String);
 
 #[derive(Clone, Default)]
 pub struct Aria2ErrorState(pub std::sync::Arc<std::sync::Mutex<Option<String>>>);
@@ -99,7 +96,10 @@ fn get_system_drives_linux() -> Result<Vec<SystemDrive>, String> {
                 if let Some(dev_name) = target.file_name().and_then(|n| n.to_str()) {
                     label_map.insert(dev_name.to_string(), unescaped_label.clone());
                 }
-                label_map.insert(target.to_string_lossy().to_string(), unescaped_label.clone());
+                label_map.insert(
+                    target.to_string_lossy().to_string(),
+                    unescaped_label.clone(),
+                );
             } else if let Ok(target) = fs::read_link(&path) {
                 if let Some(dev_name) = target.file_name().and_then(|n| n.to_str()) {
                     label_map.insert(dev_name.to_string(), unescaped_label.clone());
@@ -209,7 +209,8 @@ fn get_system_drives_linux() -> Result<Vec<SystemDrive>, String> {
                 .to_string()
         };
 
-        let is_removable = mount_point.starts_with("/run/media") || mount_point.starts_with("/media");
+        let is_removable =
+            mount_point.starts_with("/run/media") || mount_point.starts_with("/media");
 
         drives.push(SystemDrive {
             id: mount_point.clone(),
@@ -272,12 +273,7 @@ fn get_system_drives_windows() -> Result<Vec<SystemDrive>, String> {
             let mut total_free: u64 = 0;
             let wide: Vec<u16> = root.encode_utf16().chain(std::iter::once(0)).collect();
             let success = unsafe {
-                GetDiskFreeSpaceExW(
-                    wide.as_ptr(),
-                    &mut free_avail,
-                    &mut total,
-                    &mut total_free,
-                )
+                GetDiskFreeSpaceExW(wide.as_ptr(), &mut free_avail, &mut total, &mut total_free)
             };
             if success == 0 || total == 0 {
                 continue;
@@ -413,7 +409,10 @@ fn get_aria2_config(
         }
     }
     if state.port == 0 {
-        return Err("Failed to find available port for aria2: all ports in range 6800-6820 are occupied".to_string());
+        return Err(
+            "Failed to find available port for aria2: all ports in range 6800-6820 are occupied"
+                .to_string(),
+        );
     }
     Ok(state.inner().clone())
 }
@@ -434,6 +433,600 @@ fn find_available_port(start: u16, end: u16) -> Option<u16> {
 
 const MAX_EXTENSION_HTTP_WORKERS: usize = 8;
 const MAX_CORS_REQUEST_HEADERS_BYTES: usize = 256;
+const BRIDGE_PORT_RANGE: [u16; 2] = [6801, 6810];
+const MAX_BRIDGE_PAYLOAD_BYTES: usize = 1024 * 1024;
+const MAX_BRIDGE_REQUESTS_PER_SEC: usize = 20;
+const MAX_ALLOWED_EXTENSION_IDS: usize = 64;
+const DEFAULT_FETCH_MAX_BYTES: usize = 5 * 1024 * 1024;
+const MAX_FETCH_MAX_BYTES: usize = 10 * 1024 * 1024;
+const MAX_FETCH_REQUEST_BODY_BYTES: usize = 1024 * 1024;
+const MAX_FETCH_HEADERS: usize = 32;
+const MAX_FETCH_HEADER_BYTES: usize = 8192;
+const MAX_SECRET_KEY_LEN: usize = 512;
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+struct BridgeConfigFile {
+    token: String,
+    #[serde(default)]
+    allowed_extension_ids: Vec<String>,
+}
+
+#[derive(Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BridgeConfigResponse {
+    pub token: String,
+    pub allowed_extension_ids: Vec<String>,
+    pub port_range: [u16; 2],
+}
+
+struct BridgeRateLimiter {
+    timestamps: std::collections::VecDeque<std::time::Instant>,
+    max_per_sec: usize,
+}
+
+impl BridgeRateLimiter {
+    fn new(max_per_sec: usize) -> Self {
+        Self {
+            timestamps: std::collections::VecDeque::new(),
+            max_per_sec,
+        }
+    }
+
+    fn allow(&mut self, now: std::time::Instant) -> bool {
+        let window = std::time::Duration::from_secs(1);
+        while let Some(&front) = self.timestamps.front() {
+            if now.saturating_duration_since(front) >= window {
+                self.timestamps.pop_front();
+            } else {
+                break;
+            }
+        }
+        if self.timestamps.len() >= self.max_per_sec {
+            return false;
+        }
+        self.timestamps.push_back(now);
+        true
+    }
+}
+
+struct BridgeConfigState {
+    config_path: std::path::PathBuf,
+    inner: std::sync::Mutex<BridgeConfigFile>,
+    port_range: [u16; 2],
+    rate_limiter: std::sync::Mutex<BridgeRateLimiter>,
+}
+
+impl BridgeConfigState {
+    fn snapshot(&self) -> Result<BridgeConfigFile, String> {
+        self.inner
+            .lock()
+            .map(|g| g.clone())
+            .map_err(|_| "Bridge config lock poisoned".to_string())
+    }
+
+    fn check_rate_limit(&self) -> bool {
+        self.rate_limiter
+            .lock()
+            .map(|mut rl| rl.allow(std::time::Instant::now()))
+            .unwrap_or(false)
+    }
+}
+
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
+struct SecretsFile {
+    #[serde(default)]
+    safe_browsing_api_key: String,
+}
+
+struct SecretsState {
+    path: std::path::PathBuf,
+    inner: std::sync::Mutex<SecretsFile>,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FetchPublicUrlResponse {
+    pub status: u16,
+    pub ok: bool,
+    pub content_type: String,
+    pub headers: std::collections::HashMap<String, String>,
+    pub body: String,
+    pub final_url: String,
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn generate_bridge_token() -> Result<String, String> {
+    let mut bytes = [0u8; 32];
+    getrandom::getrandom(&mut bytes).map_err(|e| {
+        format!(
+            "Failed to generate cryptographically secure bridge token: {}",
+            e
+        )
+    })?;
+    Ok(bytes.iter().map(|b| format!("{:02x}", b)).collect())
+}
+
+fn is_valid_bridge_token(token: &str) -> bool {
+    token.len() == 64 && token.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn write_secure_file_0600(path: &std::path::Path, contents: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+    let parent = path
+        .parent()
+        .ok_or_else(|| "Target config file has no parent directory".to_string())?;
+    fs::create_dir_all(parent).map_err(|e| {
+        format!(
+            "Failed to create config directory '{}': {}",
+            parent.display(),
+            e
+        )
+    })?;
+
+    let nonce = generate_ephemeral_token()?;
+    let tmp_name = format!(
+        ".{}.{}.tmp",
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("pdm-secret"),
+        nonce
+    );
+    let tmp_path = parent.join(tmp_name);
+
+    let mut open_opts = fs::OpenOptions::new();
+    open_opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open_opts.mode(0o600);
+    }
+
+    let mut file = open_opts.open(&tmp_path).map_err(|e| {
+        format!(
+            "Failed to create secure temp file '{}': {}",
+            tmp_path.display(),
+            e
+        )
+    })?;
+    if let Err(err) = file.write_all(contents).and_then(|()| file.sync_all()) {
+        drop(file);
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!(
+            "Failed to write secure file '{}': {}",
+            path.display(),
+            err
+        ));
+    }
+    drop(file);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(err) = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600)) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!(
+                "Failed to set 0600 permissions on '{}': {}",
+                tmp_path.display(),
+                err
+            ));
+        }
+    }
+
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!(
+            "Failed to finalize secure file '{}': {}",
+            path.display(),
+            err
+        ));
+    }
+
+    Ok(())
+}
+
+fn ensure_file_mode_0600(path: &std::path::Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(err) = fs::set_permissions(path, fs::Permissions::from_mode(0o600)) {
+            log::warn!(
+                "Failed to enforce 0600 permissions on '{}': {}",
+                path.display(),
+                err
+            );
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+}
+
+fn validate_extension_id(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(format!("Invalid extension ID '{}'", raw));
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let is_chrome = lower.len() == 32 && lower.bytes().all(|b| matches!(b, b'a'..=b'p'));
+    let is_uuid = is_valid_uuid_hex_hyphen(&lower);
+    if is_chrome || is_uuid {
+        Ok(lower)
+    } else {
+        Err(format!(
+            "Invalid extension ID '{}': expected Chrome 32-char [a-p] ID or UUID",
+            trimmed
+        ))
+    }
+}
+
+fn validate_extension_ids(ids: Vec<String>) -> Result<Vec<String>, String> {
+    if ids.len() > MAX_ALLOWED_EXTENSION_IDS {
+        return Err(format!(
+            "Too many extension IDs: maximum is {}",
+            MAX_ALLOWED_EXTENSION_IDS
+        ));
+    }
+    let mut normalized = Vec::with_capacity(ids.len());
+    for raw in ids {
+        if raw.trim().is_empty() {
+            continue;
+        }
+        let id = validate_extension_id(&raw)?;
+        if !normalized.contains(&id) {
+            normalized.push(id);
+        }
+    }
+    Ok(normalized)
+}
+
+fn resolve_rust_config_dir(app: &tauri::AppHandle) -> Result<std::path::PathBuf, String> {
+    app.path()
+        .app_config_dir()
+        .or_else(|_| app.path().app_local_data_dir())
+        .map_err(|e| format!("Failed to resolve app config directory: {}", e))
+}
+
+fn load_or_init_bridge_config(
+    config_path: std::path::PathBuf,
+    legacy_allowed_ids: Vec<String>,
+) -> Result<Arc<BridgeConfigState>, String> {
+    let mut needs_write = false;
+    let cfg = if config_path.exists() {
+        ensure_file_mode_0600(&config_path);
+        match fs::read_to_string(&config_path)
+            .ok()
+            .and_then(|s| serde_json::from_str::<BridgeConfigFile>(&s).ok())
+        {
+            Some(mut parsed) => {
+                if !is_valid_bridge_token(&parsed.token) {
+                    parsed.token = generate_bridge_token()?;
+                    needs_write = true;
+                }
+                let valid_ids: Vec<String> = parsed
+                    .allowed_extension_ids
+                    .into_iter()
+                    .filter_map(|id| validate_extension_id(&id).ok())
+                    .collect();
+                parsed.allowed_extension_ids = valid_ids;
+                parsed
+            }
+            None => {
+                needs_write = true;
+                BridgeConfigFile {
+                    token: generate_bridge_token()?,
+                    allowed_extension_ids: legacy_allowed_ids
+                        .into_iter()
+                        .filter_map(|id| validate_extension_id(&id).ok())
+                        .collect(),
+                }
+            }
+        }
+    } else {
+        needs_write = true;
+        BridgeConfigFile {
+            token: generate_bridge_token()?,
+            allowed_extension_ids: legacy_allowed_ids
+                .into_iter()
+                .filter_map(|id| validate_extension_id(&id).ok())
+                .collect(),
+        }
+    };
+
+    if needs_write {
+        let serialized = serde_json::to_vec_pretty(&cfg)
+            .map_err(|e| format!("Failed to serialize bridge config: {}", e))?;
+        write_secure_file_0600(&config_path, &serialized)?;
+    }
+
+    Ok(Arc::new(BridgeConfigState {
+        config_path,
+        inner: std::sync::Mutex::new(cfg),
+        port_range: BRIDGE_PORT_RANGE,
+        rate_limiter: std::sync::Mutex::new(BridgeRateLimiter::new(MAX_BRIDGE_REQUESTS_PER_SEC)),
+    }))
+}
+
+fn load_or_init_secrets(secrets_path: std::path::PathBuf) -> Arc<SecretsState> {
+    let secrets = if secrets_path.exists() {
+        ensure_file_mode_0600(&secrets_path);
+        fs::read_to_string(&secrets_path)
+            .ok()
+            .and_then(|s| serde_json::from_str::<SecretsFile>(&s).ok())
+            .unwrap_or_default()
+    } else {
+        SecretsFile::default()
+    };
+
+    Arc::new(SecretsState {
+        path: secrets_path,
+        inner: std::sync::Mutex::new(secrets),
+    })
+}
+
+#[tauri::command]
+fn get_bridge_config(
+    state: tauri::State<Arc<BridgeConfigState>>,
+) -> Result<BridgeConfigResponse, String> {
+    let cfg = state.snapshot()?;
+    Ok(BridgeConfigResponse {
+        token: cfg.token,
+        allowed_extension_ids: cfg.allowed_extension_ids,
+        port_range: state.port_range,
+    })
+}
+
+#[tauri::command]
+fn regenerate_bridge_token(state: tauri::State<Arc<BridgeConfigState>>) -> Result<String, String> {
+    let new_token = generate_bridge_token()?;
+    let mut guard = state
+        .inner
+        .lock()
+        .map_err(|_| "Bridge config lock poisoned".to_string())?;
+    let mut updated = guard.clone();
+    updated.token = new_token.clone();
+    let serialized = serde_json::to_vec_pretty(&updated)
+        .map_err(|e| format!("Failed to serialize bridge config: {}", e))?;
+    write_secure_file_0600(&state.config_path, &serialized)?;
+    *guard = updated;
+    Ok(new_token)
+}
+
+#[tauri::command]
+fn set_allowed_extension_ids(
+    state: tauri::State<Arc<BridgeConfigState>>,
+    ids: Vec<String>,
+) -> Result<Vec<String>, String> {
+    let validated = validate_extension_ids(ids)?;
+    let mut guard = state
+        .inner
+        .lock()
+        .map_err(|_| "Bridge config lock poisoned".to_string())?;
+    let mut updated = guard.clone();
+    updated.allowed_extension_ids = validated.clone();
+    let serialized = serde_json::to_vec_pretty(&updated)
+        .map_err(|e| format!("Failed to serialize bridge config: {}", e))?;
+    write_secure_file_0600(&state.config_path, &serialized)?;
+    *guard = updated;
+    Ok(validated)
+}
+
+#[tauri::command]
+fn get_safe_browsing_api_key(state: tauri::State<Arc<SecretsState>>) -> Result<String, String> {
+    state
+        .inner
+        .lock()
+        .map(|g| g.safe_browsing_api_key.clone())
+        .map_err(|_| "Secrets lock poisoned".to_string())
+}
+
+#[tauri::command]
+fn set_safe_browsing_api_key(
+    state: tauri::State<Arc<SecretsState>>,
+    key: String,
+) -> Result<(), String> {
+    let trimmed = key.trim();
+    if trimmed.len() > MAX_SECRET_KEY_LEN {
+        return Err(format!(
+            "API key exceeds maximum allowed length of {} bytes",
+            MAX_SECRET_KEY_LEN
+        ));
+    }
+    if trimmed.chars().any(|c| c.is_control()) {
+        return Err("API key must not contain control characters".to_string());
+    }
+    let mut guard = state
+        .inner
+        .lock()
+        .map_err(|_| "Secrets lock poisoned".to_string())?;
+    let updated = SecretsFile {
+        safe_browsing_api_key: trimmed.to_string(),
+    };
+    let serialized = serde_json::to_vec_pretty(&updated)
+        .map_err(|e| format!("Failed to serialize secrets: {}", e))?;
+    write_secure_file_0600(&state.path, &serialized)?;
+    *guard = updated;
+    Ok(())
+}
+
+fn validate_fetch_method(raw: Option<&str>) -> Result<tauri_plugin_http::reqwest::Method, String> {
+    use tauri_plugin_http::reqwest::Method;
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        None => Ok(Method::GET),
+        Some(m) if m.eq_ignore_ascii_case("GET") => Ok(Method::GET),
+        Some(m) if m.eq_ignore_ascii_case("HEAD") => Ok(Method::HEAD),
+        Some(m) if m.eq_ignore_ascii_case("POST") => Ok(Method::POST),
+        Some(m) if m.eq_ignore_ascii_case("PUT") => Ok(Method::PUT),
+        Some(m) if m.eq_ignore_ascii_case("OPTIONS") => Ok(Method::OPTIONS),
+        Some(other) => Err(format!("Disallowed HTTP method '{}'", other)),
+    }
+}
+
+fn is_forbidden_fetch_header(name_lower: &str) -> bool {
+    matches!(
+        name_lower,
+        "host"
+            | "content-length"
+            | "transfer-encoding"
+            | "connection"
+            | "keep-alive"
+            | "proxy-authorization"
+            | "proxy-connection"
+            | "te"
+            | "trailer"
+            | "upgrade"
+    )
+}
+
+fn sanitize_fetch_headers(
+    raw_headers: Option<&std::collections::HashMap<String, String>>,
+) -> Result<
+    Vec<(
+        tauri_plugin_http::reqwest::header::HeaderName,
+        tauri_plugin_http::reqwest::header::HeaderValue,
+    )>,
+    String,
+> {
+    use tauri_plugin_http::reqwest::header::{HeaderName, HeaderValue};
+    let Some(map) = raw_headers else {
+        return Ok(Vec::new());
+    };
+    if map.len() > MAX_FETCH_HEADERS {
+        return Err(format!(
+            "Too many headers: {} exceeds maximum of {}",
+            map.len(),
+            MAX_FETCH_HEADERS
+        ));
+    }
+    let mut out = Vec::with_capacity(map.len());
+    for (k, v) in map {
+        let name = k.trim();
+        let value = v.trim();
+        if name.len() + value.len() > MAX_FETCH_HEADER_BYTES {
+            return Err(format!(
+                "Header '{}' exceeds maximum length of {} bytes",
+                name, MAX_FETCH_HEADER_BYTES
+            ));
+        }
+        if name.bytes().any(|b| b < 0x20 || b == 0x7f)
+            || value.bytes().any(|b| b < 0x20 || b == 0x7f)
+        {
+            return Err("Headers must not contain CR, LF, NUL, or control characters".to_string());
+        }
+        let lower = name.to_ascii_lowercase();
+        if is_forbidden_fetch_header(&lower) {
+            continue;
+        }
+        let hn = HeaderName::from_bytes(name.as_bytes())
+            .map_err(|e| format!("Invalid header name '{}': {}", name, e))?;
+        let hv = HeaderValue::from_str(value)
+            .map_err(|e| format!("Invalid header value for '{}': {}", name, e))?;
+        out.push((hn, hv));
+    }
+    Ok(out)
+}
+
+#[tauri::command]
+async fn fetch_public_url(
+    url: String,
+    method: Option<String>,
+    headers: Option<std::collections::HashMap<String, String>>,
+    body: Option<String>,
+    max_bytes: Option<usize>,
+) -> Result<FetchPublicUrlResponse, String> {
+    let parsed_url = sidecars::validate_public_url_syntax(&url)?;
+    let req_method = validate_fetch_method(method.as_deref())?;
+    let sanitized_headers = sanitize_fetch_headers(headers.as_ref())?;
+    let body_cap = max_bytes
+        .unwrap_or(DEFAULT_FETCH_MAX_BYTES)
+        .clamp(1, MAX_FETCH_MAX_BYTES);
+
+    if let Some(ref b) = body {
+        if b.len() > MAX_FETCH_REQUEST_BODY_BYTES {
+            return Err(format!(
+                "Request body exceeds maximum allowed size of {} bytes",
+                MAX_FETCH_REQUEST_BODY_BYTES
+            ));
+        }
+    }
+
+    let url_for_dns = parsed_url.clone();
+    tauri::async_runtime::spawn_blocking(move || sidecars::validate_public_url_dns(&url_for_dns))
+        .await
+        .map_err(|e| format!("DNS validation task failed: {}", e))??;
+
+    let client = range_proxy::build_public_reqwest_client(std::time::Duration::from_secs(15), 10)?;
+
+    let mut req = client.request(req_method, parsed_url);
+    for (hn, hv) in sanitized_headers {
+        req = req.header(hn, hv);
+    }
+    if let Some(b) = body {
+        req = req.body(b);
+    }
+
+    let mut resp = req
+        .send()
+        .await
+        .map_err(|e| format!("Public URL request failed: {}", e))?;
+
+    let status = resp.status();
+    let final_url = resp.url().to_string();
+    let content_type = resp
+        .headers()
+        .get(tauri_plugin_http::reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+
+    let mut resp_headers = std::collections::HashMap::new();
+    for (name, val) in resp.headers() {
+        if let Ok(s) = val.to_str() {
+            resp_headers.insert(name.as_str().to_ascii_lowercase(), s.to_string());
+        }
+    }
+
+    if let Some(cl) = resp.content_length() {
+        if cl > body_cap as u64 {
+            return Err(format!(
+                "Response Content-Length ({} bytes) exceeds limit ({} bytes)",
+                cl, body_cap
+            ));
+        }
+    }
+
+    let mut collected = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("Failed reading response body: {}", e))?
+    {
+        if collected.len().saturating_add(chunk.len()) > body_cap {
+            return Err(format!(
+                "Response body exceeded maximum allowed size of {} bytes",
+                body_cap
+            ));
+        }
+        collected.extend_from_slice(&chunk);
+    }
+
+    Ok(FetchPublicUrlResponse {
+        status: status.as_u16(),
+        ok: status.is_success(),
+        content_type,
+        headers: resp_headers,
+        body: String::from_utf8_lossy(&collected).into_owned(),
+        final_url,
+    })
+}
 
 fn bind_extension_http_server(start: u16, end: u16, reserved_aria2_port: u16) -> Option<Server> {
     if start > end {
@@ -488,7 +1081,11 @@ fn is_allowed_extension_origin(origin: &str, allowed_ids: Option<&[String]>) -> 
     };
 
     if let Some(ids) = allowed_ids {
-        let non_empty: Vec<&str> = ids.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
+        let non_empty: Vec<&str> = ids
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .collect();
         if !non_empty.is_empty() {
             return non_empty.iter().any(|id| id.eq_ignore_ascii_case(ext_id));
         }
@@ -529,34 +1126,13 @@ fn is_allowed_extension_sec_fetch_site(request: &tiny_http::Request) -> bool {
     request
         .headers()
         .iter()
-        .filter(|h| h.field.as_str().as_str().eq_ignore_ascii_case("Sec-Fetch-Site"))
+        .filter(|h| {
+            h.field
+                .as_str()
+                .as_str()
+                .eq_ignore_ascii_case("Sec-Fetch-Site")
+        })
         .all(|h| is_allowed_extension_sec_fetch_site_value(h.value.as_str()))
-}
-
-fn is_allowed_show_request(
-    origin: Option<&str>,
-    sec_fetch_site: Option<&str>,
-    sec_fetch_mode: Option<&str>,
-    has_referer: bool,
-    allowed_ids: Option<&[String]>,
-) -> bool {
-    if let Some(orig) = origin {
-        return is_allowed_extension_origin(orig, allowed_ids);
-    }
-    if has_referer {
-        return false;
-    }
-    if let Some(sfs) = sec_fetch_site {
-        if !sfs.trim().eq_ignore_ascii_case("none") {
-            return false;
-        }
-    }
-    if let Some(sfm) = sec_fetch_mode {
-        if sfm.trim().eq_ignore_ascii_case("navigate") {
-            return false;
-        }
-    }
-    true
 }
 
 fn sanitize_cors_request_headers(raw: Option<&str>) -> String {
@@ -613,7 +1189,167 @@ fn respond_extension_text(
     let _ = request.respond(resp);
 }
 
-fn read_allowed_extension_ids(app_handle: &tauri::AppHandle) -> Option<Vec<String>> {
+fn respond_extension_json(
+    request: tiny_http::Request,
+    status: u16,
+    body: &str,
+    cors_origin: Option<&str>,
+) {
+    let mut resp = Response::from_string(body).with_status_code(tiny_http::StatusCode(status));
+    if let Ok(h) = Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..]) {
+        resp.add_header(h);
+    }
+    if let Ok(h) = Header::from_bytes(&b"X-Content-Type-Options"[..], &b"nosniff"[..]) {
+        resp.add_header(h);
+    }
+    if let Some(o) = cors_origin {
+        if let Ok(h) = Header::from_bytes(&b"Access-Control-Allow-Origin"[..], o.as_bytes()) {
+            resp.add_header(h);
+        }
+    }
+    let _ = request.respond(resp);
+}
+
+fn validate_bridge_download_payload(content: &str) -> Result<Value, String> {
+    let json: Value =
+        serde_json::from_str(content).map_err(|e| format!("Invalid JSON payload: {}", e))?;
+    let Some(obj) = json.as_object() else {
+        return Err("Payload must be a JSON object".to_string());
+    };
+    let Some(raw_url) = obj.get("url").and_then(|v| v.as_str()).map(str::trim) else {
+        return Err("Missing required string field 'url'".to_string());
+    };
+    if raw_url.is_empty() || raw_url.chars().any(|c| c.is_control()) {
+        return Err("Invalid 'url' field".to_string());
+    }
+    let parsed = tauri_plugin_http::reqwest::Url::parse(raw_url)
+        .map_err(|e| format!("Invalid 'url': {}", e))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err("Download 'url' must use http or https scheme".to_string());
+    }
+    Ok(json)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum BridgeRequestAction {
+    Health {
+        paired: bool,
+        cors_origin: Option<String>,
+    },
+    Show {
+        cors_origin: String,
+    },
+    Download {
+        payload: Value,
+        cors_origin: String,
+    },
+    Preflight {
+        cors_origin: String,
+        allow_headers: String,
+    },
+    Reject {
+        status: u16,
+        body: &'static str,
+    },
+}
+
+struct BridgeRequestMeta<'a> {
+    method: &'a str,
+    path: &'a str,
+    host_valid: bool,
+    sec_fetch_site_valid: bool,
+    origin: Option<&'a str>,
+    token_header: Option<&'a str>,
+    req_headers_header: Option<&'a str>,
+    rate_allowed: bool,
+}
+
+fn evaluate_bridge_request(
+    meta: &BridgeRequestMeta<'_>,
+    cfg: &BridgeConfigFile,
+) -> BridgeRequestAction {
+    if !meta.host_valid || !meta.sec_fetch_site_valid {
+        return BridgeRequestAction::Reject {
+            status: 403,
+            body: "Forbidden",
+        };
+    }
+
+    let allowed_ids_slice = if cfg.allowed_extension_ids.is_empty() {
+        None
+    } else {
+        Some(cfg.allowed_extension_ids.as_slice())
+    };
+    let valid_origin = meta
+        .origin
+        .filter(|o| is_allowed_extension_origin(o, allowed_ids_slice))
+        .map(str::to_string);
+    let token_ok = meta
+        .token_header
+        .map(str::trim)
+        .is_some_and(|provided| constant_time_eq(provided.as_bytes(), cfg.token.as_bytes()));
+
+    if meta.method == "GET" && meta.path == "/health" {
+        return BridgeRequestAction::Health {
+            paired: token_ok,
+            cors_origin: valid_origin,
+        };
+    }
+
+    let Some(orig_str) = valid_origin else {
+        return BridgeRequestAction::Reject {
+            status: 403,
+            body: "Forbidden",
+        };
+    };
+
+    if meta.method == "OPTIONS" {
+        let mut allow_headers = sanitize_cors_request_headers(meta.req_headers_header);
+        if !allow_headers
+            .split(',')
+            .any(|h| h.trim().eq_ignore_ascii_case("X-PDM-Token"))
+        {
+            allow_headers = format!("{}, X-PDM-Token", allow_headers);
+        }
+        return BridgeRequestAction::Preflight {
+            cors_origin: orig_str,
+            allow_headers,
+        };
+    }
+
+    if !meta.rate_allowed {
+        return BridgeRequestAction::Reject {
+            status: 429,
+            body: "Too Many Requests",
+        };
+    }
+
+    if !token_ok {
+        return BridgeRequestAction::Reject {
+            status: 401,
+            body: "Unauthorized",
+        };
+    }
+
+    if meta.method == "GET" && meta.path == "/show" {
+        BridgeRequestAction::Show {
+            cors_origin: orig_str,
+        }
+    } else if meta.method == "POST" && meta.path == "/download" {
+        // Placeholder: caller validates body before returning Download
+        BridgeRequestAction::Download {
+            payload: Value::Null,
+            cors_origin: orig_str,
+        }
+    } else {
+        BridgeRequestAction::Reject {
+            status: 404,
+            body: "Not Found",
+        }
+    }
+}
+
+fn read_legacy_allowed_extension_ids(app_handle: &tauri::AppHandle) -> Vec<String> {
     app_handle
         .store("settings.json")
         .ok()
@@ -625,23 +1361,15 @@ fn read_allowed_extension_ids(app_handle: &tauri::AppHandle) -> Option<Vec<Strin
                 .filter(|s| !s.is_empty())
                 .collect()
         })
+        .unwrap_or_default()
 }
 
 fn handle_extension_http_request(
     mut request: tiny_http::Request,
     bound_port: u16,
     app_handle: &tauri::AppHandle,
+    bridge_state: &BridgeConfigState,
 ) {
-    if !is_allowed_extension_host(&request, bound_port) {
-        respond_extension_text(request, 403, "Forbidden", None);
-        return;
-    }
-
-    if !is_allowed_extension_sec_fetch_site(&request) {
-        respond_extension_text(request, 403, "Forbidden", None);
-        return;
-    }
-
     let find_header = |name: &str| -> Option<String> {
         request
             .headers()
@@ -650,94 +1378,119 @@ fn handle_extension_http_request(
             .map(|h| h.value.as_str().to_string())
     };
 
-    if request.method().as_str() == "GET" && request.url() == "/health" {
-        respond_extension_text(request, 200, "OK", Some("*"));
-        return;
-    }
-
-    let origin = find_header("Origin");
-    let allowed_ids = read_allowed_extension_ids(app_handle);
-
-    if request.method().as_str() == "GET" && request.url() == "/show" {
-        let sec_fetch_site = find_header("Sec-Fetch-Site");
-        let sec_fetch_mode = find_header("Sec-Fetch-Mode");
-        let has_referer = find_header("Referer").is_some();
-
-        if !is_allowed_show_request(
-            origin.as_deref(),
-            sec_fetch_site.as_deref(),
-            sec_fetch_mode.as_deref(),
-            has_referer,
-            allowed_ids.as_deref(),
-        ) {
-            respond_extension_text(request, 403, "Forbidden", None);
-            return;
-        }
-
-        activate_app_window(app_handle);
-        let cors_origin = origin
-            .as_deref()
-            .filter(|o| is_allowed_extension_origin(o, allowed_ids.as_deref()));
-        respond_extension_text(request, 200, "OK", cors_origin);
-        return;
-    }
-
-    let Some(ref orig_str) = origin else {
-        respond_extension_text(request, 403, "Forbidden", None);
+    let Ok(cfg) = bridge_state.snapshot() else {
+        respond_extension_text(request, 500, "Internal Server Error", None);
         return;
     };
-    if !is_allowed_extension_origin(orig_str, allowed_ids.as_deref()) {
-        respond_extension_text(request, 403, "Forbidden", None);
-        return;
-    }
 
-    if request.method().as_str() == "OPTIONS" {
-        let mut response = Response::empty(204);
-        if let Ok(h) = Header::from_bytes(&b"X-Content-Type-Options"[..], &b"nosniff"[..]) {
-            response.add_header(h);
-        }
-        if let Ok(h) = Header::from_bytes(&b"Access-Control-Allow-Origin"[..], orig_str.as_bytes())
-        {
-            response.add_header(h);
-        }
-        if let Ok(h) = Header::from_bytes(
-            &b"Access-Control-Allow-Methods"[..],
-            &b"POST, GET, OPTIONS"[..],
-        ) {
-            response.add_header(h);
-        }
-        let req_headers = find_header("Access-Control-Request-Headers");
-        let sanitized_headers = sanitize_cors_request_headers(req_headers.as_deref());
-        if let Ok(h) = Header::from_bytes(
-            &b"Access-Control-Allow-Headers"[..],
-            sanitized_headers.as_bytes(),
-        ) {
-            response.add_header(h);
-        }
-        if let Ok(h) = Header::from_bytes(&b"Access-Control-Max-Age"[..], &b"86400"[..]) {
-            response.add_header(h);
-        }
-        let _ = request.respond(response);
-        return;
-    }
+    let method = request.method().as_str().to_string();
+    let url_path = request.url().split('?').next().unwrap_or("").to_string();
+    let host_valid = is_allowed_extension_host(&request, bound_port);
+    let sec_fetch_site_valid = is_allowed_extension_sec_fetch_site(&request);
+    let origin = find_header("Origin");
+    let token_header = find_header("X-PDM-Token");
+    let req_headers_header = find_header("Access-Control-Request-Headers");
+    let content_length = find_header("Content-Length").and_then(|v| v.trim().parse::<usize>().ok());
 
-    if request.method().as_str() == "POST" && request.url() == "/download" {
-        use std::io::Read;
-        let mut content = String::new();
-        // Bound payload reading to 1 MB to prevent memory exhaustion / OOM
-        let _ = request
-            .as_reader()
-            .take(1024 * 1024)
-            .read_to_string(&mut content);
+    let needs_rate_check = method != "OPTIONS" && !(method == "GET" && url_path == "/health");
+    let rate_allowed = !needs_rate_check || bridge_state.check_rate_limit();
 
-        if let Ok(json) = serde_json::from_str::<Value>(&content) {
+    let req_meta = BridgeRequestMeta {
+        method: &method,
+        path: &url_path,
+        host_valid,
+        sec_fetch_site_valid,
+        origin: origin.as_deref(),
+        token_header: token_header.as_deref(),
+        req_headers_header: req_headers_header.as_deref(),
+        rate_allowed,
+    };
+
+    match evaluate_bridge_request(&req_meta, &cfg) {
+        BridgeRequestAction::Health {
+            paired,
+            cors_origin,
+        } => {
+            let body = serde_json::json!({
+                "app": "purrfect-download-manager",
+                "protocol": 1,
+                "paired": paired,
+            })
+            .to_string();
+            respond_extension_json(request, 200, &body, cors_origin.as_deref());
+        }
+        BridgeRequestAction::Show { cors_origin } => {
             activate_app_window(app_handle);
-            let _ = app_handle.emit("browser-download", json);
+            respond_extension_json(request, 200, r#"{"ok":true}"#, Some(&cors_origin));
         }
-
-        respond_extension_text(request, 200, "OK", Some(orig_str));
-    } else {
-        respond_extension_text(request, 404, "Not Found", None);
+        BridgeRequestAction::Preflight {
+            cors_origin,
+            allow_headers,
+        } => {
+            let mut response = Response::empty(204);
+            if let Ok(h) = Header::from_bytes(&b"X-Content-Type-Options"[..], &b"nosniff"[..]) {
+                response.add_header(h);
+            }
+            if let Ok(h) =
+                Header::from_bytes(&b"Access-Control-Allow-Origin"[..], cors_origin.as_bytes())
+            {
+                response.add_header(h);
+            }
+            if let Ok(h) = Header::from_bytes(
+                &b"Access-Control-Allow-Methods"[..],
+                &b"POST, GET, OPTIONS"[..],
+            ) {
+                response.add_header(h);
+            }
+            if let Ok(h) = Header::from_bytes(
+                &b"Access-Control-Allow-Headers"[..],
+                allow_headers.as_bytes(),
+            ) {
+                response.add_header(h);
+            }
+            if let Ok(h) = Header::from_bytes(&b"Access-Control-Max-Age"[..], &b"86400"[..]) {
+                response.add_header(h);
+            }
+            let _ = request.respond(response);
+        }
+        BridgeRequestAction::Download { cors_origin, .. } => {
+            use std::io::Read;
+            if content_length.is_some_and(|len| len > MAX_BRIDGE_PAYLOAD_BYTES) {
+                respond_extension_text(request, 413, "Payload Too Large", Some(&cors_origin));
+                return;
+            }
+            let mut buf = Vec::new();
+            if request
+                .as_reader()
+                .take((MAX_BRIDGE_PAYLOAD_BYTES + 1) as u64)
+                .read_to_end(&mut buf)
+                .is_err()
+            {
+                respond_extension_text(request, 400, "Bad Request", Some(&cors_origin));
+                return;
+            }
+            if buf.len() > MAX_BRIDGE_PAYLOAD_BYTES {
+                respond_extension_text(request, 413, "Payload Too Large", Some(&cors_origin));
+                return;
+            }
+            let Ok(content) = std::str::from_utf8(&buf) else {
+                respond_extension_text(request, 400, "Bad Request", Some(&cors_origin));
+                return;
+            };
+            match validate_bridge_download_payload(content) {
+                Ok(json) => {
+                    activate_app_window(app_handle);
+                    let _ = app_handle.emit("browser-download", json);
+                    respond_extension_json(request, 200, r#"{"ok":true}"#, Some(&cors_origin));
+                }
+                Err(_) => {
+                    respond_extension_text(request, 400, "Bad Request", Some(&cors_origin));
+                }
+            }
+        }
+        BridgeRequestAction::Reject { status, body } => {
+            respond_extension_text(request, status, body, None);
+        }
     }
 }
 
@@ -768,7 +1521,15 @@ impl Drop for ExtensionSlotGuard {
     }
 }
 
-fn run_extension_http_server(server: Server, bound_port: u16, app_handle: tauri::AppHandle) {
+// Note: tiny_http 0.12 does not expose per-socket read timeouts on Server::incoming_requests().
+// Worker starvation is mitigated via the bounded 8-worker pool (immediate 503 when saturated),
+// bounded 1 MiB payload reads, Content-Length rejection, and per-second rate limiting.
+fn run_extension_http_server(
+    server: Server,
+    bound_port: u16,
+    app_handle: tauri::AppHandle,
+    bridge_state: Arc<BridgeConfigState>,
+) {
     use std::collections::VecDeque;
     use std::sync::{atomic::AtomicUsize, Condvar, Mutex};
 
@@ -817,6 +1578,7 @@ fn run_extension_http_server(server: Server, bound_port: u16, app_handle: tauri:
             let worker_pool = Arc::clone(&pool);
             let worker_active = Arc::clone(&active_requests);
             let worker_app = app_handle.clone();
+            let worker_bridge = Arc::clone(&bridge_state);
             if let Err(err) = thread::Builder::new()
                 .name("pdm-ext-http-worker".to_string())
                 .spawn(move || {
@@ -856,7 +1618,7 @@ fn run_extension_http_server(server: Server, bound_port: u16, app_handle: tauri:
                             break;
                         };
                         let _slot_guard = ExtensionSlotGuard(Arc::clone(&worker_active));
-                        handle_extension_http_request(req, bound_port, &worker_app);
+                        handle_extension_http_request(req, bound_port, &worker_app, &worker_bridge);
                     }
                 })
             {
@@ -989,6 +1751,23 @@ fn fits_unix_socket_path(path: &std::path::Path) -> bool {
 }
 
 #[cfg(unix)]
+fn is_safe_temp_dir(path: &std::path::Path) -> bool {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return false;
+    }
+    let owner = meta.uid();
+    let euid = unsafe { libc::geteuid() };
+    let mode = meta.permissions().mode();
+    let owner_ok = owner == 0 || owner == euid;
+    let sticky_if_world_writable = (mode & 0o002 == 0) || (mode & 0o1000 != 0);
+    owner_ok && sticky_if_world_writable
+}
+
+#[cfg(unix)]
 fn resolve_single_instance_socket_path_from_env(
     xdg_runtime_dir: Option<std::path::PathBuf>,
     xdg_data_home: Option<std::path::PathBuf>,
@@ -1006,7 +1785,10 @@ fn resolve_single_instance_socket_path_from_env(
     if let Some(data_home) = xdg_data_home.filter(|p| !p.as_os_str().is_empty()) {
         let app_dir = data_home.join("com.purrfectsoftwareltd.pdm");
         let candidate = app_dir.join("pdm.sock");
-        if fits_unix_socket_path(&candidate) && fs::create_dir_all(&app_dir).is_ok() && app_dir.is_dir() {
+        if fits_unix_socket_path(&candidate)
+            && fs::create_dir_all(&app_dir).is_ok()
+            && app_dir.is_dir()
+        {
             return candidate;
         }
     }
@@ -1014,17 +1796,25 @@ fn resolve_single_instance_socket_path_from_env(
     if let Some(home_dir) = home.filter(|p| !p.as_os_str().is_empty()) {
         let app_dir = home_dir.join(".local/share/com.purrfectsoftwareltd.pdm");
         let candidate = app_dir.join("pdm.sock");
-        if fits_unix_socket_path(&candidate) && fs::create_dir_all(&app_dir).is_ok() && app_dir.is_dir() {
+        if fits_unix_socket_path(&candidate)
+            && fs::create_dir_all(&app_dir).is_ok()
+            && app_dir.is_dir()
+        {
             return candidate;
         }
     }
 
     let temp_candidate = temp_dir.join(format!("com.purrfectsoftwareltd.pdm-{}.sock", uid));
-    if fits_unix_socket_path(&temp_candidate) {
+    if fits_unix_socket_path(&temp_candidate) && is_safe_temp_dir(&temp_dir) {
         return temp_candidate;
     }
 
-    std::path::PathBuf::from(format!("/tmp/pdm-{}.sock", uid))
+    let tmp_root = std::path::Path::new("/tmp");
+    if is_safe_temp_dir(tmp_root) {
+        return tmp_root.join(format!("pdm-{}.sock", uid));
+    }
+
+    std::path::PathBuf::from(format!("/var/tmp/pdm-{}.sock", uid))
 }
 
 #[cfg(unix)]
@@ -1083,7 +1873,9 @@ struct SingleInstanceLockFile {
 }
 
 #[cfg(unix)]
-fn acquire_single_instance_lock(socket_path: &std::path::Path) -> std::io::Result<SingleInstanceLockFile> {
+fn acquire_single_instance_lock(
+    socket_path: &std::path::Path,
+) -> std::io::Result<SingleInstanceLockFile> {
     use std::os::unix::fs::OpenOptionsExt;
     use std::os::unix::io::AsRawFd;
 
@@ -1093,6 +1885,7 @@ fn acquire_single_instance_lock(socket_path: &std::path::Path) -> std::io::Resul
 
     let file = fs::OpenOptions::new()
         .create(true)
+        .truncate(false)
         .read(true)
         .write(true)
         .mode(0o600)
@@ -1125,7 +1918,9 @@ fn send_command_on_stream(
     let _ = stream.set_write_timeout(timeout);
 
     let payload = format!("{}\n", command.to_wire());
-    stream.write_all(payload.as_bytes()).map_err(ForwardSocketError::Io)?;
+    stream
+        .write_all(payload.as_bytes())
+        .map_err(ForwardSocketError::Io)?;
     stream.flush().map_err(ForwardSocketError::Io)?;
     let _ = stream.shutdown(Shutdown::Write);
 
@@ -1260,7 +2055,10 @@ fn acquire_or_forward_single_instance(
                                     resp
                                 ));
                             }
-                            Err(ForwardSocketError::StaleSocket | ForwardSocketError::ConnectFailed(_)) => {
+                            Err(
+                                ForwardSocketError::StaleSocket
+                                | ForwardSocketError::ConnectFailed(_),
+                            ) => {
                                 unreachable!()
                             }
                         }
@@ -1332,7 +2130,12 @@ where
                 }
                 Err(e) => {
                     log::warn!("Single-instance socket accept error: {}", e);
-                    break;
+                    if matches!(e.kind(), std::io::ErrorKind::InvalidInput)
+                        || e.raw_os_error() == Some(libc::EBADF)
+                    {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(25));
                 }
             }
         }
@@ -1344,27 +2147,6 @@ pub(crate) fn generate_ephemeral_token() -> Result<String, String> {
     getrandom::getrandom(&mut bytes)
         .map_err(|e| format!("Failed to generate cryptographically secure token: {}", e))?;
     Ok(bytes.iter().map(|b| format!("{:02x}", b)).collect())
-}
-
-fn resolve_downloads_folder(
-    configured_dir: Option<std::path::PathBuf>,
-    system_download_dir: Option<std::path::PathBuf>,
-) -> Option<std::path::PathBuf> {
-    if let Some(conf) = configured_dir {
-        if !conf.as_os_str().is_empty() {
-            let _ = fs::create_dir_all(&conf);
-            if conf.exists() {
-                return Some(conf);
-            }
-        }
-    }
-    if let Some(sys) = system_download_dir {
-        let _ = fs::create_dir_all(&sys);
-        if sys.exists() {
-            return Some(sys);
-        }
-    }
-    None
 }
 
 #[tauri::command]
@@ -1420,7 +2202,11 @@ fn safe_remove_file(target: &std::path::Path) -> std::io::Result<()> {
         match std::fs::remove_file(target) {
             Ok(()) => return Ok(()),
             Err(e) => {
-                if !target.exists() {
+                if matches!(
+                    std::fs::symlink_metadata(target).err().map(|m| m.kind()),
+                    Some(std::io::ErrorKind::NotFound)
+                ) || e.kind() == std::io::ErrorKind::NotFound
+                {
                     return Ok(());
                 }
                 last_err = Some(e);
@@ -1428,7 +2214,8 @@ fn safe_remove_file(target: &std::path::Path) -> std::io::Result<()> {
             }
         }
     }
-    Err(last_err.unwrap())
+    Err(last_err
+        .unwrap_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "Target disappeared")))
 }
 
 fn safe_remove_dir_all(target: &std::path::Path) -> std::io::Result<()> {
@@ -1437,7 +2224,11 @@ fn safe_remove_dir_all(target: &std::path::Path) -> std::io::Result<()> {
         match std::fs::remove_dir_all(target) {
             Ok(()) => return Ok(()),
             Err(e) => {
-                if !target.exists() {
+                if matches!(
+                    std::fs::symlink_metadata(target).err().map(|m| m.kind()),
+                    Some(std::io::ErrorKind::NotFound)
+                ) || e.kind() == std::io::ErrorKind::NotFound
+                {
                     return Ok(());
                 }
                 last_err = Some(e);
@@ -1445,10 +2236,15 @@ fn safe_remove_dir_all(target: &std::path::Path) -> std::io::Result<()> {
             }
         }
     }
-    Err(last_err.unwrap())
+    Err(last_err
+        .unwrap_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "Target disappeared")))
 }
 
-fn is_forbidden_root_or_system_dir(dir: &std::path::Path, home_dir: Option<&std::path::Path>) -> bool { // agyis: no-mutant
+fn is_forbidden_root_or_system_dir(
+    dir: &std::path::Path,
+    home_dir: Option<&std::path::Path>,
+) -> bool {
+    // agyis: no-mutant
     // Filesystem root (parent is None, e.g. "/" or "C:\")
     if dir.parent().is_none() {
         return true; // agyis: no-mutant
@@ -1456,22 +2252,32 @@ fn is_forbidden_root_or_system_dir(dir: &std::path::Path, home_dir: Option<&std:
 
     // Direct home directory (e.g. /home/username) or /home root
     if let Some(h) = home_dir {
-        if dir == h || h.parent().map(|p| dir == p).unwrap_or(false) { // agyis: no-mutant
+        if dir == h || h.parent().map(|p| dir == p).unwrap_or(false) {
+            // agyis: no-mutant
             return true; // agyis: no-mutant
         }
     }
-    if let Some(home_env) = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")).ok().and_then(|h| std::path::PathBuf::from(h).canonicalize().ok()) {
-        if dir == home_env || home_env.parent().map(|p| dir == p).unwrap_or(false) { // agyis: no-mutant
+    if let Some(home_env) = std::env::var("HOME")
+        .or_else(|_| std::env::var("USERPROFILE"))
+        .ok()
+        .and_then(|h| std::path::PathBuf::from(h).canonicalize().ok())
+    {
+        if dir == home_env || home_env.parent().map(|p| dir == p).unwrap_or(false) {
+            // agyis: no-mutant
             return true; // agyis: no-mutant
         }
     }
 
     #[cfg(unix)]
     {
-        let system_paths = ["/etc", "/usr", "/var", "/bin", "/sbin", "/boot", "/dev", "/proc", "/sys", "/root", "/lib", "/lib64"];
+        let system_paths = [
+            "/etc", "/usr", "/var", "/bin", "/sbin", "/boot", "/dev", "/proc", "/sys", "/root",
+            "/lib", "/lib64",
+        ];
         for sp in system_paths {
             if let Ok(canon_sp) = std::path::Path::new(sp).canonicalize() {
-                if dir == canon_sp || dir.starts_with(&canon_sp) { // agyis: no-mutant
+                if dir == canon_sp || dir.starts_with(&canon_sp) {
+                    // agyis: no-mutant
                     return true; // agyis: no-mutant
                 }
             }
@@ -1480,13 +2286,21 @@ fn is_forbidden_root_or_system_dir(dir: &std::path::Path, home_dir: Option<&std:
 
     #[cfg(windows)]
     {
-        if let Ok(sys_root) = std::env::var("SystemRoot").map(std::path::PathBuf::from).and_then(|p| p.canonicalize()) {
-            if dir == sys_root || dir.starts_with(&sys_root) { // agyis: no-mutant
+        if let Ok(sys_root) = std::env::var("SystemRoot")
+            .map(std::path::PathBuf::from)
+            .and_then(|p| p.canonicalize())
+        {
+            if dir == sys_root || dir.starts_with(&sys_root) {
+                // agyis: no-mutant
                 return true; // agyis: no-mutant
             }
         }
-        if let Ok(prog_files) = std::env::var("ProgramFiles").map(std::path::PathBuf::from).and_then(|p| p.canonicalize()) {
-            if dir == prog_files || dir.starts_with(&prog_files) { // agyis: no-mutant
+        if let Ok(prog_files) = std::env::var("ProgramFiles")
+            .map(std::path::PathBuf::from)
+            .and_then(|p| p.canonicalize())
+        {
+            if dir == prog_files || dir.starts_with(&prog_files) {
+                // agyis: no-mutant
                 return true; // agyis: no-mutant
             }
         }
@@ -1505,11 +2319,17 @@ fn validate_and_delete_path(
 ) -> Result<(), String> {
     let is_in_download = download_dir.map(|d| target.starts_with(d)).unwrap_or(false);
     let is_in_app_data = app_data_dir.map(|d| target.starts_with(d)).unwrap_or(false);
-    let is_in_configured = configured_dir.map(|d| target.starts_with(d)).unwrap_or(false);
-    let is_in_custom = custom_target_dir.map(|d| target.starts_with(d)).unwrap_or(false);
+    let is_in_configured = configured_dir
+        .map(|d| target.starts_with(d))
+        .unwrap_or(false);
+    let is_in_custom = custom_target_dir
+        .map(|d| target.starts_with(d))
+        .unwrap_or(false);
 
     if !is_in_download && !is_in_app_data && !is_in_configured && !is_in_custom {
-        return Err("Permission denied: Target file is outside allowed download directories".to_string());
+        return Err(
+            "Permission denied: Target file is outside allowed download directories".to_string(),
+        );
     }
 
     if target.is_file() {
@@ -1529,7 +2349,8 @@ fn validate_and_delete_path(
         }
 
         if let Some(h) = home_dir {
-            if target.parent() == Some(h) { // agyis: no-mutant
+            if target.parent() == Some(h) {
+                // agyis: no-mutant
                 return Err("Cannot remove direct child folder of home directory".to_string());
             }
         }
@@ -1541,20 +2362,38 @@ fn validate_and_delete_path(
 }
 
 const SENSITIVE_HOME_DOTDIRS: &[&str] = &[
-    ".ssh",
-    ".gnupg",
-    ".config",
-    ".local",
-    ".pki",
-    ".aws",
-    ".kube",
-    ".gemini",
+    ".ssh", ".gnupg", ".mozilla", ".chrome", ".config", ".local", ".pki", ".aws", ".docker",
+    ".kube", ".gemini",
 ];
 
 const BLOCKED_OPEN_EXTENSIONS: &[&str] = &[
     "exe", "bat", "cmd", "com", "msi", "scr", "pif", "ps1", "vbs", "vbe", "js", "jse", "wsf",
-    "wsh", "sh", "bash", "zsh", "ksh", "csh", "desktop", "appimage", "run",
+    "wsh", "sh", "bash", "zsh", "ksh", "csh", "desktop", "appimage", "run", "py", "rb", "pl",
+    "php", "jar", "deb", "rpm", "dmg", "pkg", "hta", "lnk", "reg", "msc", "cpl", "html", "htm",
+    "svg", "command", "scpt",
 ];
+
+#[cfg(unix)]
+const SAFE_MEDIA_EXTENSIONS: &[&str] = &[
+    "mp4", "mkv", "webm", "avi", "mov", "flv", "wmv", "m4v", "ts", "mp3", "flac", "wav", "m4a",
+    "ogg", "opus", "aac", "wma", "jpg", "jpeg", "png", "webp", "gif", "bmp", "pdf", "txt", "srt",
+    "vtt", "ass", "ssa", "zip", "tar", "gz", "bz2", "xz", "7z", "rar",
+];
+
+#[cfg(unix)]
+fn is_unix_executable_blocked(path: &std::path::Path, mode: u32) -> bool {
+    if mode & 0o111 == 0 {
+        return false;
+    }
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase());
+    match ext {
+        Some(e) => !SAFE_MEDIA_EXTENSIONS.contains(&e.as_str()),
+        None => true,
+    }
+}
 
 fn is_sensitive_home_dotdir(dir: &std::path::Path, home_dir: Option<&std::path::Path>) -> bool {
     let check_under_home = |home: &std::path::Path| -> bool {
@@ -1606,7 +2445,10 @@ fn push_unique_allowed_root(
         return;
     }
     if let Ok(canon) = candidate.canonicalize() {
-        if canon.is_dir() && !is_forbidden_download_root(&canon, home_dir) && !roots.contains(&canon) {
+        if canon.is_dir()
+            && !is_forbidden_download_root(&canon, home_dir)
+            && !roots.contains(&canon)
+        {
             roots.push(canon);
         }
     }
@@ -1674,13 +2516,21 @@ fn resolve_allowed_download_roots_from_parts(
 }
 
 pub(crate) fn resolve_allowed_download_roots(app: &tauri::AppHandle) -> Vec<std::path::PathBuf> {
-    let home_dir = app.path().home_dir().ok().and_then(|h| h.canonicalize().ok());
+    let home_dir = app
+        .path()
+        .home_dir()
+        .ok()
+        .and_then(|h| h.canonicalize().ok());
     let download_dir = app.path().download_dir().ok();
     let configured_dir = app
         .store("settings.json")
         .ok()
         .and_then(|store| store.get("defaultDownloadDir"))
-        .and_then(|v| v.as_str().filter(|s| !s.trim().is_empty()).map(std::path::PathBuf::from));
+        .and_then(|v| {
+            v.as_str()
+                .filter(|s| !s.trim().is_empty())
+                .map(std::path::PathBuf::from)
+        });
     let meta_entries = app
         .store("download-meta.json")
         .ok()
@@ -1737,10 +2587,7 @@ fn validate_open_file_path(
     }
 
     let canonical = std::fs::canonicalize(p).map_err(|_| "File does not exist".to_string())?;
-    if !allowed_roots
-        .iter()
-        .any(|root| canonical.starts_with(root))
-    {
+    if !allowed_roots.iter().any(|root| canonical.starts_with(root)) {
         return Err(
             "Permission denied: Target file is outside allowed download directories".to_string(),
         );
@@ -1770,6 +2617,19 @@ fn validate_open_file_path(
         ));
     }
 
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(meta) = std::fs::metadata(&canonical) {
+            if is_unix_executable_blocked(&canonical, meta.permissions().mode()) {
+                return Err(
+                    "Permission denied: Refusing to open executable file with +x permission"
+                        .to_string(),
+                );
+            }
+        }
+    }
+
     Ok(canonical)
 }
 
@@ -1796,10 +2656,7 @@ fn validate_reveal_path(
 
     let canonical =
         std::fs::canonicalize(p).map_err(|_| "File or folder does not exist".to_string())?;
-    if !allowed_roots
-        .iter()
-        .any(|root| canonical.starts_with(root))
-    {
+    if !allowed_roots.iter().any(|root| canonical.starts_with(root)) {
         return Err(
             "Permission denied: Target path is outside allowed download directories".to_string(),
         );
@@ -1809,21 +2666,41 @@ fn validate_reveal_path(
 }
 
 #[tauri::command]
-fn delete_downloaded_file(app: tauri::AppHandle, path: String, custom_dir: Option<String>) -> Result<(), String> {
+fn delete_downloaded_file(
+    app: tauri::AppHandle,
+    path: String,
+    custom_dir: Option<String>,
+) -> Result<(), String> {
     if path.trim().is_empty() {
         return Ok(());
     }
 
-    let download_dir = app.path().download_dir().ok().and_then(|d| d.canonicalize().ok());
-    let app_data_dir = app.path().app_local_data_dir().ok().and_then(|d| d.canonicalize().ok());
-    let home_dir = app.path().home_dir().ok().and_then(|h| h.canonicalize().ok());
+    let download_dir = app
+        .path()
+        .download_dir()
+        .ok()
+        .and_then(|d| d.canonicalize().ok());
+    let app_data_dir = app
+        .path()
+        .app_local_data_dir()
+        .ok()
+        .and_then(|d| d.canonicalize().ok());
+    let home_dir = app
+        .path()
+        .home_dir()
+        .ok()
+        .and_then(|h| h.canonicalize().ok());
     let allowed_roots = resolve_allowed_download_roots(&app);
 
     let raw_configured_dir = app
         .store("settings.json")
         .ok()
         .and_then(|store| store.get("defaultDownloadDir"))
-        .and_then(|v| v.as_str().filter(|s| !s.trim().is_empty()).map(std::path::PathBuf::from))
+        .and_then(|v| {
+            v.as_str()
+                .filter(|s| !s.trim().is_empty())
+                .map(std::path::PathBuf::from)
+        })
         .and_then(|d| d.canonicalize().ok());
     let safe_configured_dir =
         raw_configured_dir.filter(|cd| !is_forbidden_download_root(cd, home_dir.as_deref()));
@@ -1860,7 +2737,10 @@ fn delete_downloaded_file(app: tauri::AppHandle, path: String, custom_dir: Optio
         return Ok(());
     }
 
-    let is_symlink = p.symlink_metadata().map(|m| m.file_type().is_symlink()).unwrap_or(false);
+    let is_symlink = p
+        .symlink_metadata()
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false);
     if is_symlink {
         // Defuse symlink attacks: delete the symlink itself without resolving its target
         let parent = match p.parent().and_then(|par| par.canonicalize().ok()) {
@@ -1868,15 +2748,27 @@ fn delete_downloaded_file(app: tauri::AppHandle, path: String, custom_dir: Optio
             None => return Err("Permission denied: Symlink parent cannot be resolved".to_string()),
         };
 
-        let is_in_download = download_dir.as_ref().map(|d| parent.starts_with(d)).unwrap_or(false); // agyis: no-mutant
-        let is_in_app_data = app_data_dir.as_ref().map(|d| parent.starts_with(d)).unwrap_or(false); // agyis: no-mutant
-        let is_in_configured = safe_configured_dir.as_ref().map(|d| parent.starts_with(d)).unwrap_or(false); // agyis: no-mutant
+        let is_in_download = download_dir
+            .as_ref()
+            .map(|d| parent.starts_with(d))
+            .unwrap_or(false); // agyis: no-mutant
+        let is_in_app_data = app_data_dir
+            .as_ref()
+            .map(|d| parent.starts_with(d))
+            .unwrap_or(false); // agyis: no-mutant
+        let is_in_configured = safe_configured_dir
+            .as_ref()
+            .map(|d| parent.starts_with(d))
+            .unwrap_or(false); // agyis: no-mutant
         let is_in_allowed = allowed_roots.iter().any(|r| parent.starts_with(r));
 
-        if is_in_download || is_in_app_data || is_in_configured || is_in_allowed { // agyis: no-mutant
+        if is_in_download || is_in_app_data || is_in_configured || is_in_allowed {
+            // agyis: no-mutant
             return std::fs::remove_file(&p).map_err(|e| e.to_string());
         } else {
-            return Err("Permission denied: Symlink is outside allowed download directories".to_string());
+            return Err(
+                "Permission denied: Symlink is outside allowed download directories".to_string(),
+            );
         }
     }
 
@@ -1896,7 +2788,7 @@ fn delete_downloaded_file(app: tauri::AppHandle, path: String, custom_dir: Optio
         download_dir.as_deref(),
         app_data_dir.as_deref(),
         safe_configured_dir.as_deref(), // agyis: no-mutant
-        effective_custom_dir, // agyis: no-mutant
+        effective_custom_dir,           // agyis: no-mutant
         home_dir.as_deref(),
     )
 }
@@ -1934,7 +2826,10 @@ fn open_file(app: tauri::AppHandle, path: String) -> Result<(), String> {
             )
         };
         if rc <= 32 {
-            return Err(format!("Failed to open file via ShellExecuteW (code {})", rc));
+            return Err(format!(
+                "Failed to open file via ShellExecuteW (code {})",
+                rc
+            ));
         }
     }
 
@@ -1999,9 +2894,28 @@ fn reveal_in_folder(app: tauri::AppHandle, path: String) -> Result<(), String> {
     Ok(())
 }
 
+fn check_file_exists_in_allowed_roots(
+    raw_path: &str,
+    allowed_roots: &[std::path::PathBuf],
+) -> bool {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() || raw_path.chars().any(|c| c.is_control()) {
+        return false;
+    }
+    let p = std::path::Path::new(trimmed);
+    if !p.is_absolute() {
+        return false;
+    }
+    let Ok(canonical) = std::fs::canonicalize(p) else {
+        return false;
+    };
+    allowed_roots.iter().any(|root| canonical.starts_with(root)) && canonical.exists()
+}
+
 #[tauri::command]
-fn check_downloaded_file_exists(path: String) -> bool {
-    std::path::Path::new(&path).exists()
+fn check_downloaded_file_exists(app: tauri::AppHandle, path: String) -> bool {
+    let allowed_roots = resolve_allowed_download_roots(&app);
+    check_file_exists_in_allowed_roots(&path, &allowed_roots)
 }
 
 #[cfg(target_os = "linux")]
@@ -2052,14 +2966,25 @@ for (var i = 0; i < workspace.windowList().length; i++) {
             if write_result.is_ok() {
                 let temp_path_str = temp_path.to_string_lossy().to_string();
                 let load_output = std::process::Command::new("qdbus6")
-                    .args(["org.kde.KWin", "/Scripting", "org.kde.kwin.Scripting.loadScript", &temp_path_str])
+                    .args([
+                        "org.kde.KWin",
+                        "/Scripting",
+                        "org.kde.kwin.Scripting.loadScript",
+                        &temp_path_str,
+                    ])
                     .output();
 
                 if let Ok(output) = load_output {
                     let script_id = String::from_utf8_lossy(&output.stdout).trim().to_string();
-                    if !script_id.is_empty() {
+                    let valid_script_id =
+                        !script_id.is_empty() && script_id.bytes().all(|b| b.is_ascii_digit());
+                    if valid_script_id {
                         let _ = std::process::Command::new("qdbus6")
-                            .args(["org.kde.KWin", &format!("/Scripting/Script{}", script_id), "org.kde.kwin.Script.run"])
+                            .args([
+                                "org.kde.KWin",
+                                &format!("/Scripting/Script{}", script_id),
+                                "org.kde.kwin.Script.run",
+                            ])
                             .status();
                     }
                     let _ = std::process::Command::new("qdbus6")
@@ -2068,13 +2993,23 @@ for (var i = 0; i < workspace.windowList().length; i++) {
 
                     std::thread::sleep(std::time::Duration::from_millis(200));
 
-                    if !script_id.is_empty() {
+                    if valid_script_id {
                         let _ = std::process::Command::new("qdbus6")
-                            .args(["org.kde.KWin", "/Scripting", "org.kde.kwin.Scripting.unloadScript", &script_id])
+                            .args([
+                                "org.kde.KWin",
+                                "/Scripting",
+                                "org.kde.kwin.Scripting.unloadScript",
+                                &script_id,
+                            ])
                             .status();
                     }
                     let _ = std::process::Command::new("qdbus6")
-                        .args(["org.kde.KWin", "/Scripting", "org.kde.kwin.Scripting.unloadScript", &temp_path_str])
+                        .args([
+                            "org.kde.KWin",
+                            "/Scripting",
+                            "org.kde.kwin.Scripting.unloadScript",
+                            &temp_path_str,
+                        ])
                         .status();
                 }
                 let _ = fs::remove_file(temp_path);
@@ -2096,15 +3031,87 @@ fn activate_app_window(app_handle: &tauri::AppHandle) {
     }
 }
 
+fn is_safe_downloads_folder_candidate(
+    dir: &std::path::Path,
+    home_dir: Option<&std::path::Path>,
+) -> bool {
+    if dir.as_os_str().is_empty() || !dir.is_absolute() {
+        return false;
+    }
+    if dir
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return false;
+    }
+    if let Ok(canon) = dir.canonicalize() {
+        return !is_forbidden_download_root(&canon, home_dir);
+    }
+    let Some(existing_ancestor) = dir.ancestors().skip(1).find(|anc| anc.exists()) else {
+        return false;
+    };
+    let Ok(canon_ancestor) = existing_ancestor.canonicalize() else {
+        return false;
+    };
+    if is_forbidden_download_root(&canon_ancestor, home_dir) {
+        return false;
+    }
+    // Also reject sensitive dotdirs even before they exist on disk
+    if let Ok(rel) = dir.strip_prefix(existing_ancestor) {
+        let joined = canon_ancestor.join(rel);
+        if is_sensitive_home_dotdir(&joined, home_dir) {
+            return false;
+        }
+    }
+    true
+}
+
+fn resolve_safe_downloads_folder(
+    configured_dir: Option<std::path::PathBuf>,
+    system_download_dir: Option<std::path::PathBuf>,
+    home_dir: Option<&std::path::Path>,
+) -> Option<std::path::PathBuf> {
+    if let Some(conf) = configured_dir {
+        if is_safe_downloads_folder_candidate(&conf, home_dir) {
+            let _ = fs::create_dir_all(&conf);
+            if let Ok(canon) = conf.canonicalize() {
+                if canon.is_dir() && !is_forbidden_download_root(&canon, home_dir) {
+                    return Some(canon);
+                }
+            }
+        }
+    }
+    if let Some(sys) = system_download_dir {
+        if is_safe_downloads_folder_candidate(&sys, home_dir) {
+            let _ = fs::create_dir_all(&sys);
+            if let Ok(canon) = sys.canonicalize() {
+                if canon.is_dir() && !is_forbidden_download_root(&canon, home_dir) {
+                    return Some(canon);
+                }
+            }
+        }
+    }
+    None
+}
+
 fn open_downloads_folder(app: &tauri::AppHandle) {
+    let home_dir = app
+        .path()
+        .home_dir()
+        .ok()
+        .and_then(|h| h.canonicalize().ok());
     let configured_dir = app
         .store("settings.json")
         .ok()
         .and_then(|store| store.get("defaultDownloadDir"))
-        .and_then(|v| v.as_str().filter(|s| !s.trim().is_empty()).map(std::path::PathBuf::from));
+        .and_then(|v| {
+            v.as_str()
+                .filter(|s| !s.trim().is_empty())
+                .map(std::path::PathBuf::from)
+        });
     let sys_dir = app.path().download_dir().ok();
 
-    if let Some(dir) = resolve_downloads_folder(configured_dir, sys_dir) {
+    if let Some(dir) = resolve_safe_downloads_folder(configured_dir, sys_dir, home_dir.as_deref()) {
         #[allow(deprecated)]
         let _ = app.shell().open(dir.to_string_lossy().to_string(), None);
     }
@@ -2175,7 +3182,10 @@ fn paths_refer_to_same_dir(a: &std::path::Path, b: &std::path::Path) -> bool {
 }
 
 #[cfg(target_os = "linux")]
-fn has_system_desktop_entry(data_dirs: &[std::path::PathBuf], user_data_dir: &std::path::Path) -> bool {
+fn has_system_desktop_entry(
+    data_dirs: &[std::path::PathBuf],
+    user_data_dir: &std::path::Path,
+) -> bool {
     let candidate_names = [
         "purrfect-download-manager.desktop",
         "Purrfect Download Manager.desktop",
@@ -2187,7 +3197,9 @@ fn has_system_desktop_entry(data_dirs: &[std::path::PathBuf], user_data_dir: &st
         .filter(|dir| !paths_refer_to_same_dir(dir, user_data_dir))
         .any(|dir| {
             let apps_dir = dir.join("applications");
-            candidate_names.iter().any(|name| apps_dir.join(name).is_file())
+            candidate_names
+                .iter()
+                .any(|name| apps_dir.join(name).is_file())
         })
 }
 
@@ -2200,17 +3212,39 @@ fn is_pdm_generated_desktop_file(content: &str) -> bool {
 }
 
 #[cfg(target_os = "linux")]
-fn format_desktop_exec_arg(path: &std::path::Path) -> String {
+fn format_desktop_exec_arg(path: &std::path::Path) -> Result<String, String> {
     let s = path.to_string_lossy();
-    let needs_quoting = s.chars().any(|c| {
-        c.is_whitespace() || matches!(c, '"' | '\'' | '\\' | '$' | '`' | '>' | '<' | '~' | '|' | '&' | ';' | '*' | '?' | '#' | '(' | ')')
+    if s.chars().any(|c| c == '\n' || c == '\r' || c == '\0') {
+        return Err("Executable path contains disallowed newline or NUL character".to_string());
+    }
+    let escaped_percent = s.replace('%', "%%");
+    let needs_quoting = escaped_percent.chars().any(|c| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '"' | '\''
+                    | '\\'
+                    | '$'
+                    | '`'
+                    | '>'
+                    | '<'
+                    | '~'
+                    | '|'
+                    | '&'
+                    | ';'
+                    | '*'
+                    | '?'
+                    | '#'
+                    | '('
+                    | ')'
+            )
     });
     if !needs_quoting {
-        return s.into_owned();
+        return Ok(escaped_percent);
     }
-    let mut escaped = String::with_capacity(s.len() + 2);
+    let mut escaped = String::with_capacity(escaped_percent.len() + 2);
     escaped.push('"');
-    for ch in s.chars() {
+    for ch in escaped_percent.chars() {
         match ch {
             '"' | '$' | '`' | '\\' => {
                 escaped.push('\\');
@@ -2220,19 +3254,19 @@ fn format_desktop_exec_arg(path: &std::path::Path) -> String {
         }
     }
     escaped.push('"');
-    escaped
+    Ok(escaped)
 }
 
 #[cfg(target_os = "linux")]
-fn build_user_desktop_entry(exec_path: &std::path::Path, no_display: bool) -> String {
-    let exec_str = format_desktop_exec_arg(exec_path);
+fn build_user_desktop_entry(exec_path: &std::path::Path, no_display: bool) -> Option<String> {
+    let exec_str = format_desktop_exec_arg(exec_path).ok()?;
     let wm_class = exec_path
         .file_name()
         .and_then(|n| n.to_str())
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.is_empty() && !s.chars().any(|c| c == '\n' || c == '\r' || c == '\0'))
         .unwrap_or("PurrfectDownloadManager");
     let no_display_line = if no_display { "NoDisplay=true\n" } else { "" };
-    format!(
+    Some(format!(
         "[Desktop Entry]\n\
 Name=Purrfect Download Manager\n\
 Comment=Fast and aesthetic download manager\n\
@@ -2242,7 +3276,7 @@ Type=Application\n\
 StartupWMClass={wm_class}\n\
 Terminal=false\n\
 {no_display_line}Categories=Network;FileTransfer;\n"
-    )
+    ))
 }
 
 #[cfg(target_os = "linux")]
@@ -2290,9 +3324,18 @@ fn sync_linux_user_desktop_entry(
     let _ = fs::create_dir_all(&apps_dir);
 
     let icon_variants: [(&str, &[u8]); 3] = [
-        ("icons/hicolor/128x128/apps", include_bytes!("../icons/128x128.png")),
-        ("icons/hicolor/256x256/apps", include_bytes!("../icons/128x128@2x.png")),
-        ("icons/hicolor/512x512/apps", include_bytes!("../icons/icon.png")),
+        (
+            "icons/hicolor/128x128/apps",
+            include_bytes!("../icons/128x128.png"),
+        ),
+        (
+            "icons/hicolor/256x256/apps",
+            include_bytes!("../icons/128x128@2x.png"),
+        ),
+        (
+            "icons/hicolor/512x512/apps",
+            include_bytes!("../icons/icon.png"),
+        ),
     ];
 
     for (rel_path, bytes) in icon_variants {
@@ -2305,12 +3348,13 @@ fn sync_linux_user_desktop_entry(
     if let Some(exe) = exec_path {
         let is_ephemeral_path = exe.starts_with("/tmp") || exe.starts_with("/var/tmp");
         let no_display = is_debug_build || is_ephemeral_path;
-        let desktop_content = build_user_desktop_entry(exe, no_display);
-        let needs_write = fs::read_to_string(&primary_desktop)
-            .map(|existing| existing != desktop_content)
-            .unwrap_or(true);
-        if needs_write && fs::write(&primary_desktop, desktop_content).is_ok() {
-            changed = true;
+        if let Some(desktop_content) = build_user_desktop_entry(exe, no_display) {
+            let needs_write = fs::read_to_string(&primary_desktop)
+                .map(|existing| existing != desktop_content)
+                .unwrap_or(true);
+            if needs_write && fs::write(&primary_desktop, desktop_content).is_ok() {
+                changed = true;
+            }
         }
     } else if remove_stale_pdm_desktop_file(&primary_desktop) {
         changed = true;
@@ -2320,16 +3364,20 @@ fn sync_linux_user_desktop_entry(
 }
 
 #[cfg(target_os = "linux")]
-fn ensure_linux_desktop_window_rules() {
+fn ensure_linux_desktop_window_rules(enable_kwin_focus_rule: bool) {
     let is_kde = std::env::var("XDG_CURRENT_DESKTOP")
         .map(|d| d.to_uppercase().contains("KDE"))
         .unwrap_or(false);
 
     std::thread::spawn(move || {
-        let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
-        let data_dir = std::env::var("XDG_DATA_HOME")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|_| std::path::PathBuf::from(&home).join(".local/share"));
+        let data_dir =
+            if let Some(xdg) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
+                std::path::PathBuf::from(xdg)
+            } else if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+                std::path::PathBuf::from(home).join(".local/share")
+            } else {
+                return;
+            };
 
         let system_dirs = system_xdg_data_dirs();
         let exec_path = std::env::var_os("APPIMAGE")
@@ -2347,32 +3395,89 @@ fn ensure_linux_desktop_window_rules() {
         if desktop_changed {
             let apps_dir = data_dir.join("applications");
             let _ = std::process::Command::new("kbuildsycoca6").status();
-            let _ = std::process::Command::new("update-desktop-database").arg(&apps_dir).status();
+            let _ = std::process::Command::new("update-desktop-database")
+                .arg(&apps_dir)
+                .status();
         }
 
-        if is_kde {
-            // Configure KWin Focus Stealing Prevention bypass rule for PurrfectDownloadManager
-            // so intercepted downloads reliably auto-pop, unminimize, and focus above browsers.
+        // Only write global KWin rules when explicitly opted in by the user.
+        if is_kde && enable_kwin_focus_rule {
             let _ = std::process::Command::new("kwriteconfig6")
-                .args(["--file", "kwinrulesrc", "--group", "pdm-focus", "--key", "Description", "Purrfect Download Manager Focus Rule"])
+                .args([
+                    "--file",
+                    "kwinrulesrc",
+                    "--group",
+                    "pdm-focus",
+                    "--key",
+                    "Description",
+                    "Purrfect Download Manager Focus Rule",
+                ])
                 .status();
             let _ = std::process::Command::new("kwriteconfig6")
-                .args(["--file", "kwinrulesrc", "--group", "pdm-focus", "--key", "wmclass", "PurrfectDownloadManager|purrfect-download-manager"])
+                .args([
+                    "--file",
+                    "kwinrulesrc",
+                    "--group",
+                    "pdm-focus",
+                    "--key",
+                    "wmclass",
+                    "PurrfectDownloadManager|purrfect-download-manager",
+                ])
                 .status();
             let _ = std::process::Command::new("kwriteconfig6")
-                .args(["--file", "kwinrulesrc", "--group", "pdm-focus", "--key", "wmclassmatch", "3"])
+                .args([
+                    "--file",
+                    "kwinrulesrc",
+                    "--group",
+                    "pdm-focus",
+                    "--key",
+                    "wmclassmatch",
+                    "3",
+                ])
                 .status();
             let _ = std::process::Command::new("kwriteconfig6")
-                .args(["--file", "kwinrulesrc", "--group", "pdm-focus", "--key", "focusstealing", "0"])
+                .args([
+                    "--file",
+                    "kwinrulesrc",
+                    "--group",
+                    "pdm-focus",
+                    "--key",
+                    "focusstealing",
+                    "0",
+                ])
                 .status();
             let _ = std::process::Command::new("kwriteconfig6")
-                .args(["--file", "kwinrulesrc", "--group", "pdm-focus", "--key", "focusstealingrule", "2"])
+                .args([
+                    "--file",
+                    "kwinrulesrc",
+                    "--group",
+                    "pdm-focus",
+                    "--key",
+                    "focusstealingrule",
+                    "2",
+                ])
                 .status();
             let _ = std::process::Command::new("kwriteconfig6")
-                .args(["--file", "kwinrulesrc", "--group", "pdm-focus", "--key", "above", "--delete"])
+                .args([
+                    "--file",
+                    "kwinrulesrc",
+                    "--group",
+                    "pdm-focus",
+                    "--key",
+                    "above",
+                    "--delete",
+                ])
                 .status();
             let _ = std::process::Command::new("kwriteconfig6")
-                .args(["--file", "kwinrulesrc", "--group", "pdm-focus", "--key", "aboverule", "--delete"])
+                .args([
+                    "--file",
+                    "kwinrulesrc",
+                    "--group",
+                    "pdm-focus",
+                    "--key",
+                    "aboverule",
+                    "--delete",
+                ])
                 .status();
 
             let _ = std::process::Command::new("qdbus6")
@@ -2380,6 +3485,79 @@ fn ensure_linux_desktop_window_rules() {
                 .status();
         }
     });
+}
+
+const STALE_ARIA2_RPC_CONF_MAX_AGE: std::time::Duration =
+    std::time::Duration::from_secs(24 * 60 * 60);
+
+fn parse_aria2_rpc_conf_pid(file_name: &str) -> Option<u32> {
+    let rest = file_name
+        .strip_prefix("aria2-rpc-")?
+        .strip_suffix(".conf")?;
+    if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    rest.parse::<u32>().ok().filter(|&pid| pid > 0)
+}
+
+fn should_remove_stale_aria2_rpc_conf(
+    file_pid: u32,
+    current_pid: u32,
+    age: Option<std::time::Duration>,
+    is_alive: bool,
+) -> bool {
+    if file_pid == current_pid {
+        return false;
+    }
+    if !is_alive {
+        return true;
+    }
+    age.is_some_and(|a| a > STALE_ARIA2_RPC_CONF_MAX_AGE)
+}
+
+#[cfg(unix)]
+fn is_process_alive_unix(pid: u32) -> bool {
+    if pid == 0 || pid > i32::MAX as u32 {
+        return false;
+    }
+    let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
+    if rc == 0 {
+        return true;
+    }
+    std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+}
+
+fn cleanup_stale_aria2_rpc_confs(dir: &std::path::Path, current_pid: u32) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        let Some(file_pid) = parse_aria2_rpc_conf_pid(name_str) else {
+            continue;
+        };
+        if file_pid == current_pid {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            continue;
+        }
+        let age = meta.modified().ok().and_then(|m| m.elapsed().ok());
+        #[cfg(unix)]
+        let alive = is_process_alive_unix(file_pid);
+        #[cfg(not(unix))]
+        let alive = true;
+        if should_remove_stale_aria2_rpc_conf(file_pid, current_pid, age, alive) {
+            let _ = fs::remove_file(&path);
+        }
+    }
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -2393,7 +3571,10 @@ pub fn run() {
             Ok(SingleInstanceAcquireResult::ForwardedToExisting) => {
                 return;
             }
-            Ok(SingleInstanceAcquireResult::Primary { listener, cleanup_guard }) => {
+            Ok(SingleInstanceAcquireResult::Primary {
+                listener,
+                cleanup_guard,
+            }) => {
                 // Start accepting IPC connections immediately before Tauri/WebKit init
                 // so concurrent launches never time out waiting for .setup().
                 let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<SingleInstanceCommand>();
@@ -2402,12 +3583,20 @@ pub fn run() {
                 });
                 (
                     Some(cmd_rx),
-                    Some(std::sync::Arc::new(std::sync::Mutex::new(Some(cleanup_guard)))),
+                    Some(std::sync::Arc::new(std::sync::Mutex::new(Some(
+                        cleanup_guard,
+                    )))),
                 )
             }
             Err(err) => {
-                log::warn!("Single-instance guard unavailable, continuing startup: {}", err);
-                eprintln!("Single-instance guard unavailable, continuing startup: {}", err);
+                log::warn!(
+                    "Single-instance guard unavailable, continuing startup: {}",
+                    err
+                );
+                eprintln!(
+                    "Single-instance guard unavailable, continuing startup: {}",
+                    err
+                );
                 (None, None)
             }
         }
@@ -2415,6 +3604,10 @@ pub fn run() {
 
     #[cfg(unix)]
     let cleanup_guard_for_run = single_instance_cleanup_guard.clone();
+    let aria2_conf_cleanup: Arc<std::sync::Mutex<Option<std::path::PathBuf>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let aria2_conf_for_setup = Arc::clone(&aria2_conf_cleanup);
+    let aria2_conf_for_exit = Arc::clone(&aria2_conf_cleanup);
 
     tauri::Builder::default()
     .plugin(tauri_plugin_autostart::Builder::new().build())
@@ -2423,7 +3616,6 @@ pub fn run() {
     .plugin(tauri_plugin_dialog::init())
     .plugin(tauri_plugin_notification::init())
     .plugin(tauri_plugin_shell::init())
-    .plugin(tauri_plugin_fs::init())
     .on_window_event(|window, event| match event {
       WindowEvent::Focused(true) => {
           #[cfg(target_os = "linux")]
@@ -2450,7 +3642,7 @@ pub fn run() {
             app.exit(0);
         }
       }
-      WindowEvent::Resized(_) => {
+      WindowEvent::Resized(_) if window.is_minimized().unwrap_or(false) => {
           let app = window.app_handle();
           let minimize_to_tray = app
               .store("settings.json")
@@ -2459,7 +3651,7 @@ pub fn run() {
               .and_then(|v| v.as_bool())
               .unwrap_or(false);
 
-          if minimize_to_tray && window.is_minimized().unwrap_or(false) {
+          if minimize_to_tray {
               let _ = window.hide();
           }
       }
@@ -2467,7 +3659,33 @@ pub fn run() {
     })
     .setup(move |app| {
       #[cfg(target_os = "linux")]
-      ensure_linux_desktop_window_rules();
+      {
+          let enable_kwin_focus_rule = app
+              .store("settings.json")
+              .ok()
+              .and_then(|store| store.get("enableKwinFocusRule"))
+              .and_then(|v| v.as_bool())
+              .unwrap_or(false);
+          ensure_linux_desktop_window_rules(enable_kwin_focus_rule);
+      }
+
+      let rust_config_dir = resolve_rust_config_dir(app.handle()).map_err(|err| {
+          log::error!("{}", err);
+          std::io::Error::other(err)
+      })?;
+      let legacy_allowed_ids = read_legacy_allowed_extension_ids(app.handle());
+      let bridge_state = load_or_init_bridge_config(
+          rust_config_dir.join("bridge-config.json"),
+          legacy_allowed_ids,
+      )
+      .map_err(|err| {
+          log::error!("Failed to initialize bridge config: {}", err);
+          std::io::Error::other(err)
+      })?;
+      app.manage(Arc::clone(&bridge_state));
+
+      let secrets_state = load_or_init_secrets(rust_config_dir.join("secrets.json"));
+      app.manage(secrets_state);
 
       app.manage(StartupActionState::new(initial_cli_command));
 
@@ -2505,7 +3723,7 @@ pub fn run() {
             .build(),
         )?;
       }
-      
+
       let status_i = MenuItem::with_id(app, "status", "Purrfect DL — Ready", false, None::<&str>)?;
       app.manage(TrayStatusItem(status_i.clone()));
       let show_i = MenuItem::with_id(app, "show", "Open Dashboard", true, None::<&str>)?;
@@ -2513,32 +3731,32 @@ pub fn run() {
       let pause_all_i = MenuItem::with_id(app, "pause-all", "Pause All", true, None::<&str>)?;
       let resume_all_i = MenuItem::with_id(app, "resume-all", "Resume All", true, None::<&str>)?;
       let open_downloads_i = MenuItem::with_id(app, "open-downloads", "Open Downloads Folder", true, None::<&str>)?;
-      
+
       let autostart_manager = app.autolaunch();
       let is_autostart = autostart_manager.is_enabled().unwrap_or(false);
       let start_on_boot_i = CheckMenuItem::with_id(app, "start-on-boot", "Start on Boot", true, is_autostart, None::<&str>)?;
       app.manage(TrayStartOnBootItem(start_on_boot_i.clone()));
-      
+
       let quit_i = MenuItem::with_id(app, "quit", "Exit", true, None::<&str>)?;
-      
+
       let separator = PredefinedMenuItem::separator(app)?;
-      
+
       let menu = Menu::with_items(app, &[
           &status_i,
           &separator,
-          &show_i, 
-          &separator, 
-          &new_download_i, 
-          &separator, 
-          &pause_all_i, 
-          &resume_all_i, 
-          &separator, 
-          &open_downloads_i, 
-          &start_on_boot_i, 
-          &separator, 
+          &show_i,
+          &separator,
+          &new_download_i,
+          &separator,
+          &pause_all_i,
+          &resume_all_i,
+          &separator,
+          &open_downloads_i,
+          &start_on_boot_i,
+          &separator,
           &quit_i
       ])?;
-      
+
       let mut tray_builder = TrayIconBuilder::with_id("main");
       if let Some(icon) = app.default_window_icon() {
           tray_builder = tray_builder.icon(icon.clone());
@@ -2658,14 +3876,17 @@ pub fn run() {
           port: aria2_port,
           secret: secret_token.clone(),
       });
-      app.manage(Aria2Secret(secret_token.clone()));
 
       if aria2_port > 0 {
-          let secret_arg = format!("--rpc-secret={}", secret_token);
           let port_arg = format!("--rpc-listen-port={}", aria2_port);
 
-          let download_dir = app.handle().path().download_dir().unwrap_or_default();
-          let dir_arg = format!("--dir={}", download_dir.to_string_lossy());
+          let dir_arg = app
+              .handle()
+              .path()
+              .download_dir()
+              .ok()
+              .filter(|d| !d.as_os_str().is_empty())
+              .map(|d| format!("--dir={}", d.to_string_lossy()));
 
           let app_local_data_dir = app.handle().path().app_local_data_dir().map_err(|err| {
               log::error!("Failed to resolve app_local_data_dir: {}", err);
@@ -2681,10 +3902,17 @@ pub fn run() {
                   err
               })?;
           }
-          
+
           let session_file = app_local_data_dir.join("session.txt");
           if !session_file.exists() {
-              fs::File::create(&session_file).map_err(|err| {
+              let mut opts = fs::OpenOptions::new();
+              opts.write(true).create_new(true);
+              #[cfg(unix)]
+              {
+                  use std::os::unix::fs::OpenOptionsExt;
+                  opts.mode(0o600);
+              }
+              opts.open(&session_file).map_err(|err| {
                   log::error!(
                       "Failed to create aria2 session file '{}': {}",
                       session_file.display(),
@@ -2692,17 +3920,48 @@ pub fn run() {
                   );
                   err
               })?;
+          } else {
+              ensure_file_mode_0600(&session_file);
           }
           let session_arg = format!("--save-session={}", session_file.to_string_lossy());
           let input_file_arg = format!("--input-file={}", session_file.to_string_lossy());
 
+          // Keep rpc-secret off process argv by writing it to a 0600 temp conf file.
           let current_pid = std::process::id();
+          cleanup_stale_aria2_rpc_confs(&app_local_data_dir, current_pid);
+          let rpc_conf_path = app_local_data_dir.join(format!("aria2-rpc-{}.conf", current_pid));
+          let _ = fs::remove_file(&rpc_conf_path);
+          {
+              use std::io::Write;
+              let mut conf_opts = fs::OpenOptions::new();
+              conf_opts.write(true).create_new(true);
+              #[cfg(unix)]
+              {
+                  use std::os::unix::fs::OpenOptionsExt;
+                  conf_opts.mode(0o600);
+              }
+              let mut conf_file = conf_opts.open(&rpc_conf_path).map_err(|err| {
+                  log::error!(
+                      "Failed to create aria2 RPC conf file '{}': {}",
+                      rpc_conf_path.display(),
+                      err
+                  );
+                  err
+              })?;
+              writeln!(conf_file, "rpc-secret={}", secret_token)?;
+              conf_file.sync_all()?;
+          }
+          if let Ok(mut guard) = aria2_conf_for_setup.lock() {
+              *guard = Some(rpc_conf_path.clone());
+          }
+          let conf_arg = format!("--conf-path={}", rpc_conf_path.to_string_lossy());
+
           let stop_with_process_arg = format!("--stop-with-process={}", current_pid);
 
-          let aria2_args = [
-              "--enable-rpc", 
-              "--rpc-listen-all=false", 
-              &port_arg, 
+          let mut aria2_args: Vec<&str> = vec![
+              "--enable-rpc",
+              "--rpc-listen-all=false",
+              &port_arg,
               "--check-certificate=true",
               "--file-allocation=falloc",
               "--save-session-interval=10",
@@ -2716,13 +3975,18 @@ pub fn run() {
               &stop_with_process_arg,
               &session_arg,
               &input_file_arg,
-              &dir_arg,
-              &secret_arg,
-              "--user-agent=Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36"
+              &conf_arg,
+              "--user-agent=Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36",
           ];
+          if let Some(ref d) = dir_arg {
+              aria2_args.push(d.as_str());
+          }
 
           // Try bundled pdm-aria2c sidecar first; fall back to system aria2c if spawn fails
-          let sidecar_spawn = app.shell().sidecar("pdm-aria2c").and_then(|cmd| cmd.args(aria2_args).spawn());
+          let sidecar_spawn = app
+              .shell()
+              .sidecar("pdm-aria2c")
+              .and_then(|cmd| cmd.args(aria2_args.clone()).spawn());
           let final_spawn = match sidecar_spawn {
               Ok(child) => Ok(child),
               Err(err) => {
@@ -2786,10 +4050,15 @@ pub fn run() {
               }
           }
       }
-      
+
       let app_handle = app.handle().clone();
+      let bridge_for_server = Arc::clone(&bridge_state);
       thread::spawn(move || {
-          let server = match bind_extension_http_server(6801, 6810, aria2_port) {
+          let server = match bind_extension_http_server(
+              BRIDGE_PORT_RANGE[0],
+              BRIDGE_PORT_RANGE[1],
+              aria2_port,
+          ) {
               Some(s) => s,
               None => {
                   eprintln!("Failed to bind to any port in range 6801-6810");
@@ -2801,9 +4070,9 @@ pub fn run() {
               .to_ip()
               .map(|addr| addr.port())
               .unwrap_or(0);
-          run_extension_http_server(server, bound_port, app_handle);
+          run_extension_http_server(server, bound_port, app_handle, bridge_for_server);
       });
-      
+
       Ok(())
     })
     .invoke_handler(tauri::generate_handler![
@@ -2819,6 +4088,12 @@ pub fn run() {
         get_aria2_secret,
         get_aria2_config,
         get_aria2_error,
+        get_bridge_config,
+        regenerate_bridge_token,
+        set_allowed_extension_ids,
+        get_safe_browsing_api_key,
+        set_safe_browsing_api_key,
+        fetch_public_url,
         get_system_drives,
         register_range_proxy_target,
         sidecars::ytdlp_extract_info,
@@ -2828,17 +4103,25 @@ pub fn run() {
     .build(tauri::generate_context!())
     .expect("error while building tauri application")
     .run(move |_app_handle, event| {
-        #[cfg(unix)]
         if let tauri::RunEvent::Exit = event {
+            if let Ok(mut conf_opt) = aria2_conf_for_exit.lock() {
+                if let Some(conf_path) = conf_opt.take() {
+                    let _ = fs::remove_file(conf_path);
+                }
+            }
+            #[cfg(unix)]
             if let Some(ref guard_arc) = cleanup_guard_for_run {
                 if let Ok(mut guard_opt) = guard_arc.lock() {
                     drop(guard_opt.take());
                 }
             }
         }
-        #[cfg(not(unix))]
-        let _ = event;
     });
+    if let Ok(mut conf_opt) = aria2_conf_cleanup.lock() {
+        if let Some(conf_path) = conf_opt.take() {
+            let _ = fs::remove_file(conf_path);
+        }
+    }
     #[cfg(unix)]
     drop(single_instance_cleanup_guard);
 }
@@ -2850,7 +4133,8 @@ mod tests {
 
     #[test]
     fn test_delete_file_in_allowed_directory() {
-        let temp_dir = std::env::temp_dir().join(format!("pdm_test_allowed_{}", std::process::id()));
+        let temp_dir =
+            std::env::temp_dir().join(format!("pdm_test_allowed_{}", std::process::id()));
         fs::create_dir_all(&temp_dir).unwrap();
         let test_file = temp_dir.join("test_file.txt");
         fs::write(&test_file, b"content").unwrap();
@@ -2867,8 +4151,10 @@ mod tests {
 
     #[test]
     fn test_delete_file_outside_allowed_directory_rejected() {
-        let temp_dir = std::env::temp_dir().join(format!("pdm_test_outside_{}", std::process::id()));
-        let foreign_dir = std::env::temp_dir().join(format!("pdm_test_foreign_{}", std::process::id()));
+        let temp_dir =
+            std::env::temp_dir().join(format!("pdm_test_outside_{}", std::process::id()));
+        let foreign_dir =
+            std::env::temp_dir().join(format!("pdm_test_foreign_{}", std::process::id()));
         fs::create_dir_all(&temp_dir).unwrap();
         fs::create_dir_all(&foreign_dir).unwrap();
 
@@ -2915,7 +4201,9 @@ mod tests {
 
         let res = validate_and_delete_path(&target, None, None, None, Some(&allowed), None);
         assert!(res.is_err());
-        assert!(res.unwrap_err().contains("Cannot remove root download directory"));
+        assert!(res
+            .unwrap_err()
+            .contains("Cannot remove root download directory"));
         assert!(allowed.exists());
 
         let _ = fs::remove_dir_all(temp_dir);
@@ -2923,14 +4211,22 @@ mod tests {
 
     #[test]
     fn test_refuse_delete_home_directory() {
-        let temp_dir = std::env::temp_dir().join(format!("pdm_test_home_sub_{}", std::process::id()));
+        let temp_dir =
+            std::env::temp_dir().join(format!("pdm_test_home_sub_{}", std::process::id()));
         let fake_home = temp_dir.join("fake_home");
         fs::create_dir_all(&fake_home).unwrap();
 
         let home_target = fake_home.canonicalize().unwrap();
         let allowed = temp_dir.canonicalize().unwrap();
 
-        let res = validate_and_delete_path(&home_target, None, None, None, Some(&allowed), Some(&home_target));
+        let res = validate_and_delete_path(
+            &home_target,
+            None,
+            None,
+            None,
+            Some(&allowed),
+            Some(&home_target),
+        );
         assert!(res.is_err());
         assert!(res.unwrap_err().contains("Cannot remove")); // agyis: no-mutant
         assert!(home_target.exists());
@@ -2939,8 +4235,10 @@ mod tests {
     }
 
     #[test]
-    fn test_refuse_delete_direct_child_of_home() { // agyis: no-mutant
-        let temp_dir = std::env::temp_dir().join(format!("pdm_test_child_home_{}", std::process::id()));
+    fn test_refuse_delete_direct_child_of_home() {
+        // agyis: no-mutant
+        let temp_dir =
+            std::env::temp_dir().join(format!("pdm_test_child_home_{}", std::process::id()));
         let fake_home = temp_dir.join("user_home");
         let ssh_dir = fake_home.join(".ssh");
         fs::create_dir_all(&ssh_dir).unwrap();
@@ -2949,16 +4247,26 @@ mod tests {
         let ssh_canon = ssh_dir.canonicalize().unwrap();
         let allowed = temp_dir.canonicalize().unwrap();
 
-        let res = validate_and_delete_path(&ssh_canon, None, None, None, Some(&allowed), Some(&home_canon));
+        let res = validate_and_delete_path(
+            &ssh_canon,
+            None,
+            None,
+            None,
+            Some(&allowed),
+            Some(&home_canon),
+        );
         assert!(res.is_err()); // agyis: no-mutant
-        assert!(res.unwrap_err().contains("Cannot remove direct child folder of home directory")); // agyis: no-mutant
+        assert!(res
+            .unwrap_err()
+            .contains("Cannot remove direct child folder of home directory")); // agyis: no-mutant
         assert!(ssh_canon.exists()); // agyis: no-mutant
 
         let _ = fs::remove_dir_all(temp_dir);
     }
 
     #[test]
-    fn test_is_forbidden_root_or_system_dir() { // agyis: no-mutant
+    fn test_is_forbidden_root_or_system_dir() {
+        // agyis: no-mutant
         let root = std::path::Path::new("/");
         assert!(is_forbidden_root_or_system_dir(root, None)); // agyis: no-mutant
 
@@ -2972,7 +4280,8 @@ mod tests {
             }
         }
 
-        let temp_dir = std::env::temp_dir().join(format!("pdm_test_safe_sub_{}", std::process::id()));
+        let temp_dir =
+            std::env::temp_dir().join(format!("pdm_test_safe_sub_{}", std::process::id()));
         let safe_sub = temp_dir.join("Downloads").join("custom");
         fs::create_dir_all(&safe_sub).unwrap();
         let safe_canon = safe_sub.canonicalize().unwrap();
@@ -2983,11 +4292,14 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn test_symlink_unlinked_without_touching_target() { // agyis: no-mutant
+    fn test_symlink_unlinked_without_touching_target() {
+        // agyis: no-mutant
         use std::os::unix::fs::symlink;
 
-        let temp_dir = std::env::temp_dir().join(format!("pdm_test_symlink_{}", std::process::id()));
-        let foreign_dir = std::env::temp_dir().join(format!("pdm_test_foreign_file_{}", std::process::id()));
+        let temp_dir =
+            std::env::temp_dir().join(format!("pdm_test_symlink_{}", std::process::id()));
+        let foreign_dir =
+            std::env::temp_dir().join(format!("pdm_test_foreign_file_{}", std::process::id()));
         let download_dir = temp_dir.join("downloads");
         fs::create_dir_all(&download_dir).unwrap();
         fs::create_dir_all(&foreign_dir).unwrap();
@@ -2999,7 +4311,11 @@ mod tests {
         symlink(&sensitive_file, &link_path).unwrap(); // agyis: no-mutant
 
         // Verify link is detected as symlink
-        assert!(link_path.symlink_metadata().unwrap().file_type().is_symlink()); // agyis: no-mutant
+        assert!(link_path
+            .symlink_metadata()
+            .unwrap()
+            .file_type()
+            .is_symlink()); // agyis: no-mutant
 
         // Deleting the symlink via safe remove file or unlinking logic should leave target intact
         assert!(fs::remove_file(&link_path).is_ok()); // agyis: no-mutant
@@ -3030,20 +4346,25 @@ mod tests {
         let token2 = generate_ephemeral_token().expect("CSPRNG token2");
         assert_eq!(token1.len(), 32);
         assert_eq!(token2.len(), 32);
-        assert!(token1.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
-        assert!(token2.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+        assert!(token1
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+        assert!(token2
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
         assert_ne!(token1, token2);
     }
 
     #[test]
     fn test_resolve_downloads_folder_custom_preferred() {
-        let temp_dir = std::env::temp_dir().join(format!("pdm_test_custom_dl_{}", std::process::id()));
+        let temp_dir =
+            std::env::temp_dir().join(format!("pdm_test_custom_dl_{}", std::process::id()));
         let custom = temp_dir.join("custom_downloads");
         let sys = temp_dir.join("sys_downloads");
         fs::create_dir_all(&sys).unwrap();
 
-        let resolved = resolve_downloads_folder(Some(custom.clone()), Some(sys.clone()));
-        assert_eq!(resolved, Some(custom.clone()));
+        let resolved = resolve_safe_downloads_folder(Some(custom.clone()), Some(sys.clone()), None);
+        assert_eq!(resolved, Some(custom.canonicalize().unwrap()));
         assert!(custom.exists());
 
         let _ = fs::remove_dir_all(temp_dir);
@@ -3051,24 +4372,26 @@ mod tests {
 
     #[test]
     fn test_resolve_downloads_folder_fallback_to_system() {
-        let temp_dir = std::env::temp_dir().join(format!("pdm_test_fallback_dl_{}", std::process::id()));
+        let temp_dir =
+            std::env::temp_dir().join(format!("pdm_test_fallback_dl_{}", std::process::id()));
         let sys = temp_dir.join("sys_downloads");
         fs::create_dir_all(&sys).unwrap();
 
-        let resolved = resolve_downloads_folder(None, Some(sys.clone()));
-        assert_eq!(resolved, Some(sys));
+        let resolved = resolve_safe_downloads_folder(None, Some(sys.clone()), None);
+        assert_eq!(resolved, Some(sys.canonicalize().unwrap()));
 
         let _ = fs::remove_dir_all(temp_dir);
     }
 
     #[test]
     fn test_resolve_downloads_folder_creates_nonexistent_system_dir() {
-        let temp_dir = std::env::temp_dir().join(format!("pdm_test_sys_create_{}", std::process::id()));
+        let temp_dir =
+            std::env::temp_dir().join(format!("pdm_test_sys_create_{}", std::process::id()));
         let sys = temp_dir.join("future_system_downloads");
         assert!(!sys.exists());
 
-        let resolved = resolve_downloads_folder(None, Some(sys.clone()));
-        assert_eq!(resolved, Some(sys.clone()));
+        let resolved = resolve_safe_downloads_folder(None, Some(sys.clone()), None);
+        assert_eq!(resolved, Some(sys.canonicalize().unwrap()));
         assert!(sys.exists());
 
         let _ = fs::remove_dir_all(temp_dir);
@@ -3077,15 +4400,27 @@ mod tests {
     #[test]
     fn test_cors_preflight_headers_creation() {
         let origin = "chrome-extension://abcdefghijklmnopqrstuvwxyz123456";
-        let allow_origin_h = Header::from_bytes(&b"Access-Control-Allow-Origin"[..], origin.as_bytes()).unwrap();
+        let allow_origin_h =
+            Header::from_bytes(&b"Access-Control-Allow-Origin"[..], origin.as_bytes()).unwrap();
         assert_eq!(allow_origin_h.field.as_str(), "Access-Control-Allow-Origin");
         assert_eq!(allow_origin_h.value.as_str(), origin);
 
-        let allow_methods_h = Header::from_bytes(&b"Access-Control-Allow-Methods"[..], &b"POST, GET, OPTIONS"[..]).unwrap();
+        let allow_methods_h = Header::from_bytes(
+            &b"Access-Control-Allow-Methods"[..],
+            &b"POST, GET, OPTIONS"[..],
+        )
+        .unwrap();
         assert_eq!(allow_methods_h.value.as_str(), "POST, GET, OPTIONS");
 
-        let allow_headers_h = Header::from_bytes(&b"Access-Control-Allow-Headers"[..], &b"Content-Type, X-Custom-Header, *"[..]).unwrap();
-        assert_eq!(allow_headers_h.value.as_str(), "Content-Type, X-Custom-Header, *");
+        let allow_headers_h = Header::from_bytes(
+            &b"Access-Control-Allow-Headers"[..],
+            &b"Content-Type, X-Custom-Header, *"[..],
+        )
+        .unwrap();
+        assert_eq!(
+            allow_headers_h.value.as_str(),
+            "Content-Type, X-Custom-Header, *"
+        );
     }
 
     #[test]
@@ -3093,12 +4428,13 @@ mod tests {
         let port = find_available_port(6800, 6820);
         assert!(port.is_some());
         let p = port.unwrap();
-        assert!(p >= 6800 && p <= 6820);
+        assert!((6800..=6820).contains(&p));
     }
 
     #[test]
     fn test_find_available_port_skips_occupied() {
-        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("Failed to bind ephemeral test socket");
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0))
+            .expect("Failed to bind ephemeral test socket");
         let occupied_port = listener.local_addr().unwrap().port();
 
         // When probing a range containing only the occupied port, it must return None
@@ -3110,7 +4446,10 @@ mod tests {
 
         drop(listener);
         // After dropping the listener, the port becomes available again
-        assert_eq!(find_available_port(occupied_port, occupied_port), Some(occupied_port));
+        assert_eq!(
+            find_available_port(occupied_port, occupied_port),
+            Some(occupied_port)
+        );
     }
 
     #[test]
@@ -3139,20 +4478,35 @@ mod tests {
         assert!(error_state.0.lock().unwrap().is_none());
 
         *error_state.0.lock().unwrap() = Some("Aria2 port collision".to_string());
-        assert_eq!(error_state.0.lock().unwrap().as_deref(), Some("Aria2 port collision"));
+        assert_eq!(
+            error_state.0.lock().unwrap().as_deref(),
+            Some("Aria2 port collision")
+        );
     }
 
     #[test]
     fn test_get_system_drives() {
         let drives = get_system_drives().expect("get_system_drives should succeed");
-        assert!(!drives.is_empty(), "Should return at least one system drive");
-        let has_root_or_home = drives.iter().any(|d| d.mount_point == "/" || d.mount_point == "/home" || d.mount_point.starts_with("C:"));
-        assert!(has_root_or_home, "Drives should contain root or home partition");
+        assert!(
+            !drives.is_empty(),
+            "Should return at least one system drive"
+        );
+        let has_root_or_home = drives.iter().any(|d| {
+            d.mount_point == "/" || d.mount_point == "/home" || d.mount_point.starts_with("C:")
+        });
+        assert!(
+            has_root_or_home,
+            "Drives should contain root or home partition"
+        );
         for drive in &drives {
             assert!(!drive.id.is_empty());
             assert!(!drive.label.is_empty());
             assert!(!drive.mount_point.is_empty());
-            assert!(drive.total_space > 0, "Drive total space should be non-zero for {}", drive.mount_point);
+            assert!(
+                drive.total_space > 0,
+                "Drive total space should be non-zero for {}",
+                drive.mount_point
+            );
         }
     }
 
@@ -3178,7 +4532,8 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn test_sync_linux_desktop_removes_stale_entries_when_system_desktop_exists() {
-        let temp_dir = std::env::temp_dir().join(format!("pdm_test_sys_desktop_{}", std::process::id()));
+        let temp_dir =
+            std::env::temp_dir().join(format!("pdm_test_sys_desktop_{}", std::process::id()));
         let user_data = temp_dir.join("user_share");
         let user_apps = user_data.join("applications");
         let sys_data = temp_dir.join("sys_share");
@@ -3186,9 +4541,15 @@ mod tests {
         fs::create_dir_all(&user_apps).unwrap();
         fs::create_dir_all(&sys_apps).unwrap();
 
-        fs::write(sys_apps.join("purrfect-download-manager.desktop"), "[Desktop Entry]\nName=Purrfect Download Manager\n").unwrap();
+        fs::write(
+            sys_apps.join("purrfect-download-manager.desktop"),
+            "[Desktop Entry]\nName=Purrfect Download Manager\n",
+        )
+        .unwrap();
 
-        let stale_content = build_user_desktop_entry(std::path::Path::new("PurrfectDownloadManager"), false);
+        let stale_content =
+            build_user_desktop_entry(std::path::Path::new("PurrfectDownloadManager"), false)
+                .unwrap();
         let primary = user_apps.join("PurrfectDownloadManager.desktop");
         let alias = user_apps.join("com.purrfectsoftwareltd.pdm.desktop");
         let unrelated = user_apps.join("other-app.desktop");
@@ -3198,7 +4559,7 @@ mod tests {
 
         let changed = sync_linux_user_desktop_entry(
             &user_data,
-            &[sys_data.clone()],
+            std::slice::from_ref(&sys_data),
             Some(std::path::Path::new("/usr/bin/purrfect-download-manager")),
             false,
         );
@@ -3223,13 +4584,19 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn test_sync_linux_desktop_uninstalled_uses_real_exec_and_hides_debug() {
-        let temp_dir = std::env::temp_dir().join(format!("pdm_test_dev_desktop_{}", std::process::id()));
+        let temp_dir =
+            std::env::temp_dir().join(format!("pdm_test_dev_desktop_{}", std::process::id()));
         let user_data = temp_dir.join("user_share");
         let sys_data = temp_dir.join("empty_sys_share");
         fs::create_dir_all(&sys_data).unwrap();
 
         let dev_exe = std::path::Path::new("/home/user/My Projects/PurrfectDownloadManager");
-        let changed = sync_linux_user_desktop_entry(&user_data, &[sys_data.clone()], Some(dev_exe), true);
+        let changed = sync_linux_user_desktop_entry(
+            &user_data,
+            std::slice::from_ref(&sys_data),
+            Some(dev_exe),
+            true,
+        );
         assert!(changed);
 
         let primary = user_data.join("applications/PurrfectDownloadManager.desktop");
@@ -3242,7 +4609,12 @@ mod tests {
         assert!(content.contains("NoDisplay=true"));
 
         // Idempotent on repeat call
-        assert!(!sync_linux_user_desktop_entry(&user_data, &[sys_data], Some(dev_exe), true));
+        assert!(!sync_linux_user_desktop_entry(
+            &user_data,
+            &[sys_data],
+            Some(dev_exe),
+            true
+        ));
 
         let _ = fs::remove_dir_all(temp_dir);
     }
@@ -3250,7 +4622,8 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn test_sync_linux_desktop_ignores_user_data_dir_in_xdg_data_dirs_and_matches_bin_wmclass() {
-        let temp_dir = std::env::temp_dir().join(format!("pdm_test_xdg_self_{}", std::process::id()));
+        let temp_dir =
+            std::env::temp_dir().join(format!("pdm_test_xdg_self_{}", std::process::id()));
         let user_data = temp_dir.join("user_share");
         let empty_sys = temp_dir.join("empty_sys_share");
         fs::create_dir_all(&user_data).unwrap();
@@ -3269,7 +4642,8 @@ mod tests {
         assert!(!content.contains("NoDisplay=true"));
 
         // Second run must keep the entry instead of treating it as a system entry and deleting it
-        let changed_again = sync_linux_user_desktop_entry(&user_data, &sys_dirs, Some(custom_exe), false);
+        let changed_again =
+            sync_linux_user_desktop_entry(&user_data, &sys_dirs, Some(custom_exe), false);
         assert!(!changed_again);
         assert!(primary.exists());
 
@@ -3281,7 +4655,12 @@ mod tests {
             "[Desktop Entry]\nName=Purrfect Download Manager\n",
         )
         .unwrap();
-        let cleaned = sync_linux_user_desktop_entry(&user_data, &[user_data.clone(), real_sys], Some(custom_exe), false);
+        let cleaned = sync_linux_user_desktop_entry(
+            &user_data,
+            &[user_data.clone(), real_sys],
+            Some(custom_exe),
+            false,
+        );
         assert!(cleaned);
         assert!(!primary.exists());
 
@@ -3333,7 +4712,10 @@ mod tests {
         ] {
             let wire = cmd.to_wire();
             assert_eq!(SingleInstanceCommand::from_wire(wire), Some(cmd));
-            assert_eq!(SingleInstanceCommand::from_wire(&format!(" {} \n", wire)), Some(cmd));
+            assert_eq!(
+                SingleInstanceCommand::from_wire(&format!(" {} \n", wire)),
+                Some(cmd)
+            );
         }
         assert_eq!(SingleInstanceCommand::from_wire("INVALID"), None);
         assert_eq!(SingleInstanceCommand::from_wire(""), None);
@@ -3342,7 +4724,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn test_resolve_single_instance_socket_path() {
-        let temp_dir = std::env::temp_dir().join(format!("pdm_test_sock_path_{}", std::process::id()));
+        let temp_dir =
+            std::env::temp_dir().join(format!("pdm_test_sock_path_{}", std::process::id()));
         let runtime_dir = temp_dir.join("runtime");
         let data_home = temp_dir.join("data");
         let home_dir = temp_dir.join("home");
@@ -3366,13 +4749,8 @@ mod tests {
         );
         assert_eq!(p2, data_home.join("com.purrfectsoftwareltd.pdm/pdm.sock"));
 
-        let p3 = resolve_single_instance_socket_path_from_env(
-            None,
-            None,
-            None,
-            temp_dir.clone(),
-            1042,
-        );
+        let p3 =
+            resolve_single_instance_socket_path_from_env(None, None, None, temp_dir.clone(), 1042);
         assert_eq!(p3, temp_dir.join("com.purrfectsoftwareltd.pdm-1042.sock"));
 
         let _ = fs::remove_dir_all(temp_dir);
@@ -3381,24 +4759,29 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn test_single_instance_handoff_to_alive_instance() {
-        let temp_dir = std::env::temp_dir().join(format!("pdm_test_ipc_alive_{}", std::process::id()));
+        let temp_dir =
+            std::env::temp_dir().join(format!("pdm_test_ipc_alive_{}", std::process::id()));
         let _ = fs::remove_dir_all(&temp_dir);
         fs::create_dir_all(&temp_dir).unwrap();
         let sock_path = temp_dir.join("pdm.sock");
 
         let (tx, rx) = std::sync::mpsc::channel();
-        let guard = match acquire_or_forward_single_instance(&sock_path, SingleInstanceCommand::Show) {
-            Ok(SingleInstanceAcquireResult::Primary { listener, cleanup_guard }) => {
-                spawn_single_instance_server(listener, move |cmd| {
-                    let _ = tx.send(cmd);
-                });
-                cleanup_guard
-            }
-            Ok(SingleInstanceAcquireResult::ForwardedToExisting) => {
-                panic!("Expected primary instance acquisition");
-            }
-            Err(e) => panic!("Failed to acquire primary socket: {}", e),
-        };
+        let guard =
+            match acquire_or_forward_single_instance(&sock_path, SingleInstanceCommand::Show) {
+                Ok(SingleInstanceAcquireResult::Primary {
+                    listener,
+                    cleanup_guard,
+                }) => {
+                    spawn_single_instance_server(listener, move |cmd| {
+                        let _ = tx.send(cmd);
+                    });
+                    cleanup_guard
+                }
+                Ok(SingleInstanceAcquireResult::ForwardedToExisting) => {
+                    panic!("Expected primary instance acquisition");
+                }
+                Err(e) => panic!("Failed to acquire primary socket: {}", e),
+            };
 
         assert!(sock_path.exists());
 
@@ -3421,7 +4804,10 @@ mod tests {
             SingleInstanceCommand::Show,
         ] {
             let res = acquire_or_forward_single_instance(&sock_path, cmd).unwrap();
-            assert!(matches!(res, SingleInstanceAcquireResult::ForwardedToExisting));
+            assert!(matches!(
+                res,
+                SingleInstanceAcquireResult::ForwardedToExisting
+            ));
             let received = rx
                 .recv_timeout(std::time::Duration::from_secs(2))
                 .expect("Primary instance should receive forwarded command");
@@ -3438,7 +4824,8 @@ mod tests {
     fn test_single_instance_reclaims_stale_socket() {
         use std::os::unix::net::UnixListener;
 
-        let temp_dir = std::env::temp_dir().join(format!("pdm_test_ipc_stale_{}", std::process::id()));
+        let temp_dir =
+            std::env::temp_dir().join(format!("pdm_test_ipc_stale_{}", std::process::id()));
         let _ = fs::remove_dir_all(&temp_dir);
         fs::create_dir_all(&temp_dir).unwrap();
         let sock_path = temp_dir.join("pdm.sock");
@@ -3448,16 +4835,20 @@ mod tests {
         drop(stale_listener);
         assert!(sock_path.exists());
 
-        let guard = match acquire_or_forward_single_instance(&sock_path, SingleInstanceCommand::Show) {
-            Ok(SingleInstanceAcquireResult::Primary { listener, cleanup_guard }) => {
-                drop(listener);
-                cleanup_guard
-            }
-            Ok(SingleInstanceAcquireResult::ForwardedToExisting) => {
-                panic!("Stale socket should have been reclaimed");
-            }
-            Err(e) => panic!("Failed to reclaim stale socket: {}", e),
-        };
+        let guard =
+            match acquire_or_forward_single_instance(&sock_path, SingleInstanceCommand::Show) {
+                Ok(SingleInstanceAcquireResult::Primary {
+                    listener,
+                    cleanup_guard,
+                }) => {
+                    drop(listener);
+                    cleanup_guard
+                }
+                Ok(SingleInstanceAcquireResult::ForwardedToExisting) => {
+                    panic!("Stale socket should have been reclaimed");
+                }
+                Err(e) => panic!("Failed to reclaim stale socket: {}", e),
+            };
 
         drop(guard);
         assert!(!sock_path.exists());
@@ -3502,7 +4893,10 @@ mod tests {
                 handles.push(std::thread::spawn(move || {
                     b.wait();
                     match acquire_or_forward_single_instance(&sp, SingleInstanceCommand::New) {
-                        Ok(SingleInstanceAcquireResult::Primary { listener, cleanup_guard }) => {
+                        Ok(SingleInstanceAcquireResult::Primary {
+                            listener,
+                            cleanup_guard,
+                        }) => {
                             spawn_single_instance_server(listener, move |cmd| {
                                 let _ = tx_i.send(cmd);
                             });
@@ -3587,25 +4981,39 @@ mod tests {
         fs::create_dir_all(&temp_dir).unwrap();
         let sock_path = temp_dir.join("pdm.sock");
 
-        let guard1 = match acquire_or_forward_single_instance(&sock_path, SingleInstanceCommand::Show).unwrap() {
-            SingleInstanceAcquireResult::Primary { listener, cleanup_guard } => {
-                drop(listener);
-                cleanup_guard
-            }
-            SingleInstanceAcquireResult::ForwardedToExisting => panic!("Expected primary"),
-        };
+        let guard1 =
+            match acquire_or_forward_single_instance(&sock_path, SingleInstanceCommand::Show)
+                .unwrap()
+            {
+                SingleInstanceAcquireResult::Primary {
+                    listener,
+                    cleanup_guard,
+                } => {
+                    drop(listener);
+                    cleanup_guard
+                }
+                SingleInstanceAcquireResult::ForwardedToExisting => panic!("Expected primary"),
+            };
 
         // Keep the original socket inode linked via rename so filesystems like ext4
         // cannot immediately reuse the freed inode for the replacement socket.
         let old_sock_path = temp_dir.join("pdm.sock.old");
         fs::rename(&sock_path, &old_sock_path).unwrap();
-        let guard2 = match acquire_or_forward_single_instance(&sock_path, SingleInstanceCommand::Show).unwrap() {
-            SingleInstanceAcquireResult::Primary { listener, cleanup_guard } => {
-                drop(listener);
-                cleanup_guard
-            }
-            SingleInstanceAcquireResult::ForwardedToExisting => panic!("Expected second primary"),
-        };
+        let guard2 =
+            match acquire_or_forward_single_instance(&sock_path, SingleInstanceCommand::Show)
+                .unwrap()
+            {
+                SingleInstanceAcquireResult::Primary {
+                    listener,
+                    cleanup_guard,
+                } => {
+                    drop(listener);
+                    cleanup_guard
+                }
+                SingleInstanceAcquireResult::ForwardedToExisting => {
+                    panic!("Expected second primary")
+                }
+            };
         assert!(guard1.inode.is_some());
         assert!(guard2.inode.is_some());
         assert_ne!(guard1.inode, guard2.inode);
@@ -3621,7 +5029,8 @@ mod tests {
 
     #[test]
     fn test_bind_extension_http_server_skips_reserved_aria2_port() {
-        let probe = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("Failed to probe free ephemeral port");
+        let probe = std::net::TcpListener::bind(("127.0.0.1", 0))
+            .expect("Failed to probe free ephemeral port");
         let free_port = probe.local_addr().unwrap().port();
         drop(probe);
 
@@ -3685,10 +5094,11 @@ mod tests {
         assert!(validate_open_file_path("", &allowed_roots).is_err());
         assert!(validate_open_file_path("-flag", &allowed_roots).is_err());
         assert!(validate_open_file_path("movie.mp4", &allowed_roots).is_err());
-        assert!(
-            validate_open_file_path(&downloads.join("missing.mp4").to_string_lossy(), &allowed_roots)
-                .is_err()
-        );
+        assert!(validate_open_file_path(
+            &downloads.join("missing.mp4").to_string_lossy(),
+            &allowed_roots
+        )
+        .is_err());
 
         // Directory and outside file rejected
         assert!(validate_open_file_path(&downloads.to_string_lossy(), &allowed_roots).is_err());
@@ -3703,6 +5113,25 @@ mod tests {
             "evil.desktop",
             "macro.ps1",
             "installer.msi",
+            "script.py",
+            "app.rb",
+            "exploit.pl",
+            "shell.php",
+            "loader.jar",
+            "pkg.deb",
+            "pkg.rpm",
+            "disk.dmg",
+            "install.pkg",
+            "dropper.hta",
+            "shortcut.lnk",
+            "patch.reg",
+            "snap.msc",
+            "applet.cpl",
+            "xss.html",
+            "page.htm",
+            "vector.svg",
+            "launch.command",
+            "apple.scpt",
         ] {
             let p = downloads.join(name);
             fs::write(&p, b"bin").unwrap();
@@ -3729,8 +5158,7 @@ mod tests {
 
     #[test]
     fn test_reveal_in_folder_and_custom_dir_confinement() {
-        let temp_dir =
-            std::env::temp_dir().join(format!("pdm_test_reveal_{}", std::process::id()));
+        let temp_dir = std::env::temp_dir().join(format!("pdm_test_reveal_{}", std::process::id()));
         let _ = fs::remove_dir_all(&temp_dir);
         let fake_home = temp_dir.join("home");
         let downloads = fake_home.join("Downloads");
@@ -3745,7 +5173,10 @@ mod tests {
         fs::create_dir_all(&outside).unwrap();
 
         let home_canon = fake_home.canonicalize().unwrap();
-        assert!(is_forbidden_download_root(&ssh_dir.canonicalize().unwrap(), Some(&home_canon)));
+        assert!(is_forbidden_download_root(
+            &ssh_dir.canonicalize().unwrap(),
+            Some(&home_canon)
+        ));
         assert!(is_forbidden_download_root(
             &config_dir.canonicalize().unwrap(),
             Some(&home_canon)
@@ -3761,12 +5192,24 @@ mod tests {
         let ssh_key_file = ssh_dir.join("id_rsa");
 
         let meta_entries = vec![
-            ("gid1".to_string(), serde_json::json!({ "dir": secondary_drive })),
+            (
+                "gid1".to_string(),
+                serde_json::json!({ "dir": secondary_drive }),
+            ),
             ("gid2".to_string(), serde_json::json!({ "dir": ssh_dir })),
             ("gid3".to_string(), serde_json::json!("corrupt_entry")),
-            ("gid4".to_string(), serde_json::json!({ "dir": "", "path": legacy_path_file })),
-            ("gid5".to_string(), serde_json::json!({ "files": [{ "path": legacy_files_file }] })),
-            ("gid6".to_string(), serde_json::json!({ "path": ssh_key_file })),
+            (
+                "gid4".to_string(),
+                serde_json::json!({ "dir": "", "path": legacy_path_file }),
+            ),
+            (
+                "gid5".to_string(),
+                serde_json::json!({ "files": [{ "path": legacy_files_file }] }),
+            ),
+            (
+                "gid6".to_string(),
+                serde_json::json!({ "path": ssh_key_file }),
+            ),
         ];
         let allowed_roots = resolve_allowed_download_roots_from_parts(
             Some(&downloads),
@@ -3836,10 +5279,22 @@ mod tests {
         // Malformed / web origins rejected
         assert!(!is_allowed_extension_origin("https://evil.example", None));
         assert!(!is_allowed_extension_origin("http://127.0.0.1:6801", None));
-        assert!(!is_allowed_extension_origin("chrome-extension://short", None));
-        assert!(!is_allowed_extension_origin("chrome-extension://zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz", None));
-        assert!(!is_allowed_extension_origin("chrome-extension://abcdefghijklmnopabcdefghijklmnop/popup.html", None));
-        assert!(!is_allowed_extension_origin("moz-extension://not-a-uuid", None));
+        assert!(!is_allowed_extension_origin(
+            "chrome-extension://short",
+            None
+        ));
+        assert!(!is_allowed_extension_origin(
+            "chrome-extension://zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz",
+            None
+        ));
+        assert!(!is_allowed_extension_origin(
+            "chrome-extension://abcdefghijklmnopabcdefghijklmnop/popup.html",
+            None
+        ));
+        assert!(!is_allowed_extension_origin(
+            "moz-extension://not-a-uuid",
+            None
+        ));
 
         // Optional allowedExtensionIds filtering
         let allowlist = vec!["abcdefghijklmnopabcdefghijklmnop".to_string()];
@@ -3848,10 +5303,22 @@ mod tests {
         assert!(is_allowed_extension_origin(moz_ok, Some(&[])));
 
         // Host header validation
-        assert!(is_allowed_extension_host_value(Some("127.0.0.1:6801"), 6801));
-        assert!(is_allowed_extension_host_value(Some("localhost:6801"), 6801));
-        assert!(!is_allowed_extension_host_value(Some("evil.example:6801"), 6801));
-        assert!(!is_allowed_extension_host_value(Some("127.0.0.1:6802"), 6801));
+        assert!(is_allowed_extension_host_value(
+            Some("127.0.0.1:6801"),
+            6801
+        ));
+        assert!(is_allowed_extension_host_value(
+            Some("localhost:6801"),
+            6801
+        ));
+        assert!(!is_allowed_extension_host_value(
+            Some("evil.example:6801"),
+            6801
+        ));
+        assert!(!is_allowed_extension_host_value(
+            Some("127.0.0.1:6802"),
+            6801
+        ));
         assert!(!is_allowed_extension_host_value(None, 6801));
 
         // Sec-Fetch-Site validation
@@ -3859,14 +5326,6 @@ mod tests {
         assert!(is_allowed_extension_sec_fetch_site_value("same-origin"));
         assert!(!is_allowed_extension_sec_fetch_site_value("cross-site"));
         assert!(!is_allowed_extension_sec_fetch_site_value("same-site"));
-
-        // /show authorization (extension popup + local CLI allowed, web navigations/referers blocked)
-        assert!(is_allowed_show_request(Some(chrome_ok), None, None, false, None));
-        assert!(!is_allowed_show_request(Some("https://evil.com"), None, None, false, None));
-        assert!(is_allowed_show_request(None, None, None, false, None));
-        assert!(!is_allowed_show_request(None, None, None, true, None));
-        assert!(!is_allowed_show_request(None, Some("cross-site"), None, false, None));
-        assert!(!is_allowed_show_request(None, None, Some("navigate"), false, None));
 
         // CORS Access-Control-Request-Headers sanitization
         assert_eq!(sanitize_cors_request_headers(None), "Content-Type");
@@ -3882,6 +5341,343 @@ mod tests {
             .map(|i| format!("X-Header-{}", i))
             .collect::<Vec<_>>()
             .join(", ");
-        assert!(sanitize_cors_request_headers(Some(&long_headers)).len() <= MAX_CORS_REQUEST_HEADERS_BYTES);
+        assert!(
+            sanitize_cors_request_headers(Some(&long_headers)).len()
+                <= MAX_CORS_REQUEST_HEADERS_BYTES
+        );
+    }
+
+    #[test]
+    fn test_bridge_token_constant_time_auth_and_payload_validation() {
+        let valid_token = generate_bridge_token().expect("generate bridge token");
+        assert_eq!(valid_token.len(), 64);
+        assert!(is_valid_bridge_token(&valid_token));
+        assert!(!is_valid_bridge_token("short"));
+        assert!(constant_time_eq(
+            valid_token.as_bytes(),
+            valid_token.as_bytes()
+        ));
+        let wrong_token = "0".repeat(64);
+        assert!(!constant_time_eq(
+            valid_token.as_bytes(),
+            wrong_token.as_bytes()
+        ));
+        assert!(!constant_time_eq(b"abc", b"abcd"));
+
+        let chrome_ok = "chrome-extension://abcdefghijklmnopabcdefghijklmnop";
+        let chrome_other = "chrome-extension://ponmlkjihgfedcbaponmlkjihgfedcba";
+        let cfg = BridgeConfigFile {
+            token: valid_token.clone(),
+            allowed_extension_ids: vec!["abcdefghijklmnopabcdefghijklmnop".to_string()],
+        };
+
+        fn mk<'a>(
+            method: &'a str,
+            path: &'a str,
+            origin: Option<&'a str>,
+            token_header: Option<&'a str>,
+            rate_allowed: bool,
+        ) -> BridgeRequestMeta<'a> {
+            BridgeRequestMeta {
+                method,
+                path,
+                host_valid: true,
+                sec_fetch_site_valid: true,
+                origin,
+                token_header,
+                req_headers_header: None,
+                rate_allowed,
+            }
+        }
+
+        // GET /health: no wildcard CORS, paired reflects token validity
+        assert_eq!(
+            evaluate_bridge_request(&mk("GET", "/health", None, None, true), &cfg),
+            BridgeRequestAction::Health {
+                paired: false,
+                cors_origin: None,
+            }
+        );
+        assert_eq!(
+            evaluate_bridge_request(
+                &mk("GET", "/health", Some("https://evil.example"), None, true),
+                &cfg
+            ),
+            BridgeRequestAction::Health {
+                paired: false,
+                cors_origin: None,
+            }
+        );
+        assert_eq!(
+            evaluate_bridge_request(
+                &mk("GET", "/health", Some(chrome_ok), Some(&valid_token), true),
+                &cfg
+            ),
+            BridgeRequestAction::Health {
+                paired: true,
+                cors_origin: Some(chrome_ok.to_string()),
+            }
+        );
+
+        // POST /download & GET /show: require allowed extension origin + valid token + rate limit
+        assert_eq!(
+            evaluate_bridge_request(
+                &mk("POST", "/download", None, Some(&valid_token), true),
+                &cfg
+            ),
+            BridgeRequestAction::Reject {
+                status: 403,
+                body: "Forbidden"
+            }
+        );
+        assert_eq!(
+            evaluate_bridge_request(
+                &mk(
+                    "POST",
+                    "/download",
+                    Some(chrome_other),
+                    Some(&valid_token),
+                    true
+                ),
+                &cfg
+            ),
+            BridgeRequestAction::Reject {
+                status: 403,
+                body: "Forbidden"
+            }
+        );
+        assert_eq!(
+            evaluate_bridge_request(&mk("POST", "/download", Some(chrome_ok), None, true), &cfg),
+            BridgeRequestAction::Reject {
+                status: 401,
+                body: "Unauthorized"
+            }
+        );
+        assert_eq!(
+            evaluate_bridge_request(
+                &mk("GET", "/show", Some(chrome_ok), Some(&wrong_token), true),
+                &cfg
+            ),
+            BridgeRequestAction::Reject {
+                status: 401,
+                body: "Unauthorized"
+            }
+        );
+        assert_eq!(
+            evaluate_bridge_request(
+                &mk(
+                    "POST",
+                    "/download",
+                    Some(chrome_ok),
+                    Some(&valid_token),
+                    false
+                ),
+                &cfg
+            ),
+            BridgeRequestAction::Reject {
+                status: 429,
+                body: "Too Many Requests"
+            }
+        );
+        assert_eq!(
+            evaluate_bridge_request(
+                &mk("GET", "/show", Some(chrome_ok), Some(&valid_token), true),
+                &cfg
+            ),
+            BridgeRequestAction::Show {
+                cors_origin: chrome_ok.to_string()
+            }
+        );
+        assert_eq!(
+            evaluate_bridge_request(
+                &mk(
+                    "POST",
+                    "/download",
+                    Some(chrome_ok),
+                    Some(&valid_token),
+                    true
+                ),
+                &cfg
+            ),
+            BridgeRequestAction::Download {
+                payload: Value::Null,
+                cors_origin: chrome_ok.to_string()
+            }
+        );
+
+        // Extension ID validation
+        assert!(validate_extension_ids(vec![
+            "abcdefghijklmnopabcdefghijklmnop".to_string(),
+            "12345678-1234-5678-9abc-def012345678".to_string(),
+        ])
+        .is_ok());
+        assert!(validate_extension_ids(vec!["not-valid!".to_string()]).is_err());
+
+        // Download payload validation
+        assert!(validate_bridge_download_payload(r#"{"url":"https://example.com/a.zip"}"#).is_ok());
+        assert!(validate_bridge_download_payload(r#"{"url":"file:///etc/passwd"}"#).is_err());
+        assert!(validate_bridge_download_payload(r#"{"filename":"no-url.zip"}"#).is_err());
+        assert!(validate_bridge_download_payload(r#"["not","an","object"]"#).is_err());
+        assert!(validate_bridge_download_payload("not json").is_err());
+    }
+
+    #[test]
+    fn test_fetch_public_url_validation_helpers() {
+        assert!(validate_fetch_method(None).is_ok());
+        assert!(validate_fetch_method(Some("POST")).is_ok());
+        assert!(validate_fetch_method(Some("DELETE")).is_err());
+
+        let mut hdrs = std::collections::HashMap::new();
+        hdrs.insert("Host".to_string(), "evil.com".to_string());
+        hdrs.insert("Content-Length".to_string(), "99".to_string());
+        hdrs.insert("Accept".to_string(), "application/json".to_string());
+        let cleaned = sanitize_fetch_headers(Some(&hdrs)).expect("sanitize headers");
+        assert_eq!(cleaned.len(), 1);
+        assert_eq!(cleaned[0].0.as_str(), "accept");
+
+        let mut bad_hdrs = std::collections::HashMap::new();
+        bad_hdrs.insert("X-Test".to_string(), "ok\r\nInjected: 1".to_string());
+        assert!(sanitize_fetch_headers(Some(&bad_hdrs)).is_err());
+
+        // SSRF syntax checks via shared sidecar validator
+        assert!(sidecars::validate_public_url_syntax("https://example.com/api").is_ok());
+        assert!(sidecars::validate_public_url_syntax("http://127.0.0.1:8080/").is_err());
+        assert!(sidecars::validate_public_url_syntax("https://user:pass@example.com/").is_err());
+        assert!(sidecars::validate_public_url_syntax("file:///etc/passwd").is_err());
+    }
+
+    #[test]
+    fn test_check_exists_and_open_downloads_folder_and_exec_bit() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("pdm_test_exists_sec_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp_dir);
+        let fake_home = temp_dir.join("home");
+        let downloads = fake_home.join("Downloads");
+        let ssh_dir = fake_home.join(".ssh");
+        let outside = temp_dir.join("outside");
+        fs::create_dir_all(&downloads).unwrap();
+        fs::create_dir_all(&ssh_dir).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        let home_canon = fake_home.canonicalize().unwrap();
+        let allowed_roots = vec![downloads.canonicalize().unwrap()];
+
+        let ok_file = downloads.join("clip.mp4");
+        let outside_file = outside.join("secret.txt");
+        fs::write(&ok_file, b"ok").unwrap();
+        fs::write(&outside_file, b"secret").unwrap();
+
+        assert!(check_file_exists_in_allowed_roots(
+            &ok_file.to_string_lossy(),
+            &allowed_roots
+        ));
+        assert!(!check_file_exists_in_allowed_roots(
+            &outside_file.to_string_lossy(),
+            &allowed_roots
+        ));
+        assert!(!check_file_exists_in_allowed_roots(
+            "clip.mp4",
+            &allowed_roots
+        ));
+
+        // open_downloads_folder safety check rejects ~/.ssh and home root
+        assert!(
+            resolve_safe_downloads_folder(Some(ssh_dir.clone()), None, Some(&home_canon)).is_none()
+        );
+        assert!(
+            resolve_safe_downloads_folder(Some(fake_home.clone()), None, Some(&home_canon))
+                .is_none()
+        );
+        assert!(
+            resolve_safe_downloads_folder(Some(downloads.clone()), None, Some(&home_canon))
+                .is_some()
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let bin_no_ext = downloads.join("payload_bin");
+            fs::write(&bin_no_ext, b"#!/bin/sh\necho hi").unwrap();
+            fs::set_permissions(&bin_no_ext, fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(
+                validate_open_file_path(&bin_no_ext.to_string_lossy(), &allowed_roots).is_err()
+            );
+
+            let media_exec = downloads.join("movie_exec.mp4");
+            fs::write(&media_exec, b"mp4").unwrap();
+            fs::set_permissions(&media_exec, fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(validate_open_file_path(&media_exec.to_string_lossy(), &allowed_roots).is_ok());
+
+            assert!(format_desktop_exec_arg(std::path::Path::new("/tmp/a\nb")).is_err());
+            assert_eq!(
+                format_desktop_exec_arg(std::path::Path::new("/opt/app%U/pdm")).unwrap(),
+                "/opt/app%%U/pdm"
+            );
+        }
+
+        let _ = fs::remove_dir_all(temp_dir);
+    }
+
+    #[test]
+    fn test_cleanup_stale_aria2_rpc_confs() {
+        assert_eq!(
+            parse_aria2_rpc_conf_pid("aria2-rpc-12345.conf"),
+            Some(12345)
+        );
+        assert_eq!(parse_aria2_rpc_conf_pid("aria2-rpc-0.conf"), None);
+        assert_eq!(parse_aria2_rpc_conf_pid("aria2-rpc-abc.conf"), None);
+        assert_eq!(parse_aria2_rpc_conf_pid("session.txt"), None);
+
+        // Current PID is never removed
+        assert!(!should_remove_stale_aria2_rpc_conf(
+            100,
+            100,
+            Some(std::time::Duration::from_secs(999_999)),
+            false
+        ));
+        // Dead PID is removed regardless of age
+        assert!(should_remove_stale_aria2_rpc_conf(
+            200,
+            100,
+            Some(std::time::Duration::from_secs(5)),
+            false
+        ));
+        // Alive PID is kept when fresh and removed if older than 24h
+        assert!(!should_remove_stale_aria2_rpc_conf(
+            200,
+            100,
+            Some(std::time::Duration::from_secs(60)),
+            true
+        ));
+        assert!(should_remove_stale_aria2_rpc_conf(
+            200,
+            100,
+            Some(STALE_ARIA2_RPC_CONF_MAX_AGE + std::time::Duration::from_secs(1)),
+            true
+        ));
+
+        let temp_dir =
+            std::env::temp_dir().join(format!("pdm_test_aria2_sweep_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp_dir);
+        fs::create_dir_all(&temp_dir).unwrap();
+
+        let current_pid = std::process::id();
+        let current_file = temp_dir.join(format!("aria2-rpc-{}.conf", current_pid));
+        let other_file = temp_dir.join("session.txt");
+        let dead_file = temp_dir.join(format!("aria2-rpc-{}.conf", i32::MAX));
+        fs::write(&current_file, b"rpc-secret=a\n").unwrap();
+        fs::write(&other_file, b"keep\n").unwrap();
+        fs::write(&dead_file, b"rpc-secret=b\n").unwrap();
+
+        cleanup_stale_aria2_rpc_confs(&temp_dir, current_pid);
+
+        assert!(current_file.exists());
+        assert!(other_file.exists());
+        #[cfg(unix)]
+        if !is_process_alive_unix(i32::MAX as u32) {
+            assert!(!dead_file.exists());
+        }
+
+        let _ = fs::remove_dir_all(temp_dir);
     }
 }

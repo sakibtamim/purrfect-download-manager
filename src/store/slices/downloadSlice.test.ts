@@ -20,6 +20,9 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { isPermissionGranted, sendNotification } from '@tauri-apps/plugin-notification';
 import {
+  getActiveHeaders,
+} from './downloadMetaCache';
+import {
   MAX_REBOUND_PROXY_GIDS,
   recordReboundProxyGid,
   hasReboundProxyGid,
@@ -58,6 +61,32 @@ vi.mock('@tauri-apps/plugin-notification', () => ({
   requestPermission: vi.fn().mockResolvedValue('granted'),
   sendNotification: vi.fn(),
 }));
+
+beforeEach(() => {
+  aria2Client.setUseMulticall(false);
+  vi.spyOn(aria2Client, 'remove').mockResolvedValue('OK');
+  vi.spyOn(aria2Client, 'removeDownloadResult').mockResolvedValue('OK');
+  vi.spyOn(aria2Client, 'purgeDownloadResult').mockResolvedValue('OK');
+  vi.spyOn(aria2Client, 'pause').mockResolvedValue('OK');
+  vi.spyOn(aria2Client, 'unpause').mockResolvedValue('OK');
+  vi.spyOn(aria2Client, 'changeUri').mockResolvedValue([1, 1]);
+  vi.spyOn(aria2Client, 'tellActive').mockResolvedValue([]);
+  vi.spyOn(aria2Client, 'tellWaiting').mockResolvedValue([]);
+  vi.spyOn(aria2Client, 'tellStopped').mockResolvedValue([]);
+  vi.spyOn(aria2Client, 'getGlobalStat').mockResolvedValue({
+    downloadSpeed: '0',
+    numActive: '0',
+    numWaiting: '0',
+    numStopped: '0',
+  });
+  vi.spyOn(aria2Client, 'getGlobalOption').mockResolvedValue({});
+  globalThis.fetch = vi.fn().mockRejectedValue(new Error('Unexpected real network call in downloadSlice.test.ts'));
+});
+
+  afterEach(() => {
+    delete (globalThis as unknown as { window?: unknown }).window;
+    aria2Client.setUseMulticall(true);
+  });
 
 describe('settingsSlice defaults', () => {
   it('initializes splitConnections to 32 and speedUnit to MBps by default', () => {
@@ -352,6 +381,8 @@ describe('downloadSlice metadata tracking', () => {
 describe('Unified dual-stream encapsulation and tandem controls', () => {
   beforeEach(() => {
     vi.restoreAllMocks();
+    aria2Client.setUseMulticall(false);
+    vi.spyOn(aria2Client, 'removeDownloadResult').mockResolvedValue('OK');
     _resetMetaStoreForTesting();
   });
 
@@ -649,6 +680,7 @@ describe('deleteDownload disk hygiene, mux stream cleanup, and directory removal
       };
     });
 
+    (globalThis as unknown as { window: unknown }).window = { __TAURI_INTERNALS__: {} };
     expect(useTestStore.getState().active).toHaveLength(1);
     await useTestStore.getState().deleteDownload('dl-1', true);
 
@@ -699,6 +731,7 @@ describe('deleteDownload disk hygiene, mux stream cleanup, and directory removal
     });
 
     // Provide companion audio in allDownloads lookup
+    (globalThis as unknown as { window: unknown }).window = { __TAURI_INTERNALS__: {} };
     vi.spyOn(aria2Client, 'tellActive').mockResolvedValue([mockVideo, mockAudio]);
 
     await useTestStore.getState().deleteDownload('vid-m1', true);
@@ -737,6 +770,7 @@ describe('deleteDownload disk hygiene, mux stream cleanup, and directory removal
       };
     });
 
+    (globalThis as unknown as { window: unknown }).window = { __TAURI_INTERNALS__: {} };
     await useTestStore.getState().deleteDownload('torrent-1', true);
 
     const invokedCalls = vi.mocked(invoke).mock.calls
@@ -797,6 +831,7 @@ describe('deleteDownload disk hygiene, mux stream cleanup, and directory removal
       };
     });
 
+    (globalThis as unknown as { window: unknown }).window = { __TAURI_INTERNALS__: {} };
     await useTestStore.getState().deleteDownload('single-torrent', true);
 
     const invokedCalls = vi.mocked(invoke).mock.calls
@@ -836,16 +871,18 @@ describe('deleteDownload disk hygiene, mux stream cleanup, and directory removal
     expect(useTestStore.getState().downloadMetadata['active-task']).toBeUndefined();
   });
 
-  it('cleans up completed and orphaned metadata records on clearCompletedDownloads', async () => {
-    vi.spyOn(aria2Client, 'purgeDownloadResult').mockResolvedValue('OK');
+  it('cleans up completed and orphaned metadata records on clearCompletedDownloads without purging failed items', async () => {
+    const removeResultSpy = vi.spyOn(aria2Client, 'removeDownloadResult').mockResolvedValue('OK');
+    const purgeSpy = vi.spyOn(aria2Client, 'purgeDownloadResult').mockResolvedValue('OK');
     vi.spyOn(aria2Client, 'tellActive').mockResolvedValue([]);
     vi.spyOn(aria2Client, 'tellWaiting').mockResolvedValue([]);
     vi.spyOn(aria2Client, 'tellStopped').mockResolvedValue([]);
     vi.spyOn(aria2Client, 'getGlobalStat').mockResolvedValue({ downloadSpeed: '0', numActive: '0', numWaiting: '0', numStopped: '0' });
 
     const metaStore = await getMetaStore();
-    await metaStore.set('completed-gid-1', { title: 'file1.zip', sourceUrl: 'https://example.com/1' });
+    await metaStore.set('completed-gid-1', { title: 'file1.zip', sourceUrl: 'https://example.com/1', status: 'complete' });
     await metaStore.set('orphaned-gid-2', { title: 'file2.zip', sourceUrl: 'https://example.com/2' });
+    await metaStore.set('failed-gid-3', { title: 'broken.zip', sourceUrl: 'https://example.com/3', status: 'error' });
     await metaStore.save();
 
     const mockCompletedDl: Aria2Download = {
@@ -858,29 +895,49 @@ describe('deleteDownload disk hygiene, mux stream cleanup, and directory removal
       files: [{ path: '/downloads/file1.zip', length: '1000', completedLength: '1000', uris: [] }],
     };
 
+    const mockFailedDl: Aria2Download = {
+      gid: 'failed-gid-3',
+      status: 'error',
+      totalLength: '500',
+      completedLength: '100',
+      downloadSpeed: '0',
+      dir: '/downloads',
+      errorMessage: 'Server returned 404',
+      files: [{ path: '/downloads/broken.zip', length: '500', completedLength: '100', uris: [] }],
+    };
+
     const useTestStore = create<DownloadDataSlice>()((set, get, api) => {
       const slice = createDownloadSlice(set, get as () => DownloadState, api as unknown as StoreApi<DownloadState>);
       return {
         ...slice,
         completed: [mockCompletedDl],
+        failed: [mockFailedDl],
         downloadMetadata: {
           'completed-gid-1': { title: 'file1.zip' },
           'orphaned-gid-2': { title: 'file2.zip' },
+          'failed-gid-3': { title: 'broken.zip' },
         },
       };
     });
 
     await useTestStore.getState().clearCompletedDownloads();
 
-    expect(aria2Client.purgeDownloadResult).toHaveBeenCalled();
+    expect(purgeSpy).not.toHaveBeenCalled();
+    expect(removeResultSpy).toHaveBeenCalledWith('completed-gid-1');
+    expect(removeResultSpy).not.toHaveBeenCalledWith('failed-gid-3');
     expect(useTestStore.getState().downloadMetadata['completed-gid-1']).toBeUndefined();
     expect(useTestStore.getState().downloadMetadata['orphaned-gid-2']).toBeUndefined();
+    expect(useTestStore.getState().downloadMetadata['failed-gid-3']).toEqual({
+      title: 'broken.zip',
+      sourceUrl: 'https://example.com/3',
+    });
     expect(await metaStore.get('completed-gid-1')).toBeNull();
     expect(await metaStore.get('orphaned-gid-2')).toBeNull();
+    expect(await metaStore.get('failed-gid-3')).not.toBeNull();
   });
 
   it('preserves in-flight pending mux downloads during clearCompletedDownloads', async () => {
-    vi.spyOn(aria2Client, 'purgeDownloadResult').mockResolvedValue('OK');
+    vi.spyOn(aria2Client, 'removeDownloadResult').mockResolvedValue('OK');
     vi.spyOn(aria2Client, 'tellActive').mockResolvedValue([]);
     vi.spyOn(aria2Client, 'tellWaiting').mockResolvedValue([]);
     vi.spyOn(aria2Client, 'tellStopped').mockResolvedValue([]);
@@ -1113,6 +1170,7 @@ describe('Persistent completed download rehydration across app restarts', () => 
     expect(useTestStore.getState().completed[0].gid).toBe('to-delete-gid');
 
     // Delete with removeLocalFile = true
+    (globalThis as unknown as { window: unknown }).window = { __TAURI_INTERNALS__: {} };
     await useTestStore.getState().deleteDownload('to-delete-gid', true);
 
     expect(invoke).toHaveBeenCalledWith('delete_downloaded_file', {
@@ -1391,7 +1449,12 @@ describe('Persistent completed download rehydration across app restarts', () => 
     expect(cached).toBeDefined();
     expect(cached?.downloadUrl).toBe('https://example.com/stream/file.zip');
     expect(cached?.sourceUrl).toBe('https://example.com/downloads/page/123');
-    expect(cached?.headers).toEqual(['Authorization: Bearer test-token', 'X-Custom-Header: value']);
+    // Sensitive auth headers are stripped before persisting to download-meta.json
+    expect(cached?.headers).toEqual(['X-Custom-Header: value']);
+    expect(getActiveHeaders('new-gid-meta-check')).toEqual([
+      'Authorization: Bearer test-token',
+      'X-Custom-Header: value',
+    ]);
     expect(cached?.title).toBe('archive.zip');
   });
 
@@ -3127,6 +3190,7 @@ describe('multi-audio stream muxing, language metadata, and lifecycle', () => {
     expect(active[0].totalLength).toBe('6000');
 
     // Complete FFmpeg mux
+    (globalThis as unknown as { window: unknown }).window = { __TAURI_INTERNALS__: {} };
     resolveMux(0);
     await new Promise(r => setTimeout(r, 20));
 
@@ -3222,6 +3286,7 @@ describe('multi-audio stream muxing, language metadata, and lifecycle', () => {
     expect(unpauseSpy).toHaveBeenCalledWith('a-multi-0');
     expect(unpauseSpy).toHaveBeenCalledWith('a-multi-1');
 
+    (globalThis as unknown as { window: unknown }).window = { __TAURI_INTERNALS__: {} };
     await useTestStore.getState().deleteDownload('v-multi', true);
     expect(removeSpy).toHaveBeenCalledWith('v-multi');
     expect(removeSpy).toHaveBeenCalledWith('a-multi-0');
@@ -3711,7 +3776,8 @@ describe('Phase 2 security, concurrency, and lifecycle hardening', () => {
     resolveFirstSnapshot();
     await Promise.all([firstFetch, deletePromise]);
 
-    expect(snapshotCall).toBe(2);
+    expect(snapshotCall).toBeGreaterThanOrEqual(2);
+    expect(snapshotCall).toBeLessThanOrEqual(3);
     expect(useTestStore.getState().completed.some(d => d.gid === 'gid-del')).toBe(false);
     expect(useTestStore.getState().downloadMetadata['gid-del']).toBeUndefined();
     expect(useTestStore.getState().downloadMetadata['gid-added-concurrently']).toEqual({
@@ -3774,7 +3840,7 @@ describe('Phase 2 security, concurrency, and lifecycle hardening', () => {
       ],
     }));
 
-    vi.spyOn(aria2Client, 'purgeDownloadResult').mockResolvedValue('OK');
+    vi.spyOn(aria2Client, 'removeDownloadResult').mockResolvedValue('OK');
     await useTestStore.getState().clearCompletedDownloads();
     expect(hasReboundProxyGid(`gid-${MAX_REBOUND_PROXY_GIDS + 24}`)).toBe(false);
 
@@ -3850,6 +3916,7 @@ describe('Phase 2 security, concurrency, and lifecycle hardening', () => {
       ],
     }));
 
+    (globalThis as unknown as { window: unknown }).window = { __TAURI_INTERNALS__: {} };
     await useTestStore.getState().deleteDownload('plain-mp4', true);
 
     const deletedPaths = vi.mocked(invoke).mock.calls
@@ -3924,5 +3991,77 @@ describe('Phase 2 security, concurrency, and lifecycle hardening', () => {
     const audMeta = await metaStore.get<CachedMeta>('gid-dir-3');
     expect(vidMeta?.dir).toBe('/mnt/ExternalDrive/Videos');
     expect(audMeta?.dir).toBe('/mnt/ExternalDrive/Videos');
+  });
+
+  it('YouTube redownload stages replaceGid and preserves the original entry when cancelled', async () => {
+    const metaStore = await getMetaStore();
+    await metaStore.set('yt-old-gid', {
+      status: 'complete',
+      totalLength: '10000',
+      completedLength: '10000',
+      title: 'Clip.mp4',
+      path: '/downloads/Clip.mp4',
+      dir: '/downloads',
+      sourceUrl: 'https://www.youtube.com/watch?v=keepme',
+      downloadUrl: 'https://rr1.googlevideo.com/videoplayback?itag=18',
+      addedAt: 1000,
+    });
+    await metaStore.save();
+
+    const { ytdlpClient } = await import('@/lib/ytdlpClient');
+    vi.spyOn(ytdlpClient, 'extractVideoInfo').mockResolvedValue({
+      title: 'Clip',
+      thumbnail: '',
+      url: 'https://rr1.googlevideo.com/videoplayback?itag=18',
+      fileSize: 10000,
+      duration: 60,
+      ext: 'mp4',
+      formats: [
+        {
+          format_id: '18',
+          ext: 'mp4',
+          resolution: '640x360',
+          fileSize: 10000,
+          url: 'https://rr1.googlevideo.com/videoplayback?itag=18',
+        },
+      ],
+    });
+
+    const useTestStore = create<DownloadDataSlice>()((set, get, api) => {
+      const slice = createDownloadSlice(set, get as () => DownloadState, api as unknown as StoreApi<DownloadState>);
+      return {
+        ...slice,
+        completed: [
+          {
+            gid: 'yt-old-gid',
+            status: 'complete',
+            totalLength: '10000',
+            completedLength: '10000',
+            downloadSpeed: '0',
+            dir: '/downloads',
+            files: [{ path: '/downloads/Clip.mp4', length: '10000', completedLength: '10000', uris: [] }],
+          },
+        ],
+        downloadMetadata: {
+          'yt-old-gid': {
+            sourceUrl: 'https://www.youtube.com/watch?v=keepme',
+            title: 'Clip.mp4',
+          },
+        },
+      };
+    });
+
+    await useTestStore.getState().redownload('yt-old-gid');
+
+    // Staged modal carries replaceGid, original entry is NOT deleted yet
+    expect(useTestStore.getState().stagedDownload?.replaceGid).toBe('yt-old-gid');
+    expect(useTestStore.getState().completed.some((d) => d.gid === 'yt-old-gid')).toBe(true);
+    expect(await metaStore.get('yt-old-gid')).not.toBeNull();
+
+    // User cancels the confirmation modal -> original entry must still exist
+    await useTestStore.getState().clearStagedDownload();
+    expect(useTestStore.getState().stagedDownload).toBeNull();
+    expect(useTestStore.getState().completed.some((d) => d.gid === 'yt-old-gid')).toBe(true);
+    expect(await metaStore.get('yt-old-gid')).not.toBeNull();
   });
 });

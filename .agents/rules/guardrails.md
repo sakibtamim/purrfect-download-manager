@@ -6,7 +6,7 @@ trigger: always_on
 
 ## 1. Branch and Git Safety
 
-- Do not commit directly to protected branches (`main` or `develop`) unless explicitly requested.
+- Do not commit directly to protected branches (`deploy` or `develop`) unless explicitly requested.
 - Create a focused task branch for feature or fix work.
 - Never use destructive git commands unless the user explicitly asks.
 
