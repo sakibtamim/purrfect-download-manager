@@ -284,6 +284,32 @@ describe('extension yt-dlp site detection & payload builder', () => {
 
     expect(resolveTarget(mediaEl)).toBe('https://x.com/user/status/5555555555/analytics');
   });
+
+  it('rejects cross-site YouTube links inside an X tweet and tightens Vimeo path matching', () => {
+    const content = loadContentGrabber({ href: 'https://x.com/home', title: 'Home / X' });
+    const resolveTarget = content.resolveYtDlpTargetUrl as (el: unknown) => string | null;
+    const isPage = content.isYtDlpPageUrl as (u: string) => boolean;
+
+    const tweetCard = {
+      querySelectorAll: (sel: string) =>
+        sel === 'a[href]'
+          ? [
+              { getAttribute: (a: string) => (a === 'href' ? 'https://www.youtube.com/watch?v=dQw4w9WgXcQ' : null), parentElement: null },
+              { getAttribute: (a: string) => (a === 'href' ? '/author/status/2222222222' : null), parentElement: null },
+            ]
+          : [],
+    };
+    const mediaEl = {
+      currentSrc: 'blob:https://x.com/tweet-vid',
+      closest: (sel: string) => (sel.includes('article') ? tweetCard : null),
+      parentElement: tweetCard,
+    };
+
+    expect(resolveTarget(mediaEl)).toBe('https://x.com/author/status/2222222222');
+    expect(isPage('https://vimeo.com/channels/staffpicks/123456')).toBe(true);
+    expect(isPage('https://vimeo.com/channels/a/b/123456')).toBe(false);
+    expect(isPage('https://vimeo.com/groups/a/b/videos/123456')).toBe(false);
+  });
 });
 
 describe('extension bg-media-sniffer opaque names, dedupe, and audio badges', () => {
@@ -386,6 +412,54 @@ describe('extension bg-media-sniffer opaque names, dedupe, and audio badges', ()
     expect(streams.every((s) => s.kind === 'audio' && s.label === 'M4A')).toBe(true);
     expect(streams.every((s) => s.genericName === true)).toBe(true);
     expect(streams.map((s) => s.size)).toEqual([900000, 434176]);
+    clear(tabId);
+  });
+
+  it('collects cookies strictly for targetUrl without merging cross-origin pageUrl cookies', async () => {
+    const mergeCookies = bg.mergeCookiesForUrls as (
+      t: string,
+      p: string,
+      fn: (u: string) => Promise<string>
+    ) => Promise<string>;
+    const calls: string[] = [];
+    const result = await mergeCookies(
+      'https://cdn.other.example/video.mp4',
+      'https://app.example/private',
+      async (url) => {
+        calls.push(url);
+        return url.includes('app.example') ? 'session=secret' : 'cdn_tok=ok';
+      }
+    );
+    expect(calls).toEqual(['https://cdn.other.example/video.mp4']);
+    expect(result).toBe('cdn_tok=ok');
+  });
+
+  it('caps sniffed filenames to 255 chars and rejects statusCode 0', () => {
+    const process = bg.processHeadersReceived as (details: unknown) => Record<string, unknown> | null;
+    const clear = bg.clearTabStreams as (tabId: number) => void;
+    const tabId = 99;
+    clear(tabId);
+
+    const rejected = process({
+      tabId,
+      statusCode: 0,
+      url: 'https://cdn.example/video.mp4',
+      responseHeaders: [{ name: 'Content-Type', value: 'video/mp4' }],
+    });
+    expect(rejected).toBeNull();
+
+    const longName = `${'a'.repeat(300)}.mp4`;
+    const entry = process({
+      tabId,
+      statusCode: 200,
+      url: 'https://cdn.example/stream.mp4',
+      responseHeaders: [
+        { name: 'Content-Type', value: 'video/mp4' },
+        { name: 'Content-Disposition', value: `attachment; filename="${longName}"` },
+      ],
+    });
+    expect(entry).not.toBeNull();
+    expect((entry?.filename as string).length).toBe(255);
     clear(tabId);
   });
 });

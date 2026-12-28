@@ -53,8 +53,10 @@
 
   function sanitizeFilename(rawName) {
     if (!rawName || typeof rawName !== "string") return "";
-    const cleaned = rawName.split(/[/\\]/).pop() || "";
-    return cleaned.trim();
+    const cleaned = (rawName.split(/[/\\]/).pop() || "")
+      .replace(/[\u0000-\u001f\u007f"<>:|?*]+/g, "")
+      .trim();
+    return cleaned === "." || cleaned === ".." ? "" : cleaned;
   }
 
   function normalizeBatchUrls(rawUrls) {

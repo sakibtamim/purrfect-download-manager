@@ -223,10 +223,20 @@
     return host === domain || host.endsWith(`.${domain}`);
   }
 
-  function isYtDlpSiteHost(rawHost) {
+  const YTDLP_HOST_FAMILIES = {
+    "fb.watch": "facebook.com",
+    "youtu.be": "youtube.com",
+    "twitter.com": "x.com",
+    "v.redd.it": "reddit.com",
+  };
+  function getYtDlpHostFamily(rawHost) {
     const host = normalizeHost(rawHost);
-    if (!host) return false;
-    return YTDLP_HOSTS.some((d) => hasHost(host, d));
+    const matched = YTDLP_HOSTS.find((d) => hasHost(host, d));
+    return matched ? (YTDLP_HOST_FAMILIES[matched] || matched) : "";
+  }
+
+  function isYtDlpSiteHost(rawHost) {
+    return Boolean(getYtDlpHostFamily(rawHost));
   }
 
   function isYtDlpPageUrl(rawUrl) {
@@ -271,7 +281,7 @@
       return /^\/(?:r\/[^/]+\/comments|comments|video|s)\/[^/]+/i.test(path);
     }
     if (hasHost(host, "vimeo.com")) {
-      return /^\/(?:\d+|video\/\d+|channels\/.+\/\d+|groups\/.+\/videos\/\d+)(?:\/|$)/i.test(path);
+      return /^\/(?:\d+|video\/\d+|channels\/[^/]+\/\d+|groups\/[^/]+\/videos\/\d+)(?:\/|$)/i.test(path);
     }
     if (hasHost(host, "dailymotion.com")) {
       return /^\/video\/[^/]+/i.test(path);
@@ -312,6 +322,7 @@
     } catch {
       return null;
     }
+    const currentFamily = getYtDlpHostFamily(getCurrentHost());
     let preferred = null;
     let fallback = null;
     for (const anchor of anchors) {
@@ -321,6 +332,9 @@
         anchor.href;
       const resolved = resolveHttpUrl(rawHref);
       if (!resolved || !isYtDlpPageUrl(resolved)) continue;
+      let linkHost = "";
+      try { linkHost = new URL(resolved).hostname; } catch { continue; }
+      if (!currentFamily || getYtDlpHostFamily(linkHost) !== currentFamily) continue;
       if (PREFERRED_PERMALINK_REGEX.test(resolved)) {
         if (!preferred) preferred = resolved;
         if (!/\/status\/[^/]+\/(?:analytics|likes|retweets|quotes|photo)/i.test(resolved)) {

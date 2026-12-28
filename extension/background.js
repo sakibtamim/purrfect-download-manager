@@ -166,30 +166,73 @@ async function interceptAndSendDownload(downloadItem) {
   return sendNativeDownload(payload);
 }
 
-async function handleDownloadBatch(message) {
+function getUrlOrigin(rawUrl) {
+  if (!isHttpUrl(rawUrl)) return "";
+  try {
+    return new URL(rawUrl.trim()).origin;
+  } catch {
+    return "";
+  }
+}
+
+function resolveTrustedPageContext(message, sender) {
+  if (!sender?.tab) {
+    const pageUrl = isHttpUrl(message.pageUrl) ? message.pageUrl : "";
+    const referrer = isHttpUrl(message.referrer) ? message.referrer : pageUrl;
+    return { pageUrl, referrer };
+  }
+  const tabUrl = isHttpUrl(sender.tab.url) ? sender.tab.url : "";
+  const frameUrl = isHttpUrl(sender.url) ? sender.url : "";
+  const baseUrl = frameUrl || tabUrl;
+  const tabOrigin = getUrlOrigin(tabUrl);
+  const frameOrigin = getUrlOrigin(frameUrl);
+  const candidatePage = isHttpUrl(message.pageUrl) ? message.pageUrl : "";
+  const candidateOrigin = getUrlOrigin(candidatePage);
+  const sameOrigin = Boolean(
+    candidateOrigin && (candidateOrigin === tabOrigin || candidateOrigin === frameOrigin)
+  );
+  const pageUrl = sameOrigin ? candidatePage : baseUrl;
+  return { pageUrl, referrer: baseUrl || pageUrl };
+}
+
+async function handleDownloadBatch(message, sender) {
   await ensureStateLoaded();
   const urls = normalizeBatchUrls(message.urls);
   if (urls.length === 0) {
     return { ok: false, reason: "invalid_urls", error: "No valid HTTP/HTTPS URLs to send." };
   }
 
-  const pageUrl = isHttpUrl(message.pageUrl) ? message.pageUrl : "";
-  const referrer = isHttpUrl(message.referrer) ? message.referrer : pageUrl;
-  const cookies = await collectCookiesForUrl(pageUrl || urls[0].url);
-  const body = { urls, referrer, cookies, userAgent: getUserAgent(), pageUrl };
+  const { pageUrl, referrer } = resolveTrustedPageContext(message, sender);
+  const pageOrigin = getUrlOrigin(pageUrl);
+  const originCookies = new Map();
+  const urlsWithCookies = [];
+  let allMatchPageOrigin = Boolean(pageOrigin);
+  for (const item of urls) {
+    const itemOrigin = getUrlOrigin(item.url);
+    if (!pageOrigin || itemOrigin !== pageOrigin) allMatchPageOrigin = false;
+    let itemCookies = "";
+    if (itemOrigin) {
+      if (!originCookies.has(itemOrigin)) {
+        originCookies.set(itemOrigin, await collectCookiesForUrl(itemOrigin));
+      }
+      itemCookies = originCookies.get(itemOrigin) || "";
+    }
+    urlsWithCookies.push(itemCookies ? { ...item, cookies: itemCookies } : item);
+  }
+  const cookies = allMatchPageOrigin ? (originCookies.get(pageOrigin) || "") : "";
+  const body = { urls: urlsWithCookies, referrer, cookies, userAgent: getUserAgent(), pageUrl };
 
-  return sendNativeBatch(body, urls.length);
+  return sendNativeBatch(body, urlsWithCookies.length);
 }
 
-async function handleGrabMedia(message) {
+async function handleGrabMedia(message, sender) {
   await ensureStateLoaded();
-  const pageUrl = isHttpUrl(message.pageUrl) ? message.pageUrl : "";
+  const { pageUrl, referrer } = resolveTrustedPageContext(message, sender);
   const targetUrl = isHttpUrl(message.url) ? message.url : pageUrl;
   if (!targetUrl) {
     return { ok: false, reason: "invalid_url", error: "No valid media URL found." };
   }
 
-  const referrer = isHttpUrl(message.referrer) ? message.referrer : pageUrl;
   const rawFilename = sanitizeFilename(message.filename);
   const isManifest = /\.(?:m3u8|mpd)(?:$|[?#])/i.test(targetUrl);
   const filename = deriveTitleFilename(message.title, rawFilename, targetUrl, isManifest);
@@ -260,29 +303,39 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   };
 
   if (message.type === "GET_TAB_MEDIA_STREAMS") {
-    const tabId = typeof message.tabId === "number" ? message.tabId : sender.tab?.id;
+    const tabId = sender.tab
+      ? sender.tab.id
+      : (typeof message.tabId === "number" ? message.tabId : undefined);
     const streams = typeof tabId === "number" && tabId >= 0 ? getTabStreams(tabId) : [];
     sendResponse({ ok: true, streams });
     return false;
   }
   if (message.type === "DOWNLOAD_BATCH") {
-    return respondAsync(handleDownloadBatch(message), "Batch failed");
+    return respondAsync(handleDownloadBatch(message, sender), "Batch failed");
   }
   if (message.type === "GRAB_MEDIA") {
-    return respondAsync(handleGrabMedia(message), "Grab failed");
+    return respondAsync(handleGrabMedia(message, sender), "Grab failed");
   }
   if (message.type === "MUTE_HOST") {
-    let senderHost = typeof message.host === "string" ? message.host.trim() : "";
-    if (!senderHost && sender.tab?.url && isHttpUrl(sender.tab.url)) {
-      try {
-        senderHost = new URL(sender.tab.url).hostname;
-      } catch {
-        senderHost = "";
+    let senderHost = "";
+    if (sender.tab) {
+      if (sender.tab.url && isHttpUrl(sender.tab.url)) {
+        try {
+          senderHost = new URL(sender.tab.url).hostname;
+        } catch {
+          senderHost = "";
+        }
       }
+    } else {
+      senderHost = typeof message.host === "string" ? message.host.trim() : "";
     }
     return respondAsync(handleMuteHost(senderHost, message.muted), "Mute failed");
   }
   if (message.type === "RESET_MUTED_HOSTS") {
+    if (sender.tab) {
+      sendResponse({ ok: false, error: "Forbidden from content script" });
+      return false;
+    }
     return respondAsync(handleResetMutedHosts(), "Reset failed");
   }
   if (message.type === "GET_CONNECTION_STATUS") {

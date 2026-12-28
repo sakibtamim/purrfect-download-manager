@@ -62,7 +62,9 @@
 
   function sanitizeCleanName(raw) {
     if (!raw || typeof raw !== "string") return "";
-    return (raw.split(/[/\\]/).pop() || "").replace(/[\u0000-\u001f\u007f"<>:|?*]+/g, "").trim();
+    const cleaned = (raw.split(/[/\\]/).pop() || "").replace(/[\u0000-\u001f\u007f"<>:|?*]+/g, "").trim();
+    if (cleaned === "." || cleaned === "..") return "";
+    return cleaned.slice(0, 255);
   }
 
   function parseContentDispositionFilename(headerValue) {
@@ -232,34 +234,15 @@
     return cleanTitle.toLowerCase().endsWith(ext.toLowerCase()) ? cleanTitle : `${cleanTitle}${ext}`;
   }
 
-  function parseCookiePairs(cookieHeader) {
-    const map = new Map();
-    if (!cookieHeader || typeof cookieHeader !== "string") return map;
-    for (const part of cookieHeader.split(";")) {
-      const eqIdx = part.indexOf("=");
-      if (eqIdx <= 0) continue;
-      const name = part.slice(0, eqIdx).trim();
-      const value = part.slice(eqIdx + 1).trim();
-      if (name) map.set(name, value);
+  async function mergeCookiesForUrls(targetUrl, _pageUrl, collectCookiesFn) {
+    if (!targetUrl || typeof collectCookiesFn !== "function") return "";
+    try {
+      const parsed = new URL(targetUrl);
+      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return "";
+    } catch {
+      return "";
     }
-    return map;
-  }
-
-  async function mergeCookiesForUrls(targetUrl, pageUrl, collectCookiesFn) {
-    const merged = new Map();
-    let targetHost = "";
-    let pageHost = "";
-    try { targetHost = new URL(targetUrl).hostname.toLowerCase(); } catch { targetHost = ""; }
-    try { pageHost = pageUrl ? new URL(pageUrl).hostname.toLowerCase() : ""; } catch { pageHost = ""; }
-
-    if (pageUrl && pageHost && pageHost !== targetHost) {
-      const pageCookies = await collectCookiesFn(pageUrl);
-      for (const [k, v] of parseCookiePairs(pageCookies)) merged.set(k, v);
-    }
-    const targetCookies = await collectCookiesFn(targetUrl);
-    for (const [k, v] of parseCookiePairs(targetCookies)) merged.set(k, v);
-
-    return Array.from(merged.entries()).map(([k, v]) => `${k}=${v}`).join("; ");
+    return (await collectCookiesFn(targetUrl)) || "";
   }
 
   function touchTabBucket(tabId) {
@@ -349,7 +332,7 @@
 
   function processHeadersReceived(details) {
     if (!details || typeof details.tabId !== "number" || details.tabId < 0) return null;
-    if (details.statusCode && (details.statusCode < 200 || details.statusCode >= 300)) return null;
+    if (typeof details.statusCode === "number" && (details.statusCode < 200 || details.statusCode >= 300)) return null;
 
     const normalized = normalizeStreamUrl(details.url);
     if (!normalized) return null;
@@ -471,8 +454,6 @@
         if (bucket && bucket.url !== changeInfo.url) {
           clearTabStreams(tabId);
         }
-        const next = touchTabBucket(tabId);
-        next.url = changeInfo.url;
       });
     }
 

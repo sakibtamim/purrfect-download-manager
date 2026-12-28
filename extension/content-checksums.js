@@ -1,5 +1,8 @@
 // content-checksums.js - Hardened hash sniffer & bounded same-origin checksum file parser.
 (function initPdmContentChecksums(global) {
+  if (global.__pdmContentChecksumsLoaded) return;
+  global.__pdmContentChecksumsLoaded = true;
+
   const LABELED_REGEX = /(md5|sha[\-\s]?1|sha[\-\s]?224|sha[\-\s]?256|sha[\-\s]?384|sha[\-\s]?512)[\s\:\=\-]+([a-fA-F0-9]{32,128})\b/gi;
   const RAW_HEX_REGEX = /\b([a-fA-F0-9]{32,128})\b/g;
 
