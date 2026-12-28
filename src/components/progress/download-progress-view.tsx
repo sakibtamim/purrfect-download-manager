@@ -210,7 +210,7 @@ export function DownloadProgressView({ gid }: DownloadProgressViewProps) {
   useEffect(() => {
     if (!isTauri()) return;
     const width = isComplete ? 540 : 560;
-    const height = isComplete ? 280 : activeTab === "status" && showDetails ? 540 : 345;
+    const height = isComplete ? 280 : activeTab === "status" && showDetails ? 496 : 345;
     import("@tauri-apps/api/window")
       .then(({ getCurrentWindow, LogicalSize }) => {
         try {

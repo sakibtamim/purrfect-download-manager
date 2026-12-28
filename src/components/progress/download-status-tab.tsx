@@ -261,35 +261,35 @@ export function DownloadStatusTab({
           </div>
 
           <div className="rounded-md border border-border bg-card overflow-hidden">
-            <div className="max-h-[180px] overflow-y-auto">
-              <table className="w-full text-left text-[11px]">
-                <thead className="bg-muted/50 text-muted-foreground border-b border-border sticky top-0 z-10">
-                  <tr>
-                    <th className="py-1 px-2 w-8 font-medium">N.</th>
-                    <th className="py-1 px-2 font-medium">Server / URI</th>
-                    <th className="py-1 px-2 w-24 font-medium">Speed</th>
-                    <th className="py-1 px-2 w-24 font-medium">Status</th>
+            <div className="max-h-[140px] overflow-y-auto">
+              <table className="w-full table-fixed border-collapse text-left text-[11px]">
+                <thead className="bg-muted/95 text-muted-foreground sticky top-0 z-10">
+                  <tr className="h-7 border-b border-border">
+                    <th className="px-2 w-8 font-medium leading-none">N.</th>
+                    <th className="px-2 font-medium leading-none">Server / URI</th>
+                    <th className="px-2 w-24 font-medium leading-none">Speed</th>
+                    <th className="px-2 w-24 font-medium leading-none">Status</th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-border/50 font-mono">
+                <tbody className="font-mono">
                   {serverRows.length > 0 ? (
                     serverRows.map((row) => (
-                      <tr key={`${row.index}-${row.uri}`}>
-                        <td className="py-1 px-2 text-muted-foreground">{row.index}</td>
-                        <td className="py-1 px-2 truncate max-w-[200px]" title={row.uri}>
+                      <tr key={`${row.index}-${row.uri}`} className="h-7 border-b border-border/50 last:border-b-0">
+                        <td className="px-2 text-muted-foreground leading-none">{row.index}</td>
+                        <td className="px-2 truncate leading-none" title={row.uri}>
                           {row.uri}
                         </td>
-                        <td className="py-1 px-2">
+                        <td className="px-2 leading-none">
                           {row.speedBytesPerSec > 0 ? formatSpeed(row.speedBytesPerSec, speedUnit) : "--"}
                         </td>
-                        <td className="py-1 px-2 font-sans">
+                        <td className="px-2 font-sans leading-none truncate">
                           {row.status === "receiving" ? "Receiving data" : "Connected"}
                         </td>
                       </tr>
                     ))
                   ) : (
-                    <tr>
-                      <td colSpan={4} className="py-2 px-2 text-center font-sans text-muted-foreground">
+                    <tr className="h-7">
+                      <td colSpan={4} className="px-2 text-center font-sans text-muted-foreground leading-none">
                         {download?.status === "active"
                           ? "Negotiating server connections..."
                           : "No active server connections"}
