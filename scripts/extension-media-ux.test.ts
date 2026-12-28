@@ -1,0 +1,271 @@
+import { describe, it, expect, beforeEach } from 'vitest';
+import fs from 'fs';
+import path from 'path';
+import vm from 'vm';
+
+const EXTENSION_DIR = path.resolve(import.meta.dirname, '..', 'extension');
+
+function loadBgSniffer() {
+  const code = fs.readFileSync(path.join(EXTENSION_DIR, 'bg-media-sniffer.js'), 'utf8');
+  const sandbox: Record<string, unknown> = {
+    URL,
+    Date,
+    Math,
+    Number,
+    Map,
+    Set,
+    Array,
+    Object,
+    String,
+    Boolean,
+    RegExp,
+    decodeURIComponent,
+    setTimeout: () => 0,
+    clearTimeout: () => {},
+    console,
+  };
+  sandbox.globalThis = sandbox;
+  vm.runInNewContext(code, sandbox, { filename: 'bg-media-sniffer.js' });
+  return (sandbox.__pdmBg as Record<string, (...args: unknown[]) => unknown>);
+}
+
+function loadContentGrabber(options: {
+  href?: string;
+  contentType?: string;
+  title?: string;
+  ogTitle?: string | null;
+} = {}) {
+  const href = options.href ?? 'https://www.facebook.com/reel/1766044791771211';
+  const parsed = new URL(href);
+  const checksumsCode = fs.readFileSync(path.join(EXTENSION_DIR, 'content-checksums.js'), 'utf8');
+  const grabberCode = fs.readFileSync(path.join(EXTENSION_DIR, 'content-grabber.js'), 'utf8');
+
+  const doc: Record<string, unknown> = {
+    contentType: options.contentType ?? 'text/html',
+    title: options.title ?? '',
+    querySelector: (selector: string) => {
+      if (selector === 'meta[property="og:title"]' && options.ogTitle) {
+        return { getAttribute: (attr: string) => (attr === 'content' ? options.ogTitle : null) };
+      }
+      return null;
+    },
+  };
+
+  const sandbox: Record<string, unknown> = {
+    URL,
+    Math,
+    Number,
+    Map,
+    Set,
+    Array,
+    Object,
+    String,
+    Boolean,
+    RegExp,
+    decodeURIComponent,
+    Promise,
+    window: {
+      location: {
+        href: parsed.href,
+        hostname: parsed.hostname,
+      },
+      innerWidth: 1280,
+      innerHeight: 720,
+    },
+    document: doc,
+    chrome: { runtime: {} },
+    console,
+  };
+  sandbox.globalThis = sandbox;
+  vm.runInNewContext(checksumsCode, sandbox, { filename: 'content-checksums.js' });
+  vm.runInNewContext(grabberCode, sandbox, { filename: 'content-grabber.js' });
+  return sandbox.__pdmContent as Record<string, (...args: unknown[]) => unknown>;
+}
+
+describe('extension yt-dlp site detection & payload builder', () => {
+  it('matches supported streaming/social hosts and rejects lookalikes', () => {
+    const content = loadContentGrabber();
+    const isHost = content.isYtDlpSiteHost as (h: string) => boolean;
+
+    expect(isHost('facebook.com')).toBe(true);
+    expect(isHost('www.facebook.com')).toBe(true);
+    expect(isHost('m.facebook.com')).toBe(true);
+    expect(isHost('fb.watch')).toBe(true);
+    expect(isHost('youtube.com')).toBe(true);
+    expect(isHost('www.youtube.com')).toBe(true);
+    expect(isHost('youtu.be')).toBe(true);
+    expect(isHost('instagram.com')).toBe(true);
+    expect(isHost('www.tiktok.com')).toBe(true);
+    expect(isHost('x.com')).toBe(true);
+    expect(isHost('twitter.com')).toBe(true);
+    expect(isHost('www.reddit.com')).toBe(true);
+    expect(isHost('v.redd.it')).toBe(true);
+    expect(isHost('vimeo.com')).toBe(true);
+    expect(isHost('www.dailymotion.com')).toBe(true);
+    expect(isHost('www.twitch.tv')).toBe(true);
+
+    expect(isHost('notfacebook.com')).toBe(false);
+    expect(isHost('facebook.com.evil.com')).toBe(false);
+    expect(isHost('index2.circleftp.net')).toBe(false);
+    expect(isHost('example.com')).toBe(false);
+  });
+
+  it('classifies yt-dlp page URLs accurately and excludes direct media files', () => {
+    const content = loadContentGrabber();
+    const isPage = content.isYtDlpPageUrl as (u: string) => boolean;
+
+    expect(isPage('https://www.facebook.com/reel/1766044791771211')).toBe(true);
+    expect(isPage('https://www.facebook.com/watch/?v=123456')).toBe(true);
+    expect(isPage('https://fb.watch/abc123/')).toBe(true);
+    expect(isPage('https://www.youtube.com/watch?v=dQw4w9WgXcQ')).toBe(true);
+    expect(isPage('https://www.youtube.com/shorts/abcdef12345')).toBe(true);
+    expect(isPage('https://www.youtube.com/live/abcdef')).toBe(true);
+    expect(isPage('https://www.youtube.com/embed/abcdef')).toBe(true);
+    expect(isPage('https://youtu.be/dQw4w9WgXcQ')).toBe(true);
+    expect(isPage('https://www.instagram.com/reel/Cxyz123/')).toBe(true);
+    expect(isPage('https://www.tiktok.com/@user/video/7123456789')).toBe(true);
+    expect(isPage('https://x.com/user/status/123456')).toBe(true);
+    expect(isPage('https://www.reddit.com/r/videos/comments/abc/title/')).toBe(true);
+    expect(isPage('https://vimeo.com/123456789')).toBe(true);
+    expect(isPage('https://www.dailymotion.com/video/x8abcde')).toBe(true);
+    expect(isPage('https://www.twitch.tv/videos/123456789')).toBe(true);
+
+    expect(isPage('https://index2.circleftp.net/movies/Marsupilami.2026.1080p.mp4')).toBe(false);
+    expect(isPage('https://new.circleftp.net/content/106725')).toBe(false);
+    expect(isPage('https://example.com/video.mp4')).toBe(false);
+    expect(isPage('https://notfacebook.com/reel/1766044791771211')).toBe(false);
+    expect(isPage('https://facebook.com.evil.com/reel/1766044791771211')).toBe(false);
+    expect(isPage('https://www.facebook.com/cdn/video.mp4')).toBe(false);
+    expect(isPage('https://www.youtube.com/')).toBe(false);
+  });
+
+  it('sends pageUrl and cleaned og:title on yt-dlp pages even when video has a direct CDN src', () => {
+    const content = loadContentGrabber({
+      href: 'https://www.facebook.com/reel/1766044791771211',
+      title: '(2) Facebook',
+      ogTitle: 'Funny Cat Jump | Facebook',
+    });
+    const buildPayload = content.buildMediaGrabPayload as (el: unknown) => Record<string, string>;
+    const payload = buildPayload({
+      currentSrc: 'https://video.xx.fbcdn.net/v/t42/AQPn7KuuXNmPhhtNwUwyqY_123456.mp4',
+    });
+
+    expect(payload.url).toBe('https://www.facebook.com/reel/1766044791771211');
+    expect(payload.pageUrl).toBe('https://www.facebook.com/reel/1766044791771211');
+    expect(payload.title).toBe('Funny Cat Jump');
+    expect(payload.filename).toBe('');
+  });
+
+  it('disables yt-dlp mode for direct media documents', () => {
+    const content = loadContentGrabber({
+      href: 'https://www.facebook.com/reel/1766044791771211',
+      contentType: 'video/mp4',
+      title: 'direct.mp4',
+    });
+    expect(content.isYtDlpModeActive()).toBe(false);
+  });
+});
+
+describe('extension bg-media-sniffer opaque names, dedupe, and audio badges', () => {
+  let bg: Record<string, (...args: unknown[]) => unknown>;
+
+  beforeEach(() => {
+    bg = loadBgSniffer();
+  });
+
+  it('detects opaque CDN/UUID/hex stems without flagging readable names', () => {
+    const isOpaque = bg.isOpaqueMediaFilename as (name: string) => boolean;
+    const derive = bg.deriveTitleFilename as (t: string, f: string, u: string, m: boolean) => string;
+
+    expect(isOpaque('AQPn7KuuXNmPhhtNwUwyqY_123456.mp4')).toBe(true);
+    expect(isOpaque('AQOmZn-feuZfegCMeTdSnHy.mp4')).toBe(true);
+    expect(isOpaque('550e8400-e29b-41d4-a716-446655440000.mp4')).toBe(true);
+    expect(isOpaque('0123456789abcdef0123456789abcdef.mp4')).toBe(true);
+    expect(isOpaque('a1b2c3d4e5f60718.mp4')).toBe(true);
+    expect(isOpaque('k8Lm2NpQ9rStU4vWxY7z.mp4')).toBe(true);
+
+    expect(isOpaque('Marsupilami.2026.1080p.WEBRip.mp4')).toBe(false);
+    expect(isOpaque('My_Awesome_Vacation_Video_2026.mp4')).toBe(false);
+    expect(isOpaque('my-awesome-vacation-video-2026.mp4')).toBe(false);
+
+    expect(
+      derive(
+        'Cool Nature Clip',
+        'AQPn7KuuXNmPhhtNwUwyqY_123456.mp4',
+        'https://video.xx.fbcdn.net/v/AQPn7KuuXNmPhhtNwUwyqY_123456.mp4',
+        false
+      )
+    ).toBe('Cool Nature Clip.mp4');
+    expect(
+      derive(
+        'Page Title',
+        'Marsupilami.2026.1080p.WEBRip.mp4',
+        'https://index2.circleftp.net/movies/Marsupilami.2026.1080p.WEBRip.mp4',
+        false
+      )
+    ).toBe('Marsupilami.2026.1080p.WEBRip.mp4');
+  });
+
+  it('labels audio/mp4 honestly as audio M4A instead of MP4', () => {
+    const detect = bg.detectMediaKind as (p: string, ct: string) => {
+      kind: string;
+      label: string;
+      isManifest: boolean;
+      ext: string;
+    } | null;
+
+    const audioMp4 = detect('/v/t42/AQOmZn.mp4', 'audio/mp4');
+    expect(audioMp4).toEqual({ kind: 'audio', label: 'M4A', isManifest: false, ext: '.m4a' });
+
+    const audioMpeg = detect('/track/stream', 'audio/mpeg');
+    expect(audioMpeg).toEqual({ kind: 'audio', label: 'MP3', isManifest: false, ext: '.mp3' });
+
+    const videoMp4 = detect('/v/t42/AQPn7.mp4', 'video/mp4');
+    expect(videoMp4).toEqual({ kind: 'video', label: 'MP4', isManifest: false, ext: '.mp4' });
+  });
+
+  it('deduplicates identical basePath + kind + size streams with different query strings without Content-Range', () => {
+    const process = bg.processHeadersReceived as (details: unknown) => unknown;
+    const getStreams = bg.getTabStreams as (tabId: number) => Array<Record<string, unknown>>;
+    const clear = bg.clearTabStreams as (tabId: number) => void;
+
+    const tabId = 42;
+    clear(tabId);
+
+    process({
+      tabId,
+      statusCode: 200,
+      url: 'https://video.xx.fbcdn.net/v/t42/AQOmZn-feuZfegCMeTdSnHy.mp4?oh=tokenA&oe=111',
+      responseHeaders: [
+        { name: 'Content-Type', value: 'audio/mp4' },
+        { name: 'Content-Length', value: '434176' },
+      ],
+    });
+    process({
+      tabId,
+      statusCode: 200,
+      url: 'https://video.xx.fbcdn.net/v/t42/AQOmZn-feuZfegCMeTdSnHy.mp4?oh=tokenB&oe=222',
+      responseHeaders: [
+        { name: 'Content-Type', value: 'audio/mp4' },
+        { name: 'Content-Length', value: '434176' },
+      ],
+    });
+    // Different size on same basePath stays distinct
+    process({
+      tabId,
+      statusCode: 200,
+      url: 'https://video.xx.fbcdn.net/v/t42/AQOmZn-feuZfegCMeTdSnHy.mp4?oh=tokenC&oe=333',
+      responseHeaders: [
+        { name: 'Content-Type', value: 'audio/mp4' },
+        { name: 'Content-Length', value: '900000' },
+      ],
+    });
+
+    const streams = getStreams(tabId);
+    expect(streams).toHaveLength(2);
+    expect(streams.every((s) => s.kind === 'audio' && s.label === 'M4A')).toBe(true);
+    expect(streams.every((s) => s.genericName === true)).toBe(true);
+    expect(streams.map((s) => s.size)).toEqual([900000, 434176]);
+    clear(tabId);
+  });
+});

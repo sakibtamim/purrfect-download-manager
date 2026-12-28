@@ -29,6 +29,10 @@
     "", "videoplayback", "index", "playlist", "master",
     "stream", "media", "chunk", "manifest", "video", "audio",
   ]);
+  const UUID_STEM_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+  const LONG_HEX_STEM_REGEX = /^[0-9a-f]{16,}$/i;
+  const OPAQUE_TOKEN_CHARS_REGEX = /^[A-Za-z0-9_-]+$/;
+  const FB_AQ_TOKEN_REGEX = /^AQ[A-Za-z0-9_-]{14,}$/;
 
   const tabBuckets = new Map(); // tabId -> { url: string, streams: Map<string, StreamEntry> }
   const pushTimers = new Map(); // tabId -> timeoutId
@@ -137,8 +141,33 @@
     }
 
     if (ct.startsWith("audio/")) {
-      const label = ext ? ext.slice(1).toUpperCase() : (ct.slice(6).toUpperCase().split("+")[0] || "AUDIO");
-      return { kind: "audio", label: label === "MPEG" ? "MP3" : label, isManifest: false, ext: ext || ".mp3" };
+      const ctSub = ct.slice(6).toUpperCase().split("+")[0] || "AUDIO";
+      const rawLabel = ext ? ext.slice(1).toUpperCase() : ctSub;
+      let label = rawLabel;
+      let outExt = ext || ".mp3";
+      if (ctSub === "MP4" || ctSub === "X-M4A" || rawLabel === "MP4" || rawLabel === "M4A") {
+        label = "M4A";
+        outExt = ".m4a";
+      } else if (rawLabel === "MPEG" || ctSub === "MPEG") {
+        label = "MP3";
+        outExt = ext || ".mp3";
+      } else if (ctSub === "X-AAC" || rawLabel === "AAC") {
+        label = "AAC";
+        outExt = ext || ".aac";
+      } else if (ctSub === "OGG" || ctSub === "OPUS" || rawLabel === "OGG" || rawLabel === "OPUS") {
+        label = rawLabel === "OPUS" || ctSub === "OPUS" ? "OPUS" : "OGG";
+        outExt = ext || (label === "OPUS" ? ".opus" : ".ogg");
+      } else if (ctSub === "FLAC" || rawLabel === "FLAC") {
+        label = "FLAC";
+        outExt = ext || ".flac";
+      } else if (ctSub === "WAV" || ctSub === "X-WAV" || rawLabel === "WAV") {
+        label = "WAV";
+        outExt = ext || ".wav";
+      } else if (ctSub === "WEBM" || rawLabel === "WEBM") {
+        label = "AUDIO";
+        outExt = ext || ".webm";
+      }
+      return { kind: "audio", label, isManifest: false, ext: outExt };
     }
 
     if (ext) {
@@ -150,11 +179,40 @@
     return null;
   }
 
+  function isOpaqueMediaFilename(filename) {
+    const clean = sanitizeCleanName(filename);
+    if (!clean) return false;
+    const stem = clean.replace(/\.[a-z0-9]{1,5}$/i, "");
+    if (!stem) return false;
+
+    if (UUID_STEM_REGEX.test(stem)) return true;
+    if (LONG_HEX_STEM_REGEX.test(stem)) return true;
+    if (FB_AQ_TOKEN_REGEX.test(stem)) return true;
+
+    if (stem.length < 20 || !OPAQUE_TOKEN_CHARS_REGEX.test(stem)) return false;
+
+    // Inspect the longest separator-free segment so readable snake_case/kebab-case names stay intact.
+    const segments = stem.split(/[_-]+/).filter(Boolean);
+    const longest = segments.reduce((max, s) => (s.length > max.length ? s : max), "");
+    if (longest.length < 18) return false;
+
+    const hasUpper = /[A-Z]/.test(longest);
+    const hasLower = /[a-z]/.test(longest);
+    const hasDigit = /\d/.test(longest);
+    const charClasses = (hasUpper ? 1 : 0) + (hasLower ? 1 : 0) + (hasDigit ? 1 : 0);
+    if (charClasses === 3) return true;
+    if (longest.length >= 24 && hasUpper && hasLower) {
+      const lowerToUpper = (longest.match(/[a-z][A-Z]/g) || []).length;
+      if (lowerToUpper >= 5) return true;
+    }
+    return false;
+  }
+
   function isGenericMediaFilename(filename) {
     const clean = sanitizeCleanName(filename).toLowerCase();
     if (!clean) return true;
     const stem = clean.replace(/\.[a-z0-9]{1,5}$/i, "");
-    return GENERIC_BASENAMES.has(stem);
+    return GENERIC_BASENAMES.has(stem) || isOpaqueMediaFilename(filename);
   }
 
   function deriveTitleFilename(title, currentFilename, targetUrl, isManifest) {
@@ -247,7 +305,18 @@
   function getTabStreams(tabId) {
     const bucket = tabBuckets.get(tabId);
     if (!bucket) return [];
-    return sortStreams(bucket.streams.values()).map(({ pathname: _p, ...pub }) => pub);
+    return sortStreams(bucket.streams.values()).map((entry) => ({
+      url: entry.url,
+      basePath: entry.basePath,
+      filename: entry.filename,
+      genericName: isGenericMediaFilename(entry.filename),
+      kind: entry.kind,
+      label: entry.label,
+      contentType: entry.contentType,
+      size: entry.size,
+      isManifest: entry.isManifest,
+      updatedAt: entry.updatedAt,
+    }));
   }
 
   function clearTabStreams(tabId) {
@@ -305,17 +374,18 @@
     const urlBasename = extractBasenameFromUrl(normalized.url);
     const filename = dispositionName || urlBasename || `media${mediaInfo.ext}`;
 
-    // Deduplicate by exact normalized URL, or refresh same basePath when same kind gets larger/known total
+    // Deduplicate by exact normalized URL, or merge same basePath + kind on range total upgrades or identical size
     let mergeKey = normalized.url;
     let existing = bucket.streams.get(mergeKey);
-    if (!existing && rangeTotal > 0) {
+    if (!existing && size > 0) {
       for (const [key, candidate] of bucket.streams) {
-        if (
-          candidate.basePath === normalized.basePath &&
-          candidate.kind === mediaInfo.kind &&
-          candidate.filename === filename &&
-          rangeTotal >= (candidate.size || 0)
-        ) {
+        if (candidate.basePath !== normalized.basePath || candidate.kind !== mediaInfo.kind) {
+          continue;
+        }
+        const sameExactSize = (candidate.size || 0) === size;
+        const rangeUpgrade =
+          rangeTotal > 0 && candidate.filename === filename && rangeTotal >= (candidate.size || 0);
+        if (sameExactSize || rangeUpgrade) {
           mergeKey = key;
           existing = candidate;
           break;
@@ -419,6 +489,7 @@
     parseContentDispositionFilename,
     detectMediaKind,
     normalizeStreamUrl,
+    isOpaqueMediaFilename,
     isGenericMediaFilename,
     deriveTitleFilename,
     mergeCookiesForUrls,

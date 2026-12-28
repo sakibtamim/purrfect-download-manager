@@ -11,6 +11,9 @@
     formatByteSize,
     isPointInsideRect,
     isVideoInViewport,
+    isYtDlpModeActive,
+    getCleanPageTitle,
+    isOpaqueOrGenericFilename,
   } = global.__pdmContent;
 
   const CHIP_STYLES = `
@@ -58,6 +61,7 @@
     .pdm-stream-item { all: unset; display: flex; align-items: center; gap: 7px; padding: 6px 8px; border-radius: 8px; background: rgba(39, 39, 42, 0.55); border: 1px solid rgba(63, 63, 70, 0.65); color: #f4f4f5; font-size: 11.5px; cursor: pointer; transition: background 0.12s ease, border-color 0.12s ease; }
     .pdm-stream-item:hover { background: rgba(124, 58, 237, 0.28); border-color: rgba(167, 139, 250, 0.6); }
     .pdm-stream-badge { flex-shrink: 0; padding: 2px 5px; border-radius: 5px; background: rgba(124, 58, 237, 0.35); color: #ddd6fe; font-size: 9.5px; font-weight: 700; letter-spacing: 0.03em; }
+    .pdm-stream-badge[data-kind="audio"] { background: rgba(14, 165, 233, 0.28); color: #bae6fd; }
     .pdm-stream-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .pdm-stream-size { flex-shrink: 0; color: #a1a1aa; font-size: 10.5px; font-variant-numeric: tabular-nums; }
     .pdm-media-tip { display: none; max-width: 230px; padding: 7px 10px; border-radius: 10px; background: rgba(18, 16, 26, 0.96); border: 1px solid rgba(139, 92, 246, 0.4); box-shadow: 0 8px 20px rgba(0, 0, 0, 0.45); color: #d4d4d8; font-size: 11px; line-height: 1.4; }
@@ -348,8 +352,35 @@
       }
     }
 
+    function getStreamDisplayName(stream) {
+      if (stream && typeof stream.displayName === "string" && stream.displayName.trim()) {
+        return stream.displayName.trim();
+      }
+      if (
+        stream &&
+        typeof stream.filename === "string" &&
+        stream.filename.trim() &&
+        !stream.genericName &&
+        !isOpaqueOrGenericFilename(stream.filename)
+      ) {
+        return stream.filename.trim();
+      }
+      const pageTitle = typeof getCleanPageTitle === "function" ? getCleanPageTitle() : "";
+      if (pageTitle) return pageTitle;
+      if (stream?.kind === "audio") return "Audio Stream";
+      if (stream?.isManifest) return "Streaming Playlist";
+      return "Video Stream";
+    }
+
     function renderStreamDropdown() {
       if (!mediaStreamMenu || !mediaCountPill) return;
+      if (typeof isYtDlpModeActive === "function" && isYtDlpModeActive()) {
+        mediaCountPill.textContent = "";
+        mediaCountPill.hidden = true;
+        closeDropdown();
+        mediaStreamMenu.textContent = "";
+        return;
+      }
       const streams = deps.getTabStreams();
       if (streams.length > 1) {
         mediaCountPill.textContent = String(streams.length);
@@ -369,11 +400,12 @@
 
         const badge = document.createElement("span");
         badge.className = "pdm-stream-badge";
-        badge.textContent = stream.label || (stream.isManifest ? "HLS" : "MEDIA");
+        badge.setAttribute("data-kind", stream.kind || "video");
+        badge.textContent = stream.label || (stream.isManifest ? "HLS" : stream.kind === "audio" ? "AUDIO" : "MEDIA");
 
         const name = document.createElement("span");
         name.className = "pdm-stream-name";
-        name.textContent = stream.filename || stream.url;
+        name.textContent = getStreamDisplayName(stream);
 
         const size = document.createElement("span");
         size.className = "pdm-stream-size";
@@ -428,6 +460,10 @@
       mediaPillBtn.addEventListener("click", (e) => {
         e.preventDefault();
         e.stopPropagation();
+        if (typeof isYtDlpModeActive === "function" && isYtDlpModeActive()) {
+          sendGrabPayload(buildMediaGrabPayload(deps.getActiveMediaEl()));
+          return;
+        }
         const streams = deps.getTabStreams();
         if (streams.length > 1) {
           dropdownOpen = !dropdownOpen;
@@ -515,8 +551,10 @@
       const vh = window.innerHeight || 768;
       if (!isVideoInViewport(rect, vw, vh)) return false;
       const margin = 8;
-      const streams = deps.getTabStreams();
-      const barW = streams.length > 1 ? 255 : 225;
+      const showCount =
+        !(typeof isYtDlpModeActive === "function" && isYtDlpModeActive()) &&
+        deps.getTabStreams().length > 1;
+      const barW = showCount ? 255 : 225;
       const top = clamp(rect.top + 8, margin, Math.max(margin, vh - 36 - margin));
       const left = clamp(rect.right - barW - 8, margin, Math.max(margin, vw - barW - margin));
       mediaWrap.style.top = `${Math.round(top)}px`;

@@ -17,6 +17,33 @@
     /\.(?:7z|apk|appimage|avi|bz2|csv|deb|dmg|doc|docx|epub|exe|flac|gz|iso|m4a|m4v|mkv|mov|mp3|mp4|msi|ogg|opus|pdf|pkg|ppt|pptx|rar|rpm|tar|tgz|torrent|wav|webm|xls|xlsx|xz|zip)(?:$|[?#])/i;
   const VIDEO_EXT_REGEX = /\.(?:avi|m4v|mkv|mov|mp4|ogv|webm)(?:$|[?#])/i;
   const AUDIO_EXT_REGEX = /\.(?:aac|flac|m4a|mp3|ogg|opus|wav)(?:$|[?#])/i;
+  const DIRECT_MEDIA_URL_EXT_REGEX =
+    /\.(?:mp4|mkv|webm|mov|avi|flv|wmv|m4v|mp3|m4a|aac|ogg|opus|flac|wav|m3u8|mpd)(?:$|[?#])/i;
+  const YTDLP_HOSTS = [
+    "facebook.com",
+    "fb.watch",
+    "youtube.com",
+    "youtu.be",
+    "instagram.com",
+    "tiktok.com",
+    "x.com",
+    "twitter.com",
+    "reddit.com",
+    "v.redd.it",
+    "vimeo.com",
+    "dailymotion.com",
+    "twitch.tv",
+  ];
+  const GENERIC_SITE_TITLES = new Set([
+    "facebook", "instagram", "youtube", "tiktok", "x", "twitter",
+    "reddit", "vimeo", "dailymotion", "twitch", "watch", "reels", "reel",
+  ]);
+  const GENERIC_MEDIA_STEMS = new Set([
+    "", "videoplayback", "index", "playlist", "master",
+    "stream", "media", "chunk", "manifest", "video", "audio",
+  ]);
+  const OPAQUE_NAME_REGEX =
+    /^(?:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[0-9a-f]{16,}|AQ[A-Za-z0-9_-]{14,})$/i;
 
   function normalizeHost(rawHost) {
     if (!rawHost || typeof rawHost !== "string") return "";
@@ -187,9 +214,96 @@
     return null;
   }
 
+  function isYtDlpSiteHost(rawHost) {
+    const host = normalizeHost(rawHost);
+    if (!host) return false;
+    return YTDLP_HOSTS.some((d) => host === d || host.endsWith(`.${d}`));
+  }
+
+  function isYtDlpPageUrl(rawUrl) {
+    if (!rawUrl || typeof rawUrl !== "string") return false;
+    let parsed;
+    try {
+      parsed = new URL(rawUrl.trim());
+    } catch {
+      return false;
+    }
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
+    if (DIRECT_MEDIA_URL_EXT_REGEX.test(parsed.pathname)) return false;
+    const host = normalizeHost(parsed.hostname);
+    if (!isYtDlpSiteHost(host)) return false;
+    if (host === "youtube.com" || host.endsWith(".youtube.com")) {
+      return (
+        /^\/(?:watch|shorts|live|embed|reel)(?:\/|$)/i.test(parsed.pathname) ||
+        parsed.searchParams.has("v")
+      );
+    }
+    return true;
+  }
+
+  function isYtDlpModeActive() {
+    if (isDirectMediaDocument()) return false;
+    const href = typeof window !== "undefined" && window.location ? window.location.href : "";
+    return isYtDlpPageUrl(href);
+  }
+
+  function cleanPageTitle(rawTitle) {
+    if (!rawTitle || typeof rawTitle !== "string") return "";
+    let title = rawTitle.trim().replace(/^\(\d+\+?\)\s+/, "");
+    title = title.replace(
+      /\s*(?:\||-|–|—|\/)\s*(?:Facebook|YouTube|Instagram|TikTok|X|Twitter|Reddit|Vimeo|Dailymotion|Twitch)\s*$/i,
+      ""
+    );
+    return title.replace(/\s+/g, " ").trim();
+  }
+
+  function getCleanPageTitle() {
+    const rawDocTitle =
+      typeof document !== "undefined" && typeof document.title === "string" ? document.title : "";
+    const cleanedDoc = cleanPageTitle(rawDocTitle);
+    const isGenericDoc = !cleanedDoc || GENERIC_SITE_TITLES.has(cleanedDoc.toLowerCase());
+
+    if (isGenericDoc && typeof document !== "undefined" && typeof document.querySelector === "function") {
+      try {
+        const og = document.querySelector('meta[property="og:title"]');
+        const ogContent =
+          og && (typeof og.getAttribute === "function" ? og.getAttribute("content") : og.content);
+        const cleanedOg = cleanPageTitle(ogContent);
+        if (cleanedOg && !GENERIC_SITE_TITLES.has(cleanedOg.toLowerCase())) return cleanedOg;
+      } catch {
+        // ignore
+      }
+    }
+    return cleanedDoc;
+  }
+
+  function isOpaqueOrGenericFilename(filename) {
+    if (!filename || typeof filename !== "string") return true;
+    const stem = (filename.split(/[/\\]/).pop() || "").replace(/\.[a-z0-9]{1,5}$/i, "").trim();
+    if (!stem || GENERIC_MEDIA_STEMS.has(stem.toLowerCase())) return true;
+    if (OPAQUE_NAME_REGEX.test(stem)) return true;
+    if (stem.length >= 20 && /^[A-Za-z0-9_-]+$/.test(stem)) {
+      const longest = stem.split(/[_-]+/).reduce((m, s) => (s.length > m.length ? s : m), "");
+      if (longest.length >= 18 && /[A-Z]/.test(longest) && /[a-z]/.test(longest) && /\d/.test(longest)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   function buildMediaGrabPayload(mediaEl) {
-    const directUrl = resolveMediaSource(mediaEl);
     const pageUrl = window.location.href;
+    if (isYtDlpModeActive()) {
+      return {
+        type: "GRAB_MEDIA",
+        url: pageUrl,
+        pageUrl,
+        referrer: pageUrl,
+        filename: "",
+        title: getCleanPageTitle(),
+      };
+    }
+    const directUrl = resolveMediaSource(mediaEl);
     const title = typeof document !== "undefined" && document.title ? document.title : "";
     if (directUrl) {
       return {
@@ -419,6 +533,12 @@
     clamp,
     sendMessageAsync,
     extractUrlsFromSelection,
+    isYtDlpSiteHost,
+    isYtDlpPageUrl,
+    isYtDlpModeActive,
+    cleanPageTitle,
+    getCleanPageTitle,
+    isOpaqueOrGenericFilename,
     buildMediaGrabPayload,
     buildStreamGrabPayload,
     formatByteSize,
