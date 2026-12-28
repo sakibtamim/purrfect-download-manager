@@ -1,6 +1,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { getLanguageLabel, normalizeLanguageBase, toIso639_2 } from './audioLanguages';
+import { isTauri, redactUrlForLog } from './platform';
 import { decodeFilename, isSafeHttpUrl, sanitizeHeaderRecord } from './utils';
 
 export interface YtDlpAudioTrack {
@@ -179,14 +180,48 @@ export function groupAudioTracksByLanguage(formats: RawFormat[]): YtDlpAudioTrac
   });
 }
 
-export function isNodeAvailable(): boolean {
-  return typeof process !== 'undefined' && Boolean(process.versions?.node);
-}
-
 function assertTauriRuntime(): void {
-  if (typeof window !== 'undefined' && !('__TAURI_INTERNALS__' in window)) {
+  if (typeof window !== 'undefined' && !isTauri()) {
     throw new Error('yt-dlp sidecar commands require the Tauri desktop runtime.');
   }
+}
+
+function formatResolutionFromDimensions(f: RawFormat): string {
+  if (f.resolution && f.resolution.trim()) {
+    return f.resolution.trim();
+  }
+  if (f.format_note && f.format_note.trim()) {
+    return f.format_note.trim();
+  }
+  if (typeof f.width === 'number' && f.width > 0 && typeof f.height === 'number' && f.height > 0) {
+    return `${f.width}x${f.height}`;
+  }
+  if (typeof f.height === 'number' && f.height > 0) {
+    return `${f.height}p`;
+  }
+  return 'Unknown';
+}
+
+export function parseResolutionHeight(resolution: string, width?: number, height?: number): number {
+  if (typeof height === 'number' && height > 0) return height;
+  if (resolution) {
+    const dimMatch = resolution.match(/(\d+)\s*[xX×]\s*(\d+)/);
+    if (dimMatch) {
+      return parseInt(dimMatch[2], 10) || 0;
+    }
+    const pMatch = resolution.match(/\b(\d{3,4})p\b/i);
+    if (pMatch) {
+      return parseInt(pMatch[1], 10) || 0;
+    }
+    if (/\b(?:4k|uhd)\b/i.test(resolution)) return 2160;
+    if (/\b(?:2k|qhd)\b/i.test(resolution)) return 1440;
+    if (/\bfhd\b/i.test(resolution)) return 1080;
+    if (/\bhd\b/i.test(resolution)) return 720;
+  }
+  if (typeof width === 'number' && width > 0) {
+    return Math.round((width * 9) / 16);
+  }
+  return 0;
 }
 
 function createSidecarTaskId(prefix: string): string {
@@ -283,7 +318,7 @@ export const ytdlpClient = {
     }
     assertTauriRuntime();
 
-    console.log(`[yt-dlp] Extracting info for ${videoUrl}...`);
+    console.log(`[yt-dlp] Extracting info for ${redactUrlForLog(videoUrl)}...`);
 
     try {
       const stdout = await invoke<string>('ytdlp_extract_info', {
@@ -319,7 +354,7 @@ export const ytdlpClient = {
             return {
               format_id: f.format_id || 'unknown',
               ext: finalExt,
-              resolution: f.resolution || f.format_note || (f.width ? `${f.width}x${f.height}` : 'Unknown'),
+              resolution: formatResolutionFromDimensions(f),
               width: f.width,
               height: f.height,
               fileSize: combinedFileSize,
@@ -341,10 +376,10 @@ export const ytdlpClient = {
         }
         availableFormats = Array.from(uniqueFormats.values());
 
-        // Sort by resolution descending (rough heuristic)
+        // Sort by resolution descending
         availableFormats.sort((a, b) => {
-          const heightA = parseInt(a.resolution.split('x')[1] || a.resolution.replace(/[^0-9]/g, '')) || 0;
-          const heightB = parseInt(b.resolution.split('x')[1] || b.resolution.replace(/[^0-9]/g, '')) || 0;
+          const heightA = parseResolutionHeight(a.resolution, a.width, a.height);
+          const heightB = parseResolutionHeight(b.resolution, b.width, b.height);
           return heightB - heightA;
         });
       }
@@ -382,9 +417,13 @@ export const ytdlpClient = {
         throw new Error('Could not find a direct stream URL in the yt-dlp response.');
       }
 
+      const safeThumbnail = typeof data.thumbnail === 'string' && isSafeHttpUrl(data.thumbnail)
+        ? data.thumbnail.trim()
+        : '';
+
       return {
         title: data.title || 'Unknown Video',
-        thumbnail: data.thumbnail || '',
+        thumbnail: safeThumbnail,
         url: directUrl,
         fileSize,
         duration: data.duration || 0,

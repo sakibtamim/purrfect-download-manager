@@ -1,27 +1,9 @@
 import { create } from 'zustand';
-import { Store, load } from '@tauri-apps/plugin-store';
 import { flushSync } from 'react-dom';
+import { getSettingsStore } from '@/lib/settingsStore';
 
 type ThemeMode = 'dark' | 'light' | 'system';
 type ResolvedTheme = 'dark' | 'light';
-
-const mockStore = new Map<string, unknown>();
-let themeStoreCache: Store | null = null;
-
-async function getThemeStore() {
-  if (!themeStoreCache) {
-    if (typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window) {
-      themeStoreCache = await load('settings.json');
-    } else {
-      themeStoreCache = {
-        get: async <T>(key: string) => (mockStore.get(key) ?? null) as T | null,
-        set: async (key: string, value: unknown) => { mockStore.set(key, value); },
-        save: async () => {}
-      } as unknown as Store;
-    }
-  }
-  return themeStoreCache;
-}
 
 function getSystemTheme(): ResolvedTheme {
   if (typeof window === 'undefined') return 'dark';
@@ -117,9 +99,16 @@ export const useThemeStore = create<ThemeState>((set) => ({
   resolvedTheme: 'dark',
 
   initTheme: async () => {
-    const store = await getThemeStore();
-    const saved = await store.get<ThemeMode>('theme');
-    const theme = saved || 'dark';
+    let theme: ThemeMode = 'dark';
+    try {
+      const store = await getSettingsStore();
+      const saved = await store.get<ThemeMode>('theme');
+      if (saved === 'dark' || saved === 'light' || saved === 'system') {
+        theme = saved;
+      }
+    } catch (err) {
+      console.warn('Failed to load theme setting:', err);
+    }
     const resolved = theme === 'system' ? getSystemTheme() : theme;
 
     // Apply cleanly without animation on initial load
@@ -146,7 +135,7 @@ export const useThemeStore = create<ThemeState>((set) => ({
 
     // 2. Persist to storage in background
     try {
-      const store = await getThemeStore();
+      const store = await getSettingsStore();
       await store.set('theme', theme);
       await store.save();
     } catch (err) {

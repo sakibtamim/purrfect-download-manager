@@ -1,5 +1,5 @@
-import { StateCreator } from 'zustand';
-import { DownloadState, PendingMux } from '../types';
+import type { StateCreator } from 'zustand';
+import type { DownloadState, PendingMux } from '../types';
 
 export interface MuxSlice {
   pendingMuxes: PendingMux[];

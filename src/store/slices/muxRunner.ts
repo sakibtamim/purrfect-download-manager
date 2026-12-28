@@ -1,6 +1,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { toIso639_2 } from '@/lib/audioLanguages';
+import { isTauri } from '@/lib/platform';
 
 export interface MuxTrackDescriptor {
   gid: string;
@@ -173,14 +174,15 @@ export function stripMuxMetaFields(cached: CachedMeta): CachedMeta {
  * Deletes intermediate mux component files and their companion .aria2 control files.
  */
 export function deleteMuxArtifactPaths(paths: string[], customDir: string | undefined, onErrorLog?: string): void {
+  if (!isTauri()) return;
   for (const p of paths) {
     invoke('delete_downloaded_file', { path: p, customDir }).catch(
-      onErrorLog ? (err) => console.warn(onErrorLog, err) : console.error // agyis: no-mutant
+      onErrorLog ? (err) => console.warn(onErrorLog, err) : console.error
     );
     invoke('delete_downloaded_file', { path: `${p}.aria2`, customDir }).catch(
       onErrorLog
         ? (err) => console.warn(onErrorLog, err)
-        : (err) => console.warn('Failed to delete mux .aria2 artifact:', err) // agyis: no-mutant
+        : (err) => console.warn('Failed to delete mux .aria2 artifact:', err)
     );
   }
 }

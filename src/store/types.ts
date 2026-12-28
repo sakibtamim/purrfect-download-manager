@@ -1,9 +1,9 @@
-import { YtDlpFormat } from '@/lib/ytdlpClient';
-import { DetectedChecksum } from '@/lib/utils';
-import { UISlice, ViewMode } from './slices/uiSlice';
-import { SettingsSlice } from './slices/settingsSlice';
-import { MuxSlice } from './slices/muxSlice';
-import { DownloadDataSlice, EngineStatus } from './slices/downloadSlice';
+import type { YtDlpFormat } from '@/lib/ytdlpClient';
+import type { DetectedChecksum } from '@/lib/utils';
+import type { UISlice, ViewMode } from './slices/uiSlice';
+import type { SettingsSlice } from './slices/settingsSlice';
+import type { MuxSlice } from './slices/muxSlice';
+import type { DownloadDataSlice, EngineStatus } from './slices/downloadSlice';
 
 export type { ViewMode, EngineStatus };
 
@@ -15,6 +15,11 @@ export interface StagedDownload {
   fileSize?: number;
   mediaFormats?: YtDlpFormat[];
   checksum?: DetectedChecksum;
+  /**
+   * When set (e.g. redownloading a YouTube/stream item), the previous entry is deleted
+   * only after the user confirms the replacement download.
+   */
+  replaceGid?: string;
 }
 
 export interface MuxAudioTrackMeta {
