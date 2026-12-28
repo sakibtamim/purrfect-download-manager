@@ -1,6 +1,6 @@
 // background.js - MV3 service worker / event page wiring for Purrfect Download Manager.
 if (typeof importScripts === "function") {
-  importScripts("bg-hash-cache.js", "bg-transport.js");
+  importScripts("bg-hash-cache.js", "bg-transport.js", "bg-media-sniffer.js");
 }
 
 const {
@@ -23,7 +23,14 @@ const {
   sendNativeShow,
   getUserAgent,
   buildDownloadPayload,
+  deriveTitleFilename,
+  mergeCookiesForUrls,
+  getTabStreams,
+  injectContentScriptsIntoOpenTabs,
+  startMediaSniffer,
 } = globalThis.__pdmBg;
+
+startMediaSniffer();
 
 let pdmEnabled = false;
 let mutedHosts = [];
@@ -183,8 +190,10 @@ async function handleGrabMedia(message) {
   }
 
   const referrer = isHttpUrl(message.referrer) ? message.referrer : pageUrl;
-  const filename = sanitizeFilename(message.filename);
-  const cookies = await collectCookiesForUrl(targetUrl);
+  const rawFilename = sanitizeFilename(message.filename);
+  const isManifest = /\.(?:m3u8|mpd)(?:$|[?#])/i.test(targetUrl);
+  const filename = deriveTitleFilename(message.title, rawFilename, targetUrl, isManifest);
+  const cookies = await mergeCookiesForUrls(targetUrl, pageUrl, collectCookiesForUrl);
   const body = {
     url: targetUrl,
     pageUrl: pageUrl || targetUrl,
@@ -250,6 +259,12 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return true;
   };
 
+  if (message.type === "GET_TAB_MEDIA_STREAMS") {
+    const tabId = typeof message.tabId === "number" ? message.tabId : sender.tab?.id;
+    const streams = typeof tabId === "number" && tabId >= 0 ? getTabStreams(tabId) : [];
+    sendResponse({ ok: true, streams });
+    return false;
+  }
   if (message.type === "DOWNLOAD_BATCH") {
     return respondAsync(handleDownloadBatch(message), "Batch failed");
   }
@@ -386,6 +401,15 @@ if (chrome.runtime?.onInstalled) {
         }
       );
     });
+
+    injectContentScriptsIntoOpenTabs();
+  });
+}
+
+if (chrome.runtime?.onStartup) {
+  chrome.runtime.onStartup.addListener(() => {
+    startMediaSniffer();
+    injectContentScriptsIntoOpenTabs();
   });
 }
 

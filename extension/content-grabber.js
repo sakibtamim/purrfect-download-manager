@@ -1,5 +1,8 @@
-// content-grabber.js - Selection URL extraction, media source resolution, and live DOM link scanning.
+// content-grabber.js - Selection URL extraction, overlay-proof player hit testing, media resolution, and DOM link scanning.
 (function initPdmContentGrabber(global) {
+  if (global.__pdmContentGrabberLoaded) return;
+  global.__pdmContentGrabberLoaded = true;
+
   const { resolveHttpUrl, extractFilenameFromUrl } = global.__pdmContent;
 
   const MAX_EXTRACTED_URLS = 100;
@@ -185,6 +188,7 @@
   function buildMediaGrabPayload(mediaEl) {
     const directUrl = resolveMediaSource(mediaEl);
     const pageUrl = window.location.href;
+    const title = typeof document !== "undefined" && document.title ? document.title : "";
     if (directUrl) {
       return {
         type: "GRAB_MEDIA",
@@ -192,10 +196,145 @@
         pageUrl,
         referrer: pageUrl,
         filename: extractFilenameFromUrl(directUrl) || "",
+        title,
       };
     }
     // blob:, data:, mediastream:, or empty MSE stream → hand off pageUrl for yt-dlp
-    return { type: "GRAB_MEDIA", url: pageUrl, pageUrl, referrer: pageUrl, filename: "" };
+    return { type: "GRAB_MEDIA", url: pageUrl, pageUrl, referrer: pageUrl, filename: "", title };
+  }
+
+  function buildStreamGrabPayload(stream) {
+    const pageUrl = window.location.href;
+    const title = typeof document !== "undefined" && document.title ? document.title : "";
+    return {
+      type: "GRAB_MEDIA",
+      url: stream.url,
+      pageUrl,
+      referrer: pageUrl,
+      filename: stream.filename || extractFilenameFromUrl(stream.url) || "",
+      title,
+    };
+  }
+
+  function formatByteSize(bytes) {
+    const n = Number(bytes);
+    if (!Number.isFinite(n) || n <= 0) return "Stream";
+    if (n >= 1024 ** 3) return `${(n / 1024 ** 3).toFixed(1)} GB`;
+    if (n >= 1024 ** 2) return `${(n / 1024 ** 2).toFixed(n >= 10 * 1024 ** 2 ? 0 : 1)} MB`;
+    if (n >= 1024) return `${Math.round(n / 1024)} KB`;
+    return `${n} B`;
+  }
+
+  function isPointInsideRect(x, y, rect) {
+    if (!rect) return false;
+    return x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom;
+  }
+
+  function isVideoInViewport(rect, vw, vh) {
+    if (!rect) return false;
+    if (rect.width <= 0 || rect.height <= 0) return false;
+    return !(rect.bottom <= 0 || rect.top >= vh || rect.right <= 0 || rect.left >= vw);
+  }
+
+  function isDirectMediaDocument() {
+    const ct =
+      typeof document !== "undefined" && typeof document.contentType === "string"
+        ? document.contentType.toLowerCase()
+        : "";
+    return ct.startsWith("video/") || ct.startsWith("audio/");
+  }
+
+  function getMediaDismissKey(mediaEl) {
+    if (mediaEl) {
+      const src =
+        mediaEl.currentSrc ||
+        (typeof mediaEl.getAttribute === "function" ? mediaEl.getAttribute("src") : "") ||
+        mediaEl.src ||
+        "";
+      if (src) return src;
+    }
+    return typeof window !== "undefined" && window.location ? window.location.href : "";
+  }
+
+  function findVideoAtPoint(x, y) {
+    if (typeof document === "undefined") return null;
+
+    if (typeof document.elementsFromPoint === "function") {
+      try {
+        const stack = document.elementsFromPoint(x, y);
+        if (Array.isArray(stack)) {
+          for (const node of stack) {
+            if (!node || !node.tagName) continue;
+            const tag = node.tagName.toLowerCase();
+            if ((tag === "video" || tag === "audio") && isEligibleMediaElement(node)) {
+              return node;
+            }
+          }
+        }
+      } catch {
+        // Fall through to bounding-box scan
+      }
+    }
+
+    if (typeof document.querySelectorAll !== "function") return null;
+    let best = null;
+    let bestArea = 0;
+    for (const el of document.querySelectorAll("video, audio")) {
+      if (!isEligibleMediaElement(el)) continue;
+      const rect = el.getBoundingClientRect();
+      if (!isPointInsideRect(x, y, rect)) continue;
+      const area = rect.width * rect.height;
+      if (area > bestArea) {
+        bestArea = area;
+        best = el;
+      }
+    }
+    return best;
+  }
+
+  function findBestVisibleVideo() {
+    if (typeof document === "undefined" || typeof document.querySelectorAll !== "function") {
+      return null;
+    }
+    const vw = window.innerWidth || 1024;
+    const vh = window.innerHeight || 768;
+    let best = null;
+    let bestScore = -1;
+    for (const el of document.querySelectorAll("video, audio")) {
+      if (!isEligibleMediaElement(el)) continue;
+      const rect = el.getBoundingClientRect();
+      if (!isVideoInViewport(rect, vw, vh)) continue;
+      const playingBonus = el.paused === false ? 10_000_000 : 0;
+      const score = playingBonus + rect.width * rect.height;
+      if (score > bestScore) {
+        bestScore = score;
+        best = el;
+      }
+    }
+    return best;
+  }
+
+  function mergeStreamsWithPageItems(pageItems, sniffedStreams) {
+    const merged = [];
+    const seen = new Set();
+    const push = (item) => {
+      if (!item || !item.url || merged.length >= MAX_EXTRACTED_URLS) return;
+      const resolved = resolveHttpUrl(item.url);
+      if (!resolved || seen.has(resolved)) return;
+      seen.add(resolved);
+      merged.push({
+        url: resolved,
+        filename: (item.filename || extractFilenameFromUrl(resolved) || "").trim(),
+        kind: item.kind || classifyLinkKind(resolved),
+      });
+    };
+    if (Array.isArray(sniffedStreams)) {
+      for (const s of sniffedStreams) push(s);
+    }
+    if (Array.isArray(pageItems)) {
+      for (const p of pageItems) push(p);
+    }
+    return merged;
   }
 
   function isEligibleMediaElement(el) {
@@ -270,7 +409,16 @@
     sendMessageAsync,
     extractUrlsFromSelection,
     buildMediaGrabPayload,
+    buildStreamGrabPayload,
+    formatByteSize,
+    isPointInsideRect,
+    isVideoInViewport,
+    isDirectMediaDocument,
+    getMediaDismissKey,
+    findVideoAtPoint,
+    findBestVisibleVideo,
     isEligibleMediaElement,
+    mergeStreamsWithPageItems,
     scanPageLinks,
   });
 })(globalThis);

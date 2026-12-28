@@ -16,7 +16,9 @@
     "cookies",
     "storage",
     "contextMenus",
-    "notifications"
+    "notifications",
+    "webRequest",
+    "scripting"
   ],
   "host_permissions": [
     "<all_urls>"
@@ -31,6 +33,7 @@
     "scripts": [
       "bg-hash-cache.js",
       "bg-transport.js",
+      "bg-media-sniffer.js",
       "background.js"
     ],
     "service_worker": "background.js"
@@ -43,9 +46,12 @@
       "js": [
         "content-checksums.js",
         "content-grabber.js",
+        "content-overlay.js",
         "content.js"
       ],
-      "run_at": "document_idle"
+      "run_at": "document_end",
+      "all_frames": true,
+      "match_about_blank": true
     }
   ],
   "action": {

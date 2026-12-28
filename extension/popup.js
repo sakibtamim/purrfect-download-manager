@@ -204,9 +204,16 @@ document.addEventListener("DOMContentLoaded", async () => {
     grabLinksBtn.disabled = false;
     updateMutedUi();
 
-    const res = await sendTabMessage(activeTab.id, { type: "COUNT_PAGE_LINKS" });
-    if (res && res.ok && typeof res.count === "number" && res.count > 0) {
-      linksCountBadge.textContent = String(res.count);
+    const [res, streamRes] = await Promise.all([
+      sendTabMessage(activeTab.id, { type: "COUNT_PAGE_LINKS" }),
+      sendRuntimeMessage({ type: "GET_TAB_MEDIA_STREAMS", tabId: activeTab.id }),
+    ]);
+    const tabCount = res && res.ok && typeof res.count === "number" ? res.count : 0;
+    const sniffedCount =
+      streamRes && streamRes.ok && Array.isArray(streamRes.streams) ? streamRes.streams.length : 0;
+    const totalCount = Math.max(tabCount, sniffedCount);
+    if (totalCount > 0) {
+      linksCountBadge.textContent = String(totalCount);
       linksCountBadge.hidden = false;
     } else {
       linksCountBadge.hidden = true;
@@ -288,14 +295,26 @@ document.addEventListener("DOMContentLoaded", async () => {
     grabLinksBtn.disabled = true;
     setActionFeedback("Scanning page...", "muted");
 
-    const scanRes = await sendTabMessage(activeTab.id, { type: "SCAN_PAGE_LINKS" });
-    if (!scanRes || !scanRes.ok) {
+    const [scanRes, streamRes] = await Promise.all([
+      sendTabMessage(activeTab.id, { type: "SCAN_PAGE_LINKS" }),
+      sendRuntimeMessage({ type: "GET_TAB_MEDIA_STREAMS", tabId: activeTab.id }),
+    ]);
+    const sniffed =
+      streamRes && streamRes.ok && Array.isArray(streamRes.streams) ? streamRes.streams : [];
+    const scannedItems = scanRes && scanRes.ok && Array.isArray(scanRes.items) ? scanRes.items : [];
+    if ((!scanRes || !scanRes.ok) && sniffed.length === 0) {
       grabLinksBtn.disabled = false;
       setActionFeedback("Reload the page to scan links.", "error");
       return;
     }
 
-    const items = Array.isArray(scanRes.items) ? scanRes.items : [];
+    const seen = new Set();
+    const items = [];
+    for (const candidate of [...sniffed, ...scannedItems]) {
+      if (!candidate || !candidate.url || seen.has(candidate.url)) continue;
+      seen.add(candidate.url);
+      items.push({ url: candidate.url, filename: candidate.filename || "" });
+    }
     if (items.length === 0) {
       grabLinksBtn.disabled = false;
       linksCountBadge.hidden = true;
