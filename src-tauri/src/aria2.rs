@@ -1,9 +1,169 @@
+use std::collections::VecDeque;
 use std::fs;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tauri::{Emitter, Manager};
 use tauri_plugin_shell::ShellExt;
 
 use crate::bridge::{ensure_file_mode_0600, write_secure_file_0600};
+
+const ARIA2_RESTART_MAX_ATTEMPTS: usize = 3;
+const ARIA2_RESTART_WINDOW: Duration = Duration::from_secs(60);
+const ARIA2_RESTART_BACKOFF_SECS: [u64; ARIA2_RESTART_MAX_ATTEMPTS] = [1, 2, 4];
+
+struct RestartBudget {
+    timestamps: VecDeque<Instant>,
+    max_restarts: usize,
+    window: Duration,
+}
+
+impl RestartBudget {
+    fn new(max_restarts: usize, window: Duration) -> Self {
+        Self {
+            timestamps: VecDeque::new(),
+            max_restarts,
+            window,
+        }
+    }
+
+    fn prune(&mut self, now: Instant) {
+        while let Some(&front) = self.timestamps.front() {
+            if now.saturating_duration_since(front) >= self.window {
+                self.timestamps.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn try_acquire(&mut self, now: Instant) -> Option<(usize, Duration)> {
+        self.prune(now);
+        if self.timestamps.len() >= self.max_restarts {
+            return None;
+        }
+        let attempt = self.timestamps.len() + 1;
+        self.timestamps.push_back(now);
+        let backoff_secs = ARIA2_RESTART_BACKOFF_SECS
+            .get(attempt - 1)
+            .copied()
+            .unwrap_or_else(|| *ARIA2_RESTART_BACKOFF_SECS.last().unwrap_or(&4));
+        Some((attempt, Duration::from_secs(backoff_secs)))
+    }
+}
+
+#[cfg(unix)]
+fn format_signal_name(sig: i32) -> Option<&'static str> {
+    match sig {
+        libc::SIGHUP => Some("SIGHUP"),
+        libc::SIGINT => Some("SIGINT"),
+        libc::SIGQUIT => Some("SIGQUIT"),
+        libc::SIGILL => Some("SIGILL"),
+        libc::SIGTRAP => Some("SIGTRAP"),
+        libc::SIGABRT => Some("SIGABRT"),
+        libc::SIGBUS => Some("SIGBUS"),
+        libc::SIGFPE => Some("SIGFPE"),
+        libc::SIGKILL => Some("SIGKILL"),
+        libc::SIGSEGV => Some("SIGSEGV"),
+        libc::SIGPIPE => Some("SIGPIPE"),
+        libc::SIGTERM => Some("SIGTERM"),
+        _ => None,
+    }
+}
+
+#[cfg(not(unix))]
+fn format_signal_name(_sig: i32) -> Option<&'static str> {
+    None
+}
+
+fn format_exit_log_detail(code: Option<i32>, signal: Option<i32>) -> String {
+    if let Some(sig) = signal {
+        if let Some(name) = format_signal_name(sig) {
+            format!("exit code: {:?}, signal: Some({}) ({})", code, sig, name)
+        } else {
+            format!("exit code: {:?}, signal: Some({})", code, sig)
+        }
+    } else {
+        format!("exit code: {:?}", code)
+    }
+}
+
+fn format_exit_short_reason(code: Option<i32>, signal: Option<i32>) -> String {
+    if let Some(sig) = signal {
+        if let Some(name) = format_signal_name(sig) {
+            name.to_string()
+        } else {
+            format!("signal {}", sig)
+        }
+    } else if let Some(c) = code {
+        format!("exit code {}", c)
+    } else {
+        "unknown exit".to_string()
+    }
+}
+
+fn set_aria2_error(error_state: &Aria2ErrorState, msg: Option<String>) {
+    if let Ok(mut guard) = error_state.0.lock() {
+        *guard = msg;
+    }
+}
+
+async fn sleep_with_shutdown(duration: Duration, shutdown: &Arc<AtomicBool>) -> bool {
+    let shutdown_flag = Arc::clone(shutdown);
+    let step = Duration::from_millis(50);
+    let finished = tauri::async_runtime::spawn_blocking(move || {
+        let deadline = Instant::now() + duration;
+        loop {
+            if shutdown_flag.load(Ordering::Acquire) {
+                return false;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return true;
+            }
+            std::thread::sleep((deadline - now).min(step));
+        }
+    })
+    .await;
+    matches!(finished, Ok(true))
+}
+
+fn spawn_aria2_process(
+    app: &tauri::AppHandle,
+    args: &[String],
+) -> Result<
+    (
+        tauri::async_runtime::Receiver<tauri_plugin_shell::process::CommandEvent>,
+        tauri_plugin_shell::process::CommandChild,
+    ),
+    tauri_plugin_shell::Error,
+> {
+    if crate::sidecars::has_usable_sidecar("pdm-aria2c") {
+        let sidecar_spawn = app
+            .shell()
+            .sidecar("pdm-aria2c")
+            .and_then(|cmd| cmd.args(args.iter().map(String::as_str)).spawn());
+        match sidecar_spawn {
+            Ok(child) => Ok(child),
+            Err(err) => {
+                log::warn!(
+                    "Bundled pdm-aria2c sidecar spawn failed ({}), falling back to system aria2c...",
+                    err
+                );
+                app.shell()
+                    .command("aria2c")
+                    .args(args.iter().map(String::as_str))
+                    .spawn()
+            }
+        }
+    } else {
+        log::info!("Bundled pdm-aria2c sidecar is empty/missing; using system aria2c");
+        app.shell()
+            .command("aria2c")
+            .args(args.iter().map(String::as_str))
+            .spawn()
+    }
+}
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct Aria2Config {
@@ -125,6 +285,7 @@ pub(crate) fn start_aria2_daemon(
     error_state: &Aria2ErrorState,
     secret_token: &str,
     conf_cleanup: &Arc<std::sync::Mutex<Option<std::path::PathBuf>>>,
+    shutdown: &Arc<AtomicBool>,
 ) -> std::io::Result<u16> {
     let aria2_port_opt = find_available_port(6800, 6820);
     let aria2_port = match aria2_port_opt {
@@ -201,97 +362,149 @@ pub(crate) fn start_aria2_daemon(
 
     let stop_with_process_arg = format!("--stop-with-process={}", current_pid);
 
-    let mut aria2_args: Vec<&str> = vec![
-        "--enable-rpc",
-        "--rpc-listen-all=false",
-        &port_arg,
-        "--check-certificate=true",
-        "--file-allocation=falloc",
-        "--save-session-interval=10",
-        "--continue=true",
-        "--split=32",
-        "--max-connection-per-server=16",
-        "--min-split-size=1M",
-        "--disk-cache=64M",
-        "--piece-length=1M",
-        "--stream-piece-selector=inorder",
-        &stop_with_process_arg,
-        &session_arg,
-        &input_file_arg,
-        &conf_arg,
-        "--user-agent=Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36",
+    let mut aria2_args: Vec<String> = vec![
+        "--enable-rpc".to_string(),
+        "--rpc-listen-all=false".to_string(),
+        port_arg,
+        "--check-certificate=true".to_string(),
+        "--file-allocation=falloc".to_string(),
+        "--save-session-interval=10".to_string(),
+        "--continue=true".to_string(),
+        "--split=32".to_string(),
+        "--max-connection-per-server=16".to_string(),
+        "--min-split-size=1M".to_string(),
+        "--disk-cache=64M".to_string(),
+        "--piece-length=1M".to_string(),
+        "--stream-piece-selector=inorder".to_string(),
+        stop_with_process_arg,
+        session_arg,
+        input_file_arg,
+        conf_arg,
+        "--user-agent=Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36".to_string(),
     ];
-    if let Some(ref d) = dir_arg {
-        aria2_args.push(d.as_str());
+    if let Some(d) = dir_arg {
+        aria2_args.push(d);
     }
 
-    // Try bundled pdm-aria2c sidecar only when present and non-empty; otherwise use system aria2c directly.
-    let final_spawn = if crate::sidecars::has_usable_sidecar("pdm-aria2c") {
-        let sidecar_spawn = app
-            .shell()
-            .sidecar("pdm-aria2c")
-            .and_then(|cmd| cmd.args(aria2_args.clone()).spawn());
-        match sidecar_spawn {
-            Ok(child) => Ok(child),
-            Err(err) => {
-                log::warn!(
-                    "Bundled pdm-aria2c sidecar spawn failed ({}), falling back to system aria2c...",
-                    err
-                );
-                app.shell().command("aria2c").args(aria2_args).spawn()
-            }
-        }
-    } else {
-        log::info!("Bundled pdm-aria2c sidecar is empty/missing; using system aria2c");
-        app.shell().command("aria2c").args(aria2_args).spawn()
-    };
+    let initial_spawn = spawn_aria2_process(app, &aria2_args);
 
     let app_handle_for_events = app.clone();
     let error_state_for_events = error_state.clone();
-    match final_spawn {
-        Ok((mut rx, _child)) => {
+    let shutdown_for_events = Arc::clone(shutdown);
+    match initial_spawn {
+        Ok(initial_proc) => {
             tauri::async_runtime::spawn(async move {
-                let _child_keep_alive = _child;
-                while let Some(event) = rx.recv().await {
-                    use tauri_plugin_shell::process::CommandEvent;
-                    match event {
-                        CommandEvent::Stderr(bytes) => {
-                            let msg = String::from_utf8_lossy(&bytes);
-                            if msg.contains("Failed to bind")
-                                || msg.contains("Exception")
-                                || msg.contains("errorCode=")
-                            {
-                                log::error!("aria2 error: {}", msg);
-                                eprintln!("aria2 error: {}", msg);
-                                if let Ok(mut guard) = error_state_for_events.0.lock() {
-                                    *guard = Some(msg.to_string());
+                let mut current = Some(initial_proc);
+                let mut budget =
+                    RestartBudget::new(ARIA2_RESTART_MAX_ATTEMPTS, ARIA2_RESTART_WINDOW);
+
+                while let Some((mut rx, child)) = current.take() {
+                    let mut exit_code: Option<i32> = None;
+                    let mut exit_signal: Option<i32> = None;
+                    let mut saw_terminated = false;
+                    let mut process_error: Option<String> = None;
+
+                    while let Some(event) = rx.recv().await {
+                        use tauri_plugin_shell::process::CommandEvent;
+                        match event {
+                            CommandEvent::Stderr(bytes) => {
+                                let msg = String::from_utf8_lossy(&bytes);
+                                if msg.contains("Failed to bind")
+                                    || msg.contains("Exception")
+                                    || msg.contains("errorCode=")
+                                {
+                                    log::error!("aria2 error: {}", msg);
+                                    eprintln!("aria2 error: {}", msg);
+                                    set_aria2_error(&error_state_for_events, Some(msg.to_string()));
+                                    let _ =
+                                        app_handle_for_events.emit("aria2-error", msg.to_string());
                                 }
-                                let _ = app_handle_for_events.emit("aria2-error", msg.to_string());
                             }
-                        }
-                        CommandEvent::Terminated(payload) => {
-                            if payload.code != Some(0) {
-                                let err_msg = format!(
-                                    "aria2 daemon terminated unexpectedly with exit code: {:?}",
-                                    payload.code
-                                );
-                                log::error!("{}", err_msg);
-                                eprintln!("{}", err_msg);
-                                if let Ok(mut guard) = error_state_for_events.0.lock() {
-                                    *guard = Some(err_msg.clone());
-                                }
-                                let _ = app_handle_for_events.emit("aria2-error", err_msg);
+                            CommandEvent::Terminated(payload) => {
+                                saw_terminated = true;
+                                exit_code = payload.code;
+                                exit_signal = payload.signal;
                             }
-                        }
-                        CommandEvent::Error(err) => {
-                            log::error!("aria2 process error: {}", err);
-                            eprintln!("aria2 process error: {}", err);
-                            if let Ok(mut guard) = error_state_for_events.0.lock() {
-                                *guard = Some(err.clone());
+                            CommandEvent::Error(err) => {
+                                log::error!("aria2 process error: {}", err);
+                                eprintln!("aria2 process error: {}", err);
+                                process_error = Some(err.clone());
+                                set_aria2_error(&error_state_for_events, Some(err.clone()));
+                                let _ = app_handle_for_events.emit("aria2-error", err);
                             }
-                            let _ = app_handle_for_events.emit("aria2-error", err);
+                            _ => {}
                         }
-                        _ => {}
+                    }
+                    drop(child);
+
+                    if shutdown_for_events.load(Ordering::Acquire) {
+                        break;
+                    }
+
+                    if saw_terminated && exit_code == Some(0) && exit_signal.is_none() {
+                        break;
+                    }
+
+                    let detail = format_exit_log_detail(exit_code, exit_signal);
+                    let short_reason = match process_error.as_deref() {
+                        Some(_) if !saw_terminated => "process error".to_string(),
+                        _ => format_exit_short_reason(exit_code, exit_signal),
+                    };
+                    let err_log = format!("aria2 daemon terminated unexpectedly ({})", detail);
+                    log::error!("{}", err_log);
+                    eprintln!("{}", err_log);
+
+                    let Some((attempt, backoff)) = budget.try_acquire(Instant::now()) else {
+                        let crashed_msg = format!(
+                            "Download engine crashed repeatedly ({}). Restart PDM or update aria2c.",
+                            short_reason
+                        );
+                        log::error!("{}", crashed_msg);
+                        eprintln!("{}", crashed_msg);
+                        set_aria2_error(&error_state_for_events, Some(crashed_msg.clone()));
+                        let _ = app_handle_for_events.emit("aria2-crashed", crashed_msg);
+                        break;
+                    };
+
+                    let restarting_msg = format!(
+                        "Download engine crashed ({}) — restarting ({}/{})...",
+                        short_reason, attempt, ARIA2_RESTART_MAX_ATTEMPTS
+                    );
+                    log::warn!("{}", restarting_msg);
+                    set_aria2_error(&error_state_for_events, Some(restarting_msg.clone()));
+                    let _ = app_handle_for_events.emit("aria2-error", restarting_msg);
+
+                    if !sleep_with_shutdown(backoff, &shutdown_for_events).await {
+                        break;
+                    }
+
+                    if shutdown_for_events.load(Ordering::Acquire) {
+                        break;
+                    }
+
+                    match spawn_aria2_process(&app_handle_for_events, &aria2_args) {
+                        Ok(next_proc) => {
+                            set_aria2_error(&error_state_for_events, None);
+                            let _ = app_handle_for_events.emit("aria2-restarted", aria2_port);
+                            log::info!(
+                                "aria2 daemon restarted successfully (attempt {}/{}) on port {}",
+                                attempt,
+                                ARIA2_RESTART_MAX_ATTEMPTS,
+                                aria2_port
+                            );
+                            current = Some(next_proc);
+                        }
+                        Err(err) => {
+                            let spawn_err = format!(
+                                "Failed to restart aria2 daemon (attempt {}/{}): {}",
+                                attempt, ARIA2_RESTART_MAX_ATTEMPTS, err
+                            );
+                            log::error!("{}", spawn_err);
+                            eprintln!("{}", spawn_err);
+                            set_aria2_error(&error_state_for_events, Some(spawn_err.clone()));
+                            let _ = app_handle_for_events.emit("aria2-crashed", spawn_err);
+                            break;
+                        }
                     }
                 }
             });
@@ -303,9 +516,7 @@ pub(crate) fn start_aria2_daemon(
             );
             log::error!("{}", err_msg);
             eprintln!("{}", err_msg);
-            if let Ok(mut guard) = error_state.0.lock() {
-                *guard = Some(err_msg.clone());
-            }
+            set_aria2_error(error_state, Some(err_msg.clone()));
             let _ = app.emit("aria2-error", err_msg);
         }
     }
@@ -440,5 +651,60 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(temp_dir);
+    }
+
+    #[test]
+    fn test_restart_budget_allows_three_in_window_then_blocks_and_resets() {
+        let mut budget = RestartBudget::new(3, Duration::from_secs(60));
+        let t0 = Instant::now();
+
+        assert_eq!(budget.try_acquire(t0), Some((1, Duration::from_secs(1))));
+        assert_eq!(
+            budget.try_acquire(t0 + Duration::from_secs(5)),
+            Some((2, Duration::from_secs(2)))
+        );
+        assert_eq!(
+            budget.try_acquire(t0 + Duration::from_secs(10)),
+            Some((3, Duration::from_secs(4)))
+        );
+        // 4th attempt inside 60s window must be rejected
+        assert_eq!(budget.try_acquire(t0 + Duration::from_secs(15)), None);
+        assert_eq!(budget.try_acquire(t0 + Duration::from_secs(59)), None);
+
+        // Once earliest timestamp expires (>= 60s), one slot opens up
+        assert_eq!(
+            budget.try_acquire(t0 + Duration::from_secs(60)),
+            Some((3, Duration::from_secs(4)))
+        );
+        assert_eq!(budget.try_acquire(t0 + Duration::from_secs(61)), None);
+
+        // Once entire window elapses past all previous attempts, budget resets cleanly to attempt 1
+        assert_eq!(
+            budget.try_acquire(t0 + Duration::from_secs(121)),
+            Some((1, Duration::from_secs(1)))
+        );
+    }
+
+    #[test]
+    fn test_exit_signal_formatting() {
+        #[cfg(unix)]
+        {
+            assert_eq!(
+                format_exit_log_detail(None, Some(libc::SIGABRT)),
+                format!("exit code: None, signal: Some({}) (SIGABRT)", libc::SIGABRT)
+            );
+            assert_eq!(
+                format_exit_short_reason(None, Some(libc::SIGABRT)),
+                "SIGABRT"
+            );
+            assert_eq!(
+                format_exit_short_reason(None, Some(libc::SIGSEGV)),
+                "SIGSEGV"
+            );
+        }
+        assert_eq!(format_exit_log_detail(Some(1), None), "exit code: Some(1)");
+        assert_eq!(format_exit_short_reason(Some(1), None), "exit code 1");
+        assert_eq!(format_exit_short_reason(None, Some(99)), "signal 99");
+        assert_eq!(format_exit_short_reason(None, None), "unknown exit");
     }
 }
