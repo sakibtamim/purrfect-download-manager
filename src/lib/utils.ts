@@ -400,6 +400,23 @@ export function isMediaPageUrl(rawUrl: string): boolean {
   }
 }
 
+const DIRECT_MEDIA_EXT_RE =
+  /\.(?:mp4|mkv|webm|mov|avi|flv|wmv|m4v|mp3|m4a|aac|ogg|opus|flac|wav|m3u8|mpd|ts|m4s)$/i;
+
+/**
+ * Returns true when rawUrl is an HTTP(S) URL whose pathname ends with a direct
+ * downloadable video, audio, or streaming manifest extension.
+ */
+export function isDirectMediaUrl(rawUrl: string): boolean {
+  if (!isSafeHttpUrl(rawUrl)) return false;
+  try {
+    const parsed = new URL(rawUrl.trim());
+    return DIRECT_MEDIA_EXT_RE.test(parsed.pathname);
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Sanitizes "Name: Value" HTTP header lines against CRLF/NUL injection, blank keys/values,
  * and hop-by-hop / request-smuggling / host-spoofing headers.

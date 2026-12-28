@@ -7,6 +7,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { isTauri } from "@/lib/platform";
 import {
   formatSpeed,
+  isDirectMediaUrl,
   isMediaPageUrl,
   isSafeHttpUrl,
   sanitizeHeaderLines,
@@ -116,10 +117,15 @@ export async function handleBrowserGrabMediaPayload(
       : undefined;
   const headers = buildHeaders(payload, safeReferrer || safePageUrl);
   const explicitFilename = typeof payload.filename === "string" ? payload.filename : undefined;
-  const shouldExtract = isMediaPageUrl(safeUrl) || Boolean(safePageUrl && isMediaPageUrl(safePageUrl));
+  const urlIsMediaPage = isMediaPageUrl(safeUrl);
+  const pageIsMediaHost = Boolean(safePageUrl && isMediaPageUrl(safePageUrl));
+  const urlIsDirectMedia = isDirectMediaUrl(safeUrl);
+  // browser-grab-media only fires from the floating media bar/sniffer (regular file downloads
+  // use browser-download), so any non-direct URL should try yt-dlp across all supported sites.
+  const shouldExtract = urlIsMediaPage || pageIsMediaHost || !urlIsDirectMedia;
 
   if (shouldExtract) {
-    const targetUrl = isMediaPageUrl(safeUrl) ? safeUrl : safePageUrl!;
+    const targetUrl = urlIsMediaPage ? safeUrl : pageIsMediaHost ? safePageUrl! : safeUrl;
     try {
       const info = await ytdlpClient.extractVideoInfo(targetUrl, { headers });
       const topFormat = info.formats?.[0];
@@ -137,7 +143,8 @@ export async function handleBrowserGrabMediaPayload(
       const hasDistinctDirectUrl =
         Boolean(safeDirectUrl) &&
         safeDirectUrl !== targetUrl &&
-        !isMediaPageUrl(safeDirectUrl!);
+        !isMediaPageUrl(safeDirectUrl!) &&
+        isDirectMediaUrl(safeDirectUrl!);
       if (hasDistinctDirectUrl) {
         console.warn("yt-dlp extraction failed for browser-grab-media, falling back to direct URL:", err);
         await stageDownload({

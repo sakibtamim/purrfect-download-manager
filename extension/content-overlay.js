@@ -387,6 +387,9 @@
       return "Video Stream";
     }
 
+    const DIRECT_MEDIA_PATH_RE =
+      /\.(?:mp4|mkv|webm|mov|avi|flv|wmv|m4v|mp3|m4a|aac|ogg|opus|flac|wav|m3u8|mpd|ts|m4s)$/i;
+
     function renderStreamDropdown() {
       if (!mediaStreamMenu || !mediaCountPill) return;
       if (isYtDlpHostPage()) {
@@ -407,6 +410,48 @@
       }
 
       mediaStreamMenu.textContent = "";
+      const pageHref = typeof window !== "undefined" && window.location ? String(window.location.href || "") : "";
+      const pagePath = typeof window !== "undefined" && window.location ? String(window.location.pathname || "") : "";
+      const isDirectDoc =
+        (typeof isDirectMediaDocument === "function" && isDirectMediaDocument()) ||
+        DIRECT_MEDIA_PATH_RE.test(pagePath);
+      if (streams.length > 1 && /^https?:\/\//i.test(pageHref) && !isDirectDoc) {
+        const pageTitle = typeof getCleanPageTitle === "function" ? getCleanPageTitle() : "";
+        const pageRow = document.createElement("button");
+        pageRow.type = "button";
+        pageRow.className = "pdm-stream-item";
+        pageRow.title = `Extract full video with audio via yt-dlp (${pageHref})`;
+
+        const pageBadge = document.createElement("span");
+        pageBadge.className = "pdm-stream-badge";
+        pageBadge.setAttribute("data-kind", "page");
+        pageBadge.textContent = "AUTO";
+
+        const pageName = document.createElement("span");
+        pageName.className = "pdm-stream-name";
+        pageName.textContent = pageTitle || "Full Video (with Audio)";
+
+        const pageKind = document.createElement("span");
+        pageKind.className = "pdm-stream-size";
+        pageKind.textContent = "Page";
+
+        pageRow.appendChild(pageBadge);
+        pageRow.appendChild(pageName);
+        pageRow.appendChild(pageKind);
+        pageRow.addEventListener("click", (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          sendGrabPayload({
+            type: "GRAB_MEDIA",
+            url: pageHref,
+            pageUrl: pageHref,
+            referrer: pageHref,
+            filename: "",
+            title: pageTitle,
+          });
+        });
+        mediaStreamMenu.appendChild(pageRow);
+      }
       for (const stream of streams) {
         const row = document.createElement("button");
         row.type = "button";

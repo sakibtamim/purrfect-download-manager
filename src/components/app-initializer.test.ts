@@ -271,6 +271,98 @@ describe('app-initializer handleBrowserGrabMediaPayload', () => {
     ]);
   });
 
+  it('extracts via yt-dlp with headers on unlisted supported websites', async () => {
+    const urls = [
+      'https://bsky.app/profile/user/post/123',
+      'https://rumble.com/v12345-demo.html',
+    ];
+    for (const postUrl of urls) {
+      const formatUrl = 'https://video.cdn.example/out.mp4';
+      mocks.extractVideoInfo.mockResolvedValueOnce({
+        title: 'Universal Clip',
+        thumbnail: '',
+        url: formatUrl,
+        fileSize: 2048,
+        duration: 8,
+        ext: 'mp4',
+        formats: [{ format_id: 'best', ext: 'mp4', resolution: '720p', fileSize: 2048, url: formatUrl }],
+      });
+
+      await handleBrowserGrabMediaPayload(
+        {
+          url: postUrl,
+          pageUrl: postUrl,
+          cookies: 'sid=xyz',
+          userAgent: 'Mozilla/5.0 TestAgent',
+          referrer: postUrl,
+        },
+        stageDownload
+      );
+
+      expect(mocks.extractVideoInfo).toHaveBeenCalledWith(postUrl, {
+        headers: [
+          'Cookie: sid=xyz',
+          `Referer: ${postUrl}`,
+          'User-Agent: Mozilla/5.0 TestAgent',
+        ],
+      });
+    }
+
+    expect(staged).toHaveLength(2);
+    expect(staged[0].sourceUrl).toBe(urls[0]);
+    expect(staged[1].sourceUrl).toBe(urls[1]);
+    expect(notifications).toEqual([]);
+  });
+
+  it('bypasses yt-dlp for direct mp4 files on non-media hosts', async () => {
+    const fileUrl = 'https://index2.circleftp.net/FILE/movie.mp4';
+
+    await handleBrowserGrabMediaPayload(
+      {
+        url: fileUrl,
+        pageUrl: 'https://index2.circleftp.net/FILE/',
+        filename: 'movie.mp4',
+      },
+      stageDownload
+    );
+
+    expect(mocks.extractVideoInfo).not.toHaveBeenCalled();
+    expect(staged).toEqual([
+      {
+        url: fileUrl,
+        sourceUrl: 'https://index2.circleftp.net/FILE/',
+        headers: ['Referer: https://index2.circleftp.net/FILE/'],
+        filename: 'movie.mp4',
+      },
+    ]);
+  });
+
+  it('refuses to stage unknown non-direct webpage URLs when yt-dlp fails', async () => {
+    const articleUrl = 'https://example.com/article';
+    mocks.extractVideoInfo.mockRejectedValueOnce(new Error(`Unsupported URL: ${articleUrl}`));
+
+    await handleBrowserGrabMediaPayload(
+      {
+        url: articleUrl,
+        pageUrl: articleUrl,
+        referrer: articleUrl,
+      },
+      stageDownload
+    );
+
+    expect(mocks.extractVideoInfo).toHaveBeenCalledWith(articleUrl, {
+      headers: [`Referer: ${articleUrl}`],
+    });
+    expect(staged).toEqual([]);
+    expect(warnings).toHaveLength(1);
+    expect(notifications).toEqual([
+      {
+        title: 'Video Extraction Failed',
+        body: "Could not extract video from this page (unsupported URL). Open the video's post page and try again.",
+      },
+    ]);
+  });
+
   it('formats concise messages for unsupported URL and missing direct stream errors', () => {
     expect(formatMediaGrabErrorMessage(new Error('Unsupported URL: https://x.com/home'))).toContain(
       'unsupported URL'
