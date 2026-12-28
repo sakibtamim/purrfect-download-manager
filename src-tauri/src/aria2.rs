@@ -225,20 +225,25 @@ pub(crate) fn start_aria2_daemon(
         aria2_args.push(d.as_str());
     }
 
-    // Try bundled pdm-aria2c sidecar first; fall back to system aria2c if spawn fails
-    let sidecar_spawn = app
-        .shell()
-        .sidecar("pdm-aria2c")
-        .and_then(|cmd| cmd.args(aria2_args.clone()).spawn());
-    let final_spawn = match sidecar_spawn {
-        Ok(child) => Ok(child),
-        Err(err) => {
-            log::warn!(
-                "Bundled pdm-aria2c sidecar spawn failed ({}), falling back to system aria2c...",
-                err
-            );
-            app.shell().command("aria2c").args(aria2_args).spawn()
+    // Try bundled pdm-aria2c sidecar only when present and non-empty; otherwise use system aria2c directly.
+    let final_spawn = if crate::sidecars::has_usable_sidecar("pdm-aria2c") {
+        let sidecar_spawn = app
+            .shell()
+            .sidecar("pdm-aria2c")
+            .and_then(|cmd| cmd.args(aria2_args.clone()).spawn());
+        match sidecar_spawn {
+            Ok(child) => Ok(child),
+            Err(err) => {
+                log::warn!(
+                    "Bundled pdm-aria2c sidecar spawn failed ({}), falling back to system aria2c...",
+                    err
+                );
+                app.shell().command("aria2c").args(aria2_args).spawn()
+            }
         }
+    } else {
+        log::info!("Bundled pdm-aria2c sidecar is empty/missing; using system aria2c");
+        app.shell().command("aria2c").args(aria2_args).spawn()
     };
 
     let app_handle_for_events = app.clone();

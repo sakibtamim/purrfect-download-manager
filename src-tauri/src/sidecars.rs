@@ -534,6 +534,120 @@ fn append_bounded_line(buf: &mut String, line: &str) {
     append_bounded_line_with_limit(buf, line, MAX_SIDECAR_OUTPUT_BYTES);
 }
 
+const MAX_CONCISE_STDERR_BYTES: usize = 512;
+
+pub(crate) fn is_usable_sidecar_binary(path: &Path) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() == 0 {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        (meta.permissions().mode() & 0o111) != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+pub(crate) fn resolve_sidecar_binary_path(sidecar_name: &str) -> Option<PathBuf> {
+    let exe_path = std::env::current_exe().ok()?;
+    let exe_dir = exe_path.parent()?;
+    // Mirror tauri-plugin-shell relative_command_path: tests live under target/<profile>/deps/.
+    let base_dir = if exe_dir.ends_with("deps") {
+        exe_dir.parent().unwrap_or(exe_dir)
+    } else {
+        exe_dir
+    };
+    let command_path = base_dir.join(sidecar_name);
+    #[cfg(windows)]
+    let command_path = {
+        let already_exe = command_path.extension().is_some_and(|ext| ext == "exe");
+        if !already_exe {
+            let mut os_name = command_path.into_os_string();
+            os_name.push(".exe");
+            PathBuf::from(os_name)
+        } else {
+            command_path
+        }
+    };
+    Some(command_path)
+}
+
+pub(crate) fn has_usable_sidecar(sidecar_name: &str) -> bool {
+    resolve_sidecar_binary_path(sidecar_name).is_some_and(|path| is_usable_sidecar_binary(&path))
+}
+
+fn concise_stderr(stderr: &str) -> String {
+    let trimmed = stderr.trim();
+    if trimmed.len() <= MAX_CONCISE_STDERR_BYTES {
+        return trimmed.to_string();
+    }
+    let mut end = MAX_CONCISE_STDERR_BYTES;
+    while end > 0 && !trimmed.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}...", &trimmed[..end])
+}
+
+fn ytdlp_stderr_hint(stderr: &str) -> Option<&'static str> {
+    let lower = stderr.to_ascii_lowercase();
+    if lower.contains("javascript runtime")
+        || lower.contains("nsig")
+        || lower.contains("deno")
+        || lower.contains("nodejs")
+        || (lower.contains("node")
+            && (lower.contains("runtime")
+                || lower.contains("youtube")
+                || lower.contains("extract")
+                || lower.contains("js")))
+    {
+        Some("Hint: Install nodejs or deno so yt-dlp can solve YouTube JavaScript challenges.")
+    } else if lower.contains("sign in") {
+        Some("Hint: YouTube may require authentication or an updated yt-dlp; try updating yt-dlp or passing browser cookies.")
+    } else {
+        None
+    }
+}
+
+fn is_command_not_found_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("no such file or directory")
+        || lower.contains("notfound")
+        || lower.contains("not found")
+        || lower.contains("os error 2")
+        || lower.contains("cannot find the file")
+}
+
+fn format_system_only_ytdlp_error(system_res: &Result<SidecarExecOutput, String>) -> String {
+    match system_res {
+        Ok(out) => {
+            let detail = concise_stderr(&out.stderr);
+            let mut msg = if detail.is_empty() {
+                format!("yt-dlp failed (code {})", out.code)
+            } else {
+                format!("yt-dlp failed (code {}): {}", out.code, detail)
+            };
+            if let Some(hint) = ytdlp_stderr_hint(&out.stderr) {
+                msg.push(' ');
+                msg.push_str(hint);
+            }
+            msg
+        }
+        Err(err) => {
+            if is_command_not_found_error(err) {
+                "yt-dlp is not installed on this system. Install yt-dlp (and nodejs/deno for YouTube) to download streaming media.".to_string()
+            } else {
+                format!("yt-dlp failed: {}", concise_stderr(err))
+            }
+        }
+    }
+}
+
 fn should_fallback_to_system_ytdlp(sidecar_res: &Result<SidecarExecOutput, String>) -> bool {
     // Only fall back to system yt-dlp when the bundled sidecar fails to spawn / is missing,
     // not on normal non-zero exits (e.g. HTTP 404 or video unavailable).
@@ -547,21 +661,21 @@ fn format_ytdlp_failure_message(
     let describe_attempt = |label: &str, res: &Result<SidecarExecOutput, String>| -> String {
         match res {
             Ok(out) => {
-                let err_detail = out.stderr.trim();
+                let err_detail = concise_stderr(&out.stderr);
                 if err_detail.is_empty() {
                     format!("{} exited with code {}", label, out.code)
                 } else {
                     format!("{} exited with code {}: {}", label, out.code, err_detail)
                 }
             }
-            Err(err) => format!("{} failed: {}", label, err),
+            Err(err) => format!("{} failed: {}", label, concise_stderr(err)),
         }
     };
 
-    match (sidecar_res, system_res) {
+    let mut msg = match (sidecar_res, system_res) {
         (Ok(side), Ok(sys)) => {
-            let side_err = side.stderr.trim();
-            let sys_err = sys.stderr.trim();
+            let side_err = concise_stderr(&side.stderr);
+            let sys_err = concise_stderr(&sys.stderr);
             if sys_err.is_empty() && !side_err.is_empty() {
                 format!(
                     "yt-dlp failed (sidecar code {}: {}; system code {})",
@@ -577,7 +691,7 @@ fn format_ytdlp_failure_message(
             }
         }
         (Ok(side), Err(sys_err)) => {
-            let side_err = side.stderr.trim();
+            let side_err = concise_stderr(&side.stderr);
             if side_err.is_empty() {
                 format!(
                     "yt-dlp sidecar exited with code {} and system fallback failed: {}",
@@ -595,26 +709,63 @@ fn format_ytdlp_failure_message(
             "Failed to execute yt-dlp (sidecar: {}; system: {})",
             side_err, sys_err
         ),
+    };
+
+    let hint = system_res
+        .as_ref()
+        .ok()
+        .and_then(|out| ytdlp_stderr_hint(&out.stderr))
+        .or_else(|| {
+            sidecar_res
+                .as_ref()
+                .ok()
+                .and_then(|out| ytdlp_stderr_hint(&out.stderr))
+        });
+    if let Some(h) = hint {
+        msg.push(' ');
+        msg.push_str(h);
     }
+    msg
 }
 
 fn select_ytdlp_outcome(
-    sidecar_res: Result<SidecarExecOutput, String>,
+    sidecar_res: Option<Result<SidecarExecOutput, String>>,
     system_res: Option<Result<SidecarExecOutput, String>>,
 ) -> Result<SidecarExecOutput, String> {
-    if let Ok(ref out) = sidecar_res {
+    let Some(side_res) = sidecar_res else {
+        let Some(sys_res) = system_res else {
+            return Err(
+                "yt-dlp is not installed on this system. Install yt-dlp (and nodejs/deno for YouTube) to download streaming media.".to_string(),
+            );
+        };
+        if let Ok(ref sys_out) = sys_res {
+            if sys_out.code == 0 {
+                return sys_res;
+            }
+        }
+        return Err(format_system_only_ytdlp_error(&sys_res));
+    };
+
+    if let Ok(ref out) = side_res {
         if out.code == 0 {
-            return sidecar_res;
+            return side_res;
         }
     }
 
     let Some(sys_res) = system_res else {
-        return match sidecar_res {
-            Ok(out) => Err(format!(
-                "yt-dlp exited with code {}: {}",
-                out.code,
-                out.stderr.trim()
-            )),
+        return match side_res {
+            Ok(out) => {
+                let mut msg = format!(
+                    "yt-dlp exited with code {}: {}",
+                    out.code,
+                    concise_stderr(&out.stderr)
+                );
+                if let Some(hint) = ytdlp_stderr_hint(&out.stderr) {
+                    msg.push(' ');
+                    msg.push_str(hint);
+                }
+                Err(msg)
+            }
             Err(err) => Err(err),
         };
     };
@@ -625,7 +776,7 @@ fn select_ytdlp_outcome(
         }
     }
 
-    Err(format_ytdlp_failure_message(&sidecar_res, &sys_res))
+    Err(format_ytdlp_failure_message(&side_res, &sys_res))
 }
 
 async fn run_command_streaming_once(
@@ -817,29 +968,35 @@ async fn run_ytdlp_with_fallback(
     args: &[String],
     streaming_progress: Option<(&str, &str)>,
 ) -> Result<SidecarExecOutput, String> {
-    let sidecar_cmd = app.shell().sidecar("pdm-yt-dlp").map(|cmd| cmd.args(args));
-    let sidecar_res = match streaming_progress {
-        Some((task_id, progress_event)) => {
-            run_command_streaming_once(app, sidecar_cmd, "pdm-yt-dlp", task_id, progress_event)
-                .await
+    let sidecar_res = if has_usable_sidecar("pdm-yt-dlp") {
+        let sidecar_cmd = app.shell().sidecar("pdm-yt-dlp").map(|cmd| cmd.args(args));
+        let res = match streaming_progress {
+            Some((task_id, progress_event)) => {
+                run_command_streaming_once(app, sidecar_cmd, "pdm-yt-dlp", task_id, progress_event)
+                    .await
+            }
+            None => run_command_buffered_once(sidecar_cmd, "pdm-yt-dlp").await,
+        };
+
+        if !should_fallback_to_system_ytdlp(&res) {
+            return select_ytdlp_outcome(Some(res), None);
         }
-        None => run_command_buffered_once(sidecar_cmd, "pdm-yt-dlp").await,
+
+        match &res {
+            Ok(out) => log::warn!(
+                "Sidecar 'pdm-yt-dlp' exited with code {}, falling back to system 'yt-dlp'",
+                out.code
+            ),
+            Err(err) => log::warn!(
+                "Sidecar 'pdm-yt-dlp' failed ({}), falling back to system 'yt-dlp'",
+                err
+            ),
+        }
+        Some(res)
+    } else {
+        log::info!("Bundled sidecar is empty/missing; using system yt-dlp");
+        None
     };
-
-    if !should_fallback_to_system_ytdlp(&sidecar_res) {
-        return select_ytdlp_outcome(sidecar_res, None);
-    }
-
-    match &sidecar_res {
-        Ok(out) => log::warn!(
-            "Sidecar 'pdm-yt-dlp' exited with code {}, falling back to system 'yt-dlp'",
-            out.code
-        ),
-        Err(err) => log::warn!(
-            "Sidecar 'pdm-yt-dlp' failed ({}), falling back to system 'yt-dlp'",
-            err
-        ),
-    }
 
     let system_cmd = Ok(app.shell().command("yt-dlp").args(args));
     let system_res = match streaming_progress {
@@ -860,6 +1017,30 @@ async fn run_sidecar_streaming(
     task_id: &str,
     progress_event: &str,
 ) -> Result<SidecarExecOutput, String> {
+    let run_system = || async {
+        let fallback = Ok(app.shell().command(fallback_cmd).args(args));
+        run_command_streaming_once(app, fallback, fallback_cmd, task_id, progress_event)
+            .await
+            .map_err(|err| {
+                if is_command_not_found_error(&err) {
+                    format!(
+                        "{} is not installed on this system. Install {} to enable media muxing.",
+                        fallback_cmd, fallback_cmd
+                    )
+                } else {
+                    format!("{} failed: {}", fallback_cmd, concise_stderr(&err))
+                }
+            })
+    };
+
+    if !has_usable_sidecar(sidecar_name) {
+        log::info!(
+            "Bundled sidecar is empty/missing; using system {}",
+            fallback_cmd
+        );
+        return run_system().await;
+    }
+
     let sidecar_cmd = app.shell().sidecar(sidecar_name).map(|cmd| cmd.args(args));
     match run_command_streaming_once(app, sidecar_cmd, sidecar_name, task_id, progress_event).await
     {
@@ -871,8 +1052,7 @@ async fn run_sidecar_streaming(
                 sidecar_err,
                 fallback_cmd
             );
-            let fallback = Ok(app.shell().command(fallback_cmd).args(args));
-            run_command_streaming_once(app, fallback, fallback_cmd, task_id, progress_event).await
+            run_system().await
         }
     }
 }
@@ -1191,7 +1371,10 @@ mod tests {
             stderr: String::new(),
         });
         assert!(!should_fallback_to_system_ytdlp(&sidecar_ok));
-        assert_eq!(select_ytdlp_outcome(sidecar_ok.clone(), None), sidecar_ok);
+        assert_eq!(
+            select_ytdlp_outcome(Some(sidecar_ok.clone()), None),
+            sidecar_ok
+        );
 
         // Non-zero sidecar exit does NOT trigger fallback (avoids masking HTTP 404 / video unavailable)
         let sidecar_nonzero = Ok(SidecarExecOutput {
@@ -1206,7 +1389,7 @@ mod tests {
             stderr: String::new(),
         });
         assert_eq!(
-            select_ytdlp_outcome(sidecar_nonzero.clone(), Some(sys_ok.clone())),
+            select_ytdlp_outcome(Some(sidecar_nonzero.clone()), Some(sys_ok.clone())),
             sys_ok
         );
 
@@ -1215,7 +1398,7 @@ mod tests {
             Err("sidecar missing".to_string());
         assert!(should_fallback_to_system_ytdlp(&sidecar_spawn_err));
         assert_eq!(
-            select_ytdlp_outcome(sidecar_spawn_err.clone(), Some(sys_ok.clone())),
+            select_ytdlp_outcome(Some(sidecar_spawn_err.clone()), Some(sys_ok.clone())),
             sys_ok
         );
 
@@ -1226,12 +1409,12 @@ mod tests {
             stderr: "ERROR: Video unavailable".to_string(),
         });
         let err_both_nonzero =
-            select_ytdlp_outcome(sidecar_nonzero.clone(), Some(sys_nonzero)).unwrap_err();
+            select_ytdlp_outcome(Some(sidecar_nonzero.clone()), Some(sys_nonzero)).unwrap_err();
         assert!(err_both_nonzero.contains("Video unavailable"));
         assert!(err_both_nonzero.contains("Signature extraction failed"));
 
         let err_sys_missing = select_ytdlp_outcome(
-            sidecar_nonzero,
+            Some(sidecar_nonzero),
             Some(Err("Failed to spawn yt-dlp: NotFound".to_string())),
         )
         .unwrap_err();
@@ -1256,5 +1439,82 @@ mod tests {
         assert!(dl_with_node
             .windows(2)
             .any(|w| w == ["--js-runtimes", "node"]));
+    }
+
+    #[test]
+    fn test_is_usable_sidecar_binary_rejects_empty_stub_and_missing() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("pdm_test_sidecar_usable_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp_dir);
+        fs::create_dir_all(&temp_dir).unwrap();
+
+        let missing = temp_dir.join("missing-bin");
+        assert!(!is_usable_sidecar_binary(&missing));
+
+        let empty_stub = temp_dir.join("empty-stub");
+        fs::write(&empty_stub, b"").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&empty_stub, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        assert!(!is_usable_sidecar_binary(&empty_stub));
+
+        let real_bin = temp_dir.join("real-bin");
+        fs::write(&real_bin, b"#!/bin/sh\necho ok\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&real_bin, fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(!is_usable_sidecar_binary(&real_bin));
+            fs::set_permissions(&real_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        assert!(is_usable_sidecar_binary(&real_bin));
+
+        let _ = fs::remove_dir_all(temp_dir);
+    }
+
+    #[test]
+    fn test_format_system_only_ytdlp_error_is_clean() {
+        let err_missing = select_ytdlp_outcome(
+            None,
+            Some(Err(
+                "Failed to spawn yt-dlp: No such file or directory (os error 2)".to_string(),
+            )),
+        )
+        .unwrap_err();
+        assert_eq!(
+            err_missing,
+            "yt-dlp is not installed on this system. Install yt-dlp (and nodejs/deno for YouTube) to download streaming media."
+        );
+        assert!(!err_missing.to_ascii_lowercase().contains("sidecar"));
+
+        let err_nonzero = select_ytdlp_outcome(
+            None,
+            Some(Ok(SidecarExecOutput {
+                code: 1,
+                stdout: String::new(),
+                stderr: "ERROR: [youtube] No supported JavaScript runtime could be found"
+                    .to_string(),
+            })),
+        )
+        .unwrap_err();
+        assert!(err_nonzero.starts_with("yt-dlp failed (code 1): "));
+        assert!(!err_nonzero.to_ascii_lowercase().contains("sidecar"));
+        assert!(err_nonzero.contains("nodejs or deno"));
+
+        let huge_stderr = "E".repeat(1200);
+        let err_huge = select_ytdlp_outcome(
+            None,
+            Some(Ok(SidecarExecOutput {
+                code: 2,
+                stdout: String::new(),
+                stderr: huge_stderr,
+            })),
+        )
+        .unwrap_err();
+        assert!(err_huge.starts_with("yt-dlp failed (code 2): "));
+        assert!(err_huge.ends_with("..."));
+        assert!(err_huge.len() < 600);
     }
 }
