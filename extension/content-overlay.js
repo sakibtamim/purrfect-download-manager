@@ -11,7 +11,10 @@
     formatByteSize,
     isPointInsideRect,
     isVideoInViewport,
+    isYtDlpSiteHost,
     isYtDlpModeActive,
+    isDirectMediaDocument,
+    getCurrentHost,
     getCleanPageTitle,
     isOpaqueOrGenericFilename,
   } = global.__pdmContent;
@@ -326,8 +329,20 @@
       mediaStatusTimer = setTimeout(resetMediaButtonIdle, kind === "sent" ? 1000 : 1400);
     }
 
-    async function sendGrabPayload(payload) {
+    function isYtDlpHostPage() {
+      if (typeof isDirectMediaDocument === "function" && isDirectMediaDocument()) return false;
+      if (typeof isYtDlpSiteHost === "function" && typeof getCurrentHost === "function") {
+        return isYtDlpSiteHost(getCurrentHost());
+      }
+      return typeof isYtDlpModeActive === "function" && isYtDlpModeActive();
+    }
+
+    async function sendGrabPayload(payload, missingUrlReason) {
       closeDropdown();
+      if (!payload || !payload.url) {
+        flashMediaStatus("error", missingUrlReason || "Open this video's post page to download");
+        return;
+      }
       clearTimeout(mediaStatusTimer);
       if (mediaPillBtn) {
         mediaPillBtn.classList.remove("sent", "error");
@@ -374,7 +389,7 @@
 
     function renderStreamDropdown() {
       if (!mediaStreamMenu || !mediaCountPill) return;
-      if (typeof isYtDlpModeActive === "function" && isYtDlpModeActive()) {
+      if (isYtDlpHostPage()) {
         mediaCountPill.textContent = "";
         mediaCountPill.hidden = true;
         closeDropdown();
@@ -460,8 +475,11 @@
       mediaPillBtn.addEventListener("click", (e) => {
         e.preventDefault();
         e.stopPropagation();
-        if (typeof isYtDlpModeActive === "function" && isYtDlpModeActive()) {
-          sendGrabPayload(buildMediaGrabPayload(deps.getActiveMediaEl()));
+        if (isYtDlpHostPage()) {
+          sendGrabPayload(
+            buildMediaGrabPayload(deps.getActiveMediaEl()),
+            "Open this video's post page to download"
+          );
           return;
         }
         const streams = deps.getTabStreams();
@@ -551,9 +569,7 @@
       const vh = window.innerHeight || 768;
       if (!isVideoInViewport(rect, vw, vh)) return false;
       const margin = 8;
-      const showCount =
-        !(typeof isYtDlpModeActive === "function" && isYtDlpModeActive()) &&
-        deps.getTabStreams().length > 1;
+      const showCount = !isYtDlpHostPage() && deps.getTabStreams().length > 1;
       const barW = showCount ? 255 : 225;
       const top = clamp(rect.top + 8, margin, Math.max(margin, vh - 36 - margin));
       const left = clamp(rect.right - barW - 8, margin, Math.max(margin, vw - barW - margin));

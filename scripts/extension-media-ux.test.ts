@@ -116,6 +116,7 @@ describe('extension yt-dlp site detection & payload builder', () => {
 
     expect(isPage('https://www.facebook.com/reel/1766044791771211')).toBe(true);
     expect(isPage('https://www.facebook.com/watch/?v=123456')).toBe(true);
+    expect(isPage('https://www.facebook.com/user/videos/12345')).toBe(true);
     expect(isPage('https://fb.watch/abc123/')).toBe(true);
     expect(isPage('https://www.youtube.com/watch?v=dQw4w9WgXcQ')).toBe(true);
     expect(isPage('https://www.youtube.com/shorts/abcdef12345')).toBe(true);
@@ -124,12 +125,40 @@ describe('extension yt-dlp site detection & payload builder', () => {
     expect(isPage('https://youtu.be/dQw4w9WgXcQ')).toBe(true);
     expect(isPage('https://www.instagram.com/reel/Cxyz123/')).toBe(true);
     expect(isPage('https://www.tiktok.com/@user/video/7123456789')).toBe(true);
-    expect(isPage('https://x.com/user/status/123456')).toBe(true);
-    expect(isPage('https://www.reddit.com/r/videos/comments/abc/title/')).toBe(true);
-    expect(isPage('https://vimeo.com/123456789')).toBe(true);
-    expect(isPage('https://www.dailymotion.com/video/x8abcde')).toBe(true);
-    expect(isPage('https://www.twitch.tv/videos/123456789')).toBe(true);
+    expect(isPage('https://x.com/user/status/1234567890')).toBe(true);
+    expect(isPage('https://twitter.com/i/status/1234567890')).toBe(true);
+    expect(isPage('https://x.com/i/web/status/1234567890')).toBe(true);
+    expect(isPage('https://x.com/i/broadcasts/1abc')).toBe(true);
+    expect(isPage('https://x.com/i/spaces/1abc')).toBe(true);
+    expect(isPage('https://www.reddit.com/r/videos/comments/abc123/title/')).toBe(true);
+    expect(isPage('https://vimeo.com/123456')).toBe(true);
+    expect(isPage('https://www.dailymotion.com/video/x8abc')).toBe(true);
+    expect(isPage('https://www.twitch.tv/videos/123456')).toBe(true);
+    expect(isPage('https://clips.twitch.tv/CoolClip123')).toBe(true);
 
+    expect(isPage('https://x.com/home')).toBe(false);
+    expect(isPage('https://x.com/explore')).toBe(false);
+    expect(isPage('https://x.com/notifications')).toBe(false);
+    expect(isPage('https://x.com/messages')).toBe(false);
+    expect(isPage('https://x.com/someuser')).toBe(false);
+    expect(isPage('https://www.facebook.com/')).toBe(false);
+    expect(isPage('https://www.facebook.com/home.php')).toBe(false);
+    expect(isPage('https://www.facebook.com/feed')).toBe(false);
+    expect(isPage('https://www.facebook.com/marketplace')).toBe(false);
+    expect(isPage('https://www.facebook.com/groups/123456')).toBe(false);
+    expect(isPage('https://www.facebook.com/watch/')).toBe(false);
+    expect(isPage('https://www.instagram.com/')).toBe(false);
+    expect(isPage('https://www.instagram.com/explore/')).toBe(false);
+    expect(isPage('https://www.tiktok.com/foryou')).toBe(false);
+    expect(isPage('https://www.tiktok.com/following')).toBe(false);
+    expect(isPage('https://www.reddit.com/')).toBe(false);
+    expect(isPage('https://www.reddit.com/r/videos/')).toBe(false);
+    expect(isPage('https://vimeo.com/')).toBe(false);
+    expect(isPage('https://vimeo.com/watch')).toBe(false);
+    expect(isPage('https://www.dailymotion.com/')).toBe(false);
+    expect(isPage('https://www.twitch.tv/directory')).toBe(false);
+    expect(isPage('https://www.twitch.tv/settings')).toBe(false);
+    expect(isPage('https://www.twitch.tv/following')).toBe(false);
     expect(isPage('https://index2.circleftp.net/movies/Marsupilami.2026.1080p.mp4')).toBe(false);
     expect(isPage('https://new.circleftp.net/content/106725')).toBe(false);
     expect(isPage('https://example.com/video.mp4')).toBe(false);
@@ -163,6 +192,97 @@ describe('extension yt-dlp site detection & payload builder', () => {
       title: 'direct.mp4',
     });
     expect(content.isYtDlpModeActive()).toBe(false);
+  });
+
+  it('extracts tweet permalink from enclosing article on x.com/home and ignores nested quote cards', () => {
+    const content = loadContentGrabber({
+      href: 'https://x.com/home',
+      title: 'Home / X',
+    });
+    const resolveTarget = content.resolveYtDlpTargetUrl as (el: unknown) => string | null;
+    const buildPayload = content.buildMediaGrabPayload as (el: unknown) => Record<string, string> | null;
+
+    const quoteCard = {
+      matches: (sel: string) => sel.includes('quoteTweet'),
+      parentElement: null as unknown,
+    };
+    const article = {
+      querySelectorAll: (sel: string) => {
+        if (sel !== 'a[href]') return [];
+        return [
+          {
+            getAttribute: (a: string) => (a === 'href' ? '/other/status/9999999999' : null),
+            parentElement: quoteCard,
+          },
+          {
+            getAttribute: (a: string) => (a === 'href' ? '/user/status/1234567890' : null),
+            parentElement: null as unknown,
+          },
+        ];
+      },
+    };
+    quoteCard.parentElement = article;
+    const mediaEl = {
+      currentSrc: 'blob:https://x.com/abc-123',
+      closest: (sel: string) => (sel.includes('article') ? article : null),
+      parentElement: article,
+    };
+
+    expect(resolveTarget(mediaEl)).toBe('https://x.com/user/status/1234567890');
+    const payload = buildPayload(mediaEl);
+    expect(payload).not.toBeNull();
+    expect(payload?.url).toBe('https://x.com/user/status/1234567890');
+    expect(payload?.pageUrl).toBe('https://x.com/user/status/1234567890');
+    expect(payload?.referrer).toBe('https://x.com/home');
+  });
+
+  it('returns null on x.com/home when no permalink and no direct http src exist', () => {
+    const content = loadContentGrabber({
+      href: 'https://x.com/home',
+      title: 'Home / X',
+    });
+    const resolveTarget = content.resolveYtDlpTargetUrl as (el: unknown) => string | null;
+    const buildPayload = content.buildMediaGrabPayload as (el: unknown) => Record<string, string> | null;
+
+    const emptyArticle = {
+      querySelectorAll: () => [
+        {
+          getAttribute: (a: string) => (a === 'href' ? '/someprofile' : null),
+          parentElement: null,
+        },
+      ],
+    };
+    const mediaEl = {
+      currentSrc: 'blob:https://x.com/no-permalink',
+      closest: () => emptyArticle,
+      parentElement: emptyArticle,
+    };
+
+    expect(resolveTarget(mediaEl)).toBeNull();
+    expect(buildPayload(mediaEl)).toBeNull();
+  });
+
+  it('falls back to walking parentElements when no semantic card container matches', () => {
+    const content = loadContentGrabber({
+      href: 'https://x.com/home',
+      title: 'Home / X',
+    });
+    const resolveTarget = content.resolveYtDlpTargetUrl as (el: unknown) => string | null;
+
+    const wrapper = {
+      parentElement: null,
+      querySelectorAll: (sel: string) =>
+        sel === 'a[href]'
+          ? [{ getAttribute: (a: string) => (a === 'href' ? '/user/status/5555555555/analytics' : null), parentElement: null }]
+          : [],
+    };
+    const mediaEl = {
+      currentSrc: 'blob:https://x.com/no-article',
+      closest: () => null,
+      parentElement: wrapper,
+    };
+
+    expect(resolveTarget(mediaEl)).toBe('https://x.com/user/status/5555555555/analytics');
   });
 });
 

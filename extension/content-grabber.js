@@ -34,6 +34,11 @@
     "dailymotion.com",
     "twitch.tv",
   ];
+  const POST_CONTAINER_SELECTORS =
+    'article, [role="article"], [data-testid="tweet"], ytd-reel-video-renderer, shreddit-post';
+  const NESTED_CARD_SELECTORS =
+    'article, [role="article"], [data-testid="tweet"], [data-testid="quoteTweet"], shreddit-post';
+  const PREFERRED_PERMALINK_REGEX = /\/(?:status|reels?|videos?|comments|p)\//i;
   const GENERIC_SITE_TITLES = new Set([
     "facebook", "instagram", "youtube", "tiktok", "x", "twitter",
     "reddit", "vimeo", "dailymotion", "twitch", "watch", "reels", "reel",
@@ -214,10 +219,14 @@
     return null;
   }
 
+  function hasHost(host, domain) {
+    return host === domain || host.endsWith(`.${domain}`);
+  }
+
   function isYtDlpSiteHost(rawHost) {
     const host = normalizeHost(rawHost);
     if (!host) return false;
-    return YTDLP_HOSTS.some((d) => host === d || host.endsWith(`.${d}`));
+    return YTDLP_HOSTS.some((d) => hasHost(host, d));
   }
 
   function isYtDlpPageUrl(rawUrl) {
@@ -232,13 +241,126 @@
     if (DIRECT_MEDIA_URL_EXT_REGEX.test(parsed.pathname)) return false;
     const host = normalizeHost(parsed.hostname);
     if (!isYtDlpSiteHost(host)) return false;
-    if (host === "youtube.com" || host.endsWith(".youtube.com")) {
+    const path = parsed.pathname;
+
+    if (hasHost(host, "youtube.com")) {
       return (
-        /^\/(?:watch|shorts|live|embed|reel)(?:\/|$)/i.test(parsed.pathname) ||
-        parsed.searchParams.has("v")
+        /^\/(?:watch(?:\/|$)|(?:shorts|live|embed|reel)\/[^/]+)/i.test(path) ||
+        Boolean(parsed.searchParams.get("v"))
       );
     }
-    return true;
+    if (hasHost(host, "youtu.be") || hasHost(host, "fb.watch") || hasHost(host, "v.redd.it")) {
+      return /^\/[^/]+/.test(path);
+    }
+    if (hasHost(host, "x.com") || hasHost(host, "twitter.com")) {
+      return /^\/(?:i\/(?:web\/)?status|i\/broadcasts|i\/spaces|[^/]+\/status)\/[^/]+/i.test(path);
+    }
+    if (hasHost(host, "facebook.com")) {
+      return (
+        /^\/(?:reels?\/[^/]+|watch\/[^/]+|(?:[^/]+\/){0,2}videos\/[^/]+|share\/[vr]\/[^/]+|(?:permalink|story)\.php(?:\/|$))/i.test(path) ||
+        Boolean(parsed.searchParams.get("v"))
+      );
+    }
+    if (hasHost(host, "instagram.com")) {
+      return /^\/(?:p|reels?|tv|stories)\/[^/]+/i.test(path);
+    }
+    if (hasHost(host, "tiktok.com")) {
+      return /^\/(?:@[^/]+\/video|t|v)\/[^/]+/i.test(path);
+    }
+    if (hasHost(host, "reddit.com")) {
+      return /^\/(?:r\/[^/]+\/comments|comments|video|s)\/[^/]+/i.test(path);
+    }
+    if (hasHost(host, "vimeo.com")) {
+      return /^\/(?:\d+|video\/\d+|channels\/.+\/\d+|groups\/.+\/videos\/\d+)(?:\/|$)/i.test(path);
+    }
+    if (hasHost(host, "dailymotion.com")) {
+      return /^\/video\/[^/]+/i.test(path);
+    }
+    if (host === "clips.twitch.tv") {
+      return /^\/[^/]+/.test(path);
+    }
+    if (hasHost(host, "twitch.tv")) {
+      return /^\/(?:videos\/\d+|[^/]+\/clip\/[^/]+)(?:\/|$)/i.test(path);
+    }
+    return false;
+  }
+
+  function isCurrentPageYtDlpHost() {
+    return !isDirectMediaDocument() && isYtDlpSiteHost(getCurrentHost());
+  }
+
+  function isInsideNestedCard(anchor, container) {
+    let node = anchor.parentElement;
+    while (node && node !== container) {
+      if (typeof node.matches === "function") {
+        try {
+          if (node.matches(NESTED_CARD_SELECTORS)) return true;
+        } catch {
+          // ignore selector errors
+        }
+      }
+      node = node.parentElement;
+    }
+    return false;
+  }
+
+  function findPermalinkInContainer(container) {
+    if (!container || typeof container.querySelectorAll !== "function") return null;
+    let anchors;
+    try {
+      anchors = container.querySelectorAll("a[href]");
+    } catch {
+      return null;
+    }
+    let preferred = null;
+    let fallback = null;
+    for (const anchor of anchors) {
+      if (!anchor || isInsideNestedCard(anchor, container)) continue;
+      const rawHref =
+        (typeof anchor.getAttribute === "function" ? anchor.getAttribute("href") : "") ||
+        anchor.href;
+      const resolved = resolveHttpUrl(rawHref);
+      if (!resolved || !isYtDlpPageUrl(resolved)) continue;
+      if (PREFERRED_PERMALINK_REGEX.test(resolved)) {
+        if (!preferred) preferred = resolved;
+        if (!/\/status\/[^/]+\/(?:analytics|likes|retweets|quotes|photo)/i.test(resolved)) {
+          return resolved;
+        }
+      } else if (!fallback) {
+        fallback = resolved;
+      }
+    }
+    return preferred || fallback;
+  }
+
+  function resolveYtDlpTargetUrl(mediaEl) {
+    if (isYtDlpModeActive()) {
+      return typeof window !== "undefined" && window.location ? window.location.href : null;
+    }
+    if (!isCurrentPageYtDlpHost() || !mediaEl) return null;
+
+    const docBody = typeof document !== "undefined" ? document.body : null;
+    const docRoot = typeof document !== "undefined" ? document.documentElement : null;
+
+    if (typeof mediaEl.closest === "function") {
+      try {
+        const card = mediaEl.closest(POST_CONTAINER_SELECTORS);
+        if (card && card !== docBody && card !== docRoot) {
+          return findPermalinkInContainer(card);
+        }
+      } catch {
+        // fall through to parent walk
+      }
+    }
+
+    let node = mediaEl.parentElement;
+    for (let depth = 0; depth < 10 && node; depth++) {
+      if (node === docBody || node === docRoot) break;
+      const found = findPermalinkInContainer(node);
+      if (found) return found;
+      node = node.parentElement;
+    }
+    return null;
   }
 
   function isYtDlpModeActive() {
@@ -293,11 +415,12 @@
 
   function buildMediaGrabPayload(mediaEl) {
     const pageUrl = window.location.href;
-    if (isYtDlpModeActive()) {
+    const ytDlpUrl = resolveYtDlpTargetUrl(mediaEl);
+    if (ytDlpUrl) {
       return {
         type: "GRAB_MEDIA",
-        url: pageUrl,
-        pageUrl,
+        url: ytDlpUrl,
+        pageUrl: ytDlpUrl,
         referrer: pageUrl,
         filename: "",
         title: getCleanPageTitle(),
@@ -314,6 +437,9 @@
         filename: extractFilenameFromUrl(directUrl) || "",
         title,
       };
+    }
+    if (isCurrentPageYtDlpHost()) {
+      return null;
     }
     // blob:, data:, mediastream:, or empty MSE stream → hand off pageUrl for yt-dlp
     return { type: "GRAB_MEDIA", url: pageUrl, pageUrl, referrer: pageUrl, filename: "", title };
@@ -536,6 +662,8 @@
     isYtDlpSiteHost,
     isYtDlpPageUrl,
     isYtDlpModeActive,
+    isCurrentPageYtDlpHost,
+    resolveYtDlpTargetUrl,
     cleanPageTitle,
     getCleanPageTitle,
     isOpaqueOrGenericFilename,
