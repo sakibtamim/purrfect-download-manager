@@ -1,7 +1,8 @@
 use std::fs;
-use std::net::IpAddr;
+use std::net::{IpAddr, ToSocketAddrs};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 use tauri::{Emitter, Manager};
 use tauri_plugin_http::reqwest;
 use tauri_plugin_shell::process::CommandEvent;
@@ -10,6 +11,9 @@ use tauri_plugin_shell::ShellExt;
 use crate::range_proxy::{is_public_ip, RangeProxyState};
 
 const MAX_SIDECAR_OUTPUT_BYTES: usize = 512 * 1024;
+const MAX_BUFFERED_STDOUT_BYTES: usize = 16 * 1024 * 1024;
+const MAX_BUFFERED_STDERR_BYTES: usize = 1024 * 1024;
+const BUFFERED_COMMAND_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_TASK_ID_LEN: usize = 128;
 const MAX_FORMAT_ID_LEN: usize = 64;
 
@@ -69,7 +73,7 @@ pub(crate) fn path_for_cli(path: &Path) -> String {
     }
 }
 
-pub(crate) fn is_public_http_url(raw_url: &str) -> Result<reqwest::Url, String> {
+pub(crate) fn validate_public_url_syntax(raw_url: &str) -> Result<reqwest::Url, String> {
     let trimmed = raw_url.trim();
     if trimmed.is_empty() {
         return Err("URL must not be empty".to_string());
@@ -92,6 +96,10 @@ pub(crate) fn is_public_http_url(raw_url: &str) -> Result<reqwest::Url, String> 
         }
     }
 
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("URL must not contain userinfo credentials".to_string());
+    }
+
     let host_raw = parsed
         .host_str()
         .ok_or_else(|| "URL is missing a host".to_string())?;
@@ -112,6 +120,56 @@ pub(crate) fn is_public_http_url(raw_url: &str) -> Result<reqwest::Url, String> 
         }
     }
 
+    Ok(parsed)
+}
+
+pub(crate) fn validate_public_url_dns(parsed: &reqwest::Url) -> Result<(), String> {
+    let host_raw = parsed
+        .host_str()
+        .ok_or_else(|| "URL is missing a host".to_string())?;
+    let host = host_raw.trim_start_matches('[').trim_end_matches(']');
+    let port = parsed.port_or_known_default().unwrap_or(80);
+
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        if !is_public_ip(ip) {
+            return Err(format!("Disallowed non-public IP host '{}'", ip));
+        }
+        return Ok(());
+    }
+
+    let addrs = (host, port)
+        .to_socket_addrs()
+        .map_err(|e| format!("DNS resolution failed for '{}': {}", host, e))?;
+    let mut saw_any = false;
+    for addr in addrs {
+        saw_any = true;
+        if !is_public_ip(addr.ip()) {
+            return Err(format!(
+                "Blocked non-public IP '{}' resolved for host '{}'",
+                addr.ip(),
+                host
+            ));
+        }
+    }
+    if !saw_any {
+        return Err(format!(
+            "DNS resolution for '{}' returned no addresses",
+            host
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn is_public_http_url(raw_url: &str) -> Result<reqwest::Url, String> {
+    validate_public_url_syntax(raw_url)
+}
+
+async fn validate_public_http_url_with_dns(raw_url: &str) -> Result<reqwest::Url, String> {
+    let parsed = validate_public_url_syntax(raw_url)?;
+    let parsed_for_dns = parsed.clone();
+    tauri::async_runtime::spawn_blocking(move || validate_public_url_dns(&parsed_for_dns))
+        .await
+        .map_err(|e| format!("DNS validation task failed: {}", e))??;
     Ok(parsed)
 }
 
@@ -171,7 +229,12 @@ pub(crate) fn sanitize_sidecar_filename(raw: &str) -> Result<String, String> {
         if ch.is_control() || is_disallowed_sep {
             continue;
         }
-        cleaned.push(ch);
+        if ch == '%' {
+            // Escape '%' so yt-dlp does not interpret %(...)s output template directives.
+            cleaned.push_str("%%");
+        } else {
+            cleaned.push(ch);
+        }
     }
     let trimmed = cleaned.trim().trim_start_matches(['-', '.']);
     if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
@@ -207,7 +270,10 @@ pub(crate) fn validate_format_id(raw: &str) -> Result<String, String> {
     Ok(trimmed.to_string())
 }
 
-pub(crate) fn validate_output_dir(raw_dir: &str, allowed_roots: &[PathBuf]) -> Result<PathBuf, String> {
+pub(crate) fn validate_output_dir(
+    raw_dir: &str,
+    allowed_roots: &[PathBuf],
+) -> Result<PathBuf, String> {
     let trimmed = raw_dir.trim();
     if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control()) {
         return Err("Invalid output directory".to_string());
@@ -221,20 +287,12 @@ pub(crate) fn validate_output_dir(raw_dir: &str, allowed_roots: &[PathBuf]) -> R
     }
 
     if path.exists() {
-        let meta = fs::symlink_metadata(path)
-            .map_err(|e| format!("Failed to inspect output directory: {}", e))?;
-        if meta.file_type().is_symlink() {
-            let canon = fs::canonicalize(path)
-                .map_err(|e| format!("Failed to canonicalize output directory: {}", e))?;
-            if !canon.is_dir() || !allowed_roots.iter().any(|r| canon.starts_with(r)) {
-                return Err("Permission denied: Output directory is outside allowed download roots".to_string());
-            }
-            return Ok(canon);
-        }
         let canon = fs::canonicalize(path)
             .map_err(|e| format!("Failed to canonicalize output directory: {}", e))?;
         if !canon.is_dir() || !allowed_roots.iter().any(|r| canon.starts_with(r)) {
-            return Err("Permission denied: Output directory is outside allowed download roots".to_string());
+            return Err(
+                "Permission denied: Output directory is outside allowed download roots".to_string(),
+            );
         }
         return Ok(canon);
     }
@@ -248,14 +306,20 @@ pub(crate) fn validate_output_dir(raw_dir: &str, allowed_roots: &[PathBuf]) -> R
     let canon_ancestor = fs::canonicalize(existing_ancestor)
         .map_err(|e| format!("Failed to canonicalize parent directory: {}", e))?;
     if !canon_ancestor.is_dir() || !allowed_roots.iter().any(|r| canon_ancestor.starts_with(r)) {
-        return Err("Permission denied: Output directory parent is outside allowed download roots".to_string());
+        return Err(
+            "Permission denied: Output directory parent is outside allowed download roots"
+                .to_string(),
+        );
     }
 
     fs::create_dir_all(path).map_err(|e| format!("Failed to create output directory: {}", e))?;
     let canon = fs::canonicalize(path)
         .map_err(|e| format!("Failed to canonicalize created output directory: {}", e))?;
     if !canon.is_dir() || !allowed_roots.iter().any(|r| canon.starts_with(r)) {
-        return Err("Permission denied: Created output directory escaped allowed download roots".to_string());
+        return Err(
+            "Permission denied: Created output directory escaped allowed download roots"
+                .to_string(),
+        );
     }
     Ok(canon)
 }
@@ -292,14 +356,15 @@ pub(crate) fn validate_ffmpeg_input_file(
     if !p.is_absolute() {
         return Err("FFmpeg input path must be absolute".to_string());
     }
-    let _ = fs::symlink_metadata(p).map_err(|e| format!("FFmpeg input file missing: {}", e))?;
     let canon = fs::canonicalize(p)
         .map_err(|e| format!("Failed to canonicalize FFmpeg input path: {}", e))?;
     if !canon.is_file() {
         return Err("FFmpeg input path must refer to a regular file".to_string());
     }
     if !allowed_roots.iter().any(|r| canon.starts_with(r)) {
-        return Err("Permission denied: FFmpeg input file is outside allowed download roots".to_string());
+        return Err(
+            "Permission denied: FFmpeg input file is outside allowed download roots".to_string(),
+        );
     }
     let file_name = canon
         .file_name()
@@ -336,7 +401,9 @@ pub(crate) fn validate_ffmpeg_output_path(
     let canon_parent = fs::canonicalize(parent)
         .map_err(|e| format!("FFmpeg output parent directory missing: {}", e))?;
     if !canon_parent.is_dir() || !allowed_roots.iter().any(|r| canon_parent.starts_with(r)) {
-        return Err("Permission denied: FFmpeg output path is outside allowed download roots".to_string());
+        return Err(
+            "Permission denied: FFmpeg output path is outside allowed download roots".to_string(),
+        );
     }
 
     let final_path = canon_parent.join(safe_name);
@@ -385,11 +452,8 @@ fn has_node_on_path() -> bool {
     #[cfg(not(windows))]
     let bin_names = ["node"];
 
-    std::env::split_paths(&path_var).any(|dir| {
-        bin_names
-            .iter()
-            .any(|name| dir.join(name).is_file())
-    })
+    std::env::split_paths(&path_var)
+        .any(|dir| bin_names.iter().any(|name| dir.join(name).is_file()))
 }
 
 pub(crate) fn build_ytdlp_extract_args_with_node(
@@ -472,6 +536,8 @@ fn build_ffmpeg_mux_args(
         "-nostats".to_string(),
         "-loglevel".to_string(),
         "error".to_string(),
+        "-protocol_whitelist".to_string(),
+        "file".to_string(),
         "-y".to_string(),
         "-progress".to_string(),
         "pipe:1".to_string(),
@@ -510,10 +576,7 @@ fn build_ffmpeg_mux_args(
     args.push("-c:a".to_string());
     args.push("copy".to_string());
 
-    let default_idx = audio_inputs
-        .iter()
-        .position(|a| a.is_default)
-        .unwrap_or(0);
+    let default_idx = audio_inputs.iter().position(|a| a.is_default).unwrap_or(0);
 
     for (idx, input) in audio_inputs.iter().enumerate() {
         args.push(format!("-disposition:a:{}", idx));
@@ -532,14 +595,17 @@ fn build_ffmpeg_mux_args(
     args
 }
 
-fn append_bounded_line(buf: &mut String, line: &str) {
-    if buf.len() >= MAX_SIDECAR_OUTPUT_BYTES {
+fn append_bounded_line_with_limit(buf: &mut String, line: &str, max_bytes: usize) {
+    if buf.len() >= max_bytes {
         return;
     }
     if !buf.is_empty() {
+        if buf.len() + 1 >= max_bytes {
+            return;
+        }
         buf.push('\n');
     }
-    let remaining = MAX_SIDECAR_OUTPUT_BYTES.saturating_sub(buf.len());
+    let remaining = max_bytes.saturating_sub(buf.len());
     if line.len() <= remaining {
         buf.push_str(line);
     } else {
@@ -551,11 +617,14 @@ fn append_bounded_line(buf: &mut String, line: &str) {
     }
 }
 
+fn append_bounded_line(buf: &mut String, line: &str) {
+    append_bounded_line_with_limit(buf, line, MAX_SIDECAR_OUTPUT_BYTES);
+}
+
 fn should_fallback_to_system_ytdlp(sidecar_res: &Result<SidecarExecOutput, String>) -> bool {
-    match sidecar_res {
-        Ok(out) => out.code != 0,
-        Err(_) => true,
-    }
+    // Only fall back to system yt-dlp when the bundled sidecar fails to spawn / is missing,
+    // not on normal non-zero exits (e.g. HTTP 404 or video unavailable).
+    sidecar_res.is_err()
 }
 
 fn format_ytdlp_failure_message(
@@ -704,7 +773,10 @@ async fn run_command_streaming_once(
             stdout,
             stderr,
         }),
-        None => Err(proc_error.unwrap_or_else(|| format!("{} exited without termination status", label))),
+        None => {
+            Err(proc_error
+                .unwrap_or_else(|| format!("{} exited without termination status", label)))
+        }
     }
 }
 
@@ -712,16 +784,119 @@ async fn run_command_buffered_once(
     cmd_res: Result<tauri_plugin_shell::process::Command, tauri_plugin_shell::Error>,
     label: &str,
 ) -> Result<SidecarExecOutput, String> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Condvar, Mutex};
+
     let cmd = cmd_res.map_err(|e| format!("Failed to create {} command: {}", label, e))?;
-    let output = cmd
-        .output()
-        .await
-        .map_err(|e| format!("Failed to execute {}: {}", label, e))?;
-    Ok(SidecarExecOutput {
-        code: output.status.code().unwrap_or(1),
-        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-    })
+    let (mut rx, child) = cmd
+        .spawn()
+        .map_err(|e| format!("Failed to spawn {}: {}", label, e))?;
+
+    let child_slot = Arc::new(Mutex::new(Some(child)));
+    let timed_out = Arc::new(AtomicBool::new(false));
+    let watchdog_signal = Arc::new((Mutex::new(false), Condvar::new()));
+
+    let watchdog_child = Arc::clone(&child_slot);
+    let watchdog_timed_out = Arc::clone(&timed_out);
+    let watchdog_sig = Arc::clone(&watchdog_signal);
+    let _ = std::thread::Builder::new()
+        .name("pdm-sidecar-watchdog".to_string())
+        .spawn(move || {
+            let (lock, cvar) = &*watchdog_sig;
+            let guard = match lock.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            let (done_guard, _) = match cvar.wait_timeout(guard, BUFFERED_COMMAND_TIMEOUT) {
+                Ok(res) => res,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            if !*done_guard {
+                watchdog_timed_out.store(true, Ordering::Release);
+                if let Ok(mut slot) = watchdog_child.lock() {
+                    if let Some(c) = slot.take() {
+                        let _ = c.kill();
+                    }
+                }
+            }
+        });
+
+    let mut stdout = Vec::new();
+    let mut stderr = String::new();
+    let mut terminated_code: Option<i32> = None;
+    let mut proc_error: Option<String> = None;
+    let mut stdout_overflow = false;
+
+    while let Some(event) = rx.recv().await {
+        match event {
+            CommandEvent::Stdout(bytes) => {
+                if stdout.len().saturating_add(bytes.len()).saturating_add(1)
+                    > MAX_BUFFERED_STDOUT_BYTES
+                {
+                    stdout_overflow = true;
+                    if let Ok(mut slot) = child_slot.lock() {
+                        if let Some(c) = slot.take() {
+                            let _ = c.kill();
+                        }
+                    }
+                    break;
+                }
+                if !stdout.is_empty() {
+                    stdout.push(b'\n');
+                }
+                stdout.extend_from_slice(&bytes);
+            }
+            CommandEvent::Stderr(bytes) => {
+                let line = String::from_utf8_lossy(&bytes);
+                append_bounded_line_with_limit(&mut stderr, &line, MAX_BUFFERED_STDERR_BYTES);
+            }
+            CommandEvent::Terminated(payload) => {
+                terminated_code = Some(payload.code.unwrap_or(1));
+            }
+            CommandEvent::Error(err) => {
+                append_bounded_line_with_limit(&mut stderr, &err, MAX_BUFFERED_STDERR_BYTES);
+                proc_error = Some(err);
+            }
+            _ => {}
+        }
+    }
+
+    // Signal watchdog to exit immediately if still waiting.
+    {
+        let (lock, cvar) = &*watchdog_signal;
+        if let Ok(mut done) = lock.lock() {
+            *done = true;
+            cvar.notify_all();
+        }
+    }
+
+    if timed_out.load(Ordering::Acquire) {
+        return Err(format!(
+            "{} timed out after {}s",
+            label,
+            BUFFERED_COMMAND_TIMEOUT.as_secs()
+        ));
+    }
+
+    if stdout_overflow {
+        return Err(format!(
+            "{} stdout exceeded maximum allowed size ({} MiB)",
+            label,
+            MAX_BUFFERED_STDOUT_BYTES / (1024 * 1024)
+        ));
+    }
+
+    match terminated_code {
+        Some(code) => Ok(SidecarExecOutput {
+            code,
+            stdout: String::from_utf8_lossy(&stdout).into_owned(),
+            stderr,
+        }),
+        None => {
+            Err(proc_error
+                .unwrap_or_else(|| format!("{} exited without termination status", label)))
+        }
+    }
 }
 
 async fn run_ytdlp_with_fallback(
@@ -794,7 +969,7 @@ pub async fn ytdlp_extract_info(
     app: tauri::AppHandle,
     video_url: String,
 ) -> Result<String, String> {
-    let parsed = is_public_http_url(&video_url)?;
+    let parsed = validate_public_http_url_with_dns(&video_url).await?;
     let args = build_ytdlp_extract_args(parsed.as_str());
     let output = run_ytdlp_with_fallback(&app, &args, None).await?;
     Ok(output.stdout)
@@ -815,8 +990,23 @@ pub async fn ytdlp_download_media_stream(
     let validated_task_id = validate_task_id(&task_id)?;
     let validated_url =
         validate_ytdlp_stream_url(&stream_url, range_proxy_target.as_deref(), &range_proxy)?;
+    if range_proxy_target
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_none()
+    {
+        let parsed_for_dns = validated_url.clone();
+        tauri::async_runtime::spawn_blocking(move || validate_public_url_dns(&parsed_for_dns))
+            .await
+            .map_err(|e| format!("DNS validation task failed: {}", e))??;
+    }
     let allowed_roots = crate::resolve_allowed_download_roots(&app);
-    let resolved_output_dir = match output_dir.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    let resolved_output_dir = match output_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         Some(dir) => dir.to_string(),
         None => {
             let default_dir = app
@@ -920,6 +1110,23 @@ mod tests {
         assert!(is_public_http_url("http://169.254.169.254/latest").is_err());
         assert!(is_public_http_url("http://10.0.0.1/internal").is_err());
         assert!(is_public_http_url("http://[::1]:8080/").is_err());
+        assert!(is_public_http_url("https://user:pass@example.com/video.mp4").is_err());
+        assert!(is_public_http_url("http://[64:ff9b::127.0.0.1]/").is_err());
+        assert!(is_public_http_url("http://[2002:7f00:0001::]/").is_err());
+        assert!(is_public_http_url("http://[2001:0000::1]/").is_err());
+    }
+
+    #[test]
+    fn test_sidecar_filename_escapes_percent_and_append_bounded_line() {
+        assert_eq!(
+            sanitize_sidecar_filename("%(title)s_100%.mp4").unwrap(),
+            "%%(title)s_100%%.mp4"
+        );
+        // Verify off-by-one boundary: when buf.len() == max_bytes - 1, no trailing dangling '\n' is pushed
+        let mut buf = "a".repeat(MAX_SIDECAR_OUTPUT_BYTES - 1);
+        append_bounded_line(&mut buf, "overflow");
+        assert_eq!(buf.len(), MAX_SIDECAR_OUTPUT_BYTES - 1);
+        assert!(!buf.ends_with('\n'));
     }
 
     #[test]
@@ -1065,10 +1272,19 @@ mod tests {
             "-nostats".to_string(),
             "-loglevel".to_string(),
             "error".to_string(),
+            "-protocol_whitelist".to_string(),
+            "file".to_string(),
             "-y".to_string(),
             "-progress".to_string(),
             "pipe:1".to_string(),
         ]));
+        let wl_pos = args
+            .iter()
+            .position(|a| a == "-protocol_whitelist")
+            .unwrap();
+        let input_pos = args.iter().position(|a| a == "-i").unwrap();
+        assert!(wl_pos < input_pos);
+        assert_eq!(args[wl_pos + 1], "file");
         assert!(args.contains(&"-disposition:a:0".to_string()));
         assert!(args.contains(&"language=eng".to_string()));
         assert!(args.contains(&"title=Spanish".to_string()));
@@ -1086,13 +1302,13 @@ mod tests {
         assert!(!should_fallback_to_system_ytdlp(&sidecar_ok));
         assert_eq!(select_ytdlp_outcome(sidecar_ok.clone(), None), sidecar_ok);
 
-        // Non-zero sidecar exit triggers fallback, and system success wins
+        // Non-zero sidecar exit does NOT trigger fallback (avoids masking HTTP 404 / video unavailable)
         let sidecar_nonzero = Ok(SidecarExecOutput {
             code: 1,
             stdout: String::new(),
             stderr: "ERROR: Signature extraction failed".to_string(),
         });
-        assert!(should_fallback_to_system_ytdlp(&sidecar_nonzero));
+        assert!(!should_fallback_to_system_ytdlp(&sidecar_nonzero));
         let sys_ok = Ok(SidecarExecOutput {
             code: 0,
             stdout: "{\"id\":\"sys\"}".to_string(),
