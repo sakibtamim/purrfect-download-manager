@@ -22,7 +22,7 @@
     "package:extension": "node scripts/package-extension.js",
     "prepare": "husky",
     "version": "node scripts/sync-versions.js && git add src-tauri/tauri.conf.json src-tauri/Cargo.toml src-tauri/Cargo.lock packaging/archlinux/PKGBUILD extension/manifest.json",
-    "postversion": "git push && git push --tags"
+    "postversion": "node -e \"console.log('Version bumped. Verify changes and run: git push && git push --tags')\""
   },
   "lint-staged": {
     "**/*.{js,mjs,cjs,ts,tsx}": "eslint --fix"

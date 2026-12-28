@@ -1,0 +1,39 @@
+Purrfect Download Manager
+Copyright 2026 Sakib Tamim
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+--------------------------------------------------------------------------------
+Third-Party Sidecar Binaries Notice
+--------------------------------------------------------------------------------
+
+Desktop bundles produced with `scripts/setup-sidecars.js` may include the
+following third-party binaries in `src-tauri/bin/` (and packaged app resources).
+They are NOT licensed under the Apache License 2.0; each remains governed by
+its respective upstream license:
+
+1. pdm-ffmpeg (FFmpeg 4.4 static build)
+   - License: GNU General Public License v3.0 or later (GPLv3+)
+     (built with `--enable-gpl --enable-version3 --enable-static`)
+   - Upstream source: https://ffmpeg.org/ (build scripts:
+     https://github.com/eugeneware/ffmpeg-static/tree/b4.4 and
+     https://johnvansickle.com/ffmpeg/)
+
+2. pdm-aria2c (aria2 1.36.0 static build)
+   - Copyright (C) 2006, 2019 Tatsuhiro Tsujikawa
+   - License: GNU General Public License v2.0 or later (GPLv2+)
+   - Upstream source: https://github.com/aria2/aria2
+     (static build release:
+     https://github.com/P3TERX/Aria2-Pro-Core/releases/tag/1.36.0_2021.08.22)
+
+3. pdm-yt-dlp (yt-dlp 2026.11.23)
+   - License: The Unlicense (with bundled PyInstaller runtime and third-party
+     Python/native dependencies under their respective licenses)
+   - Upstream source: https://github.com/yt-dlp/yt-dlp
+
+See THIRD_PARTY_LICENSES.md for full upstream licensing details and
+corresponding-source compliance requirements for distribution.
