@@ -202,10 +202,27 @@ describe('ytdlpClient.extractVideoInfo', () => {
     expect(format137?.audioUrl).not.toBe('https://audio.example.com/foreign-dubbed.opus');
   });
 
-  it('rejects non-HTTP(S) URLs before invoking ytdlp_extract_info', async () => {
+  it('rejects non-HTTP(S) and non-public URLs before invoking ytdlp_extract_info', async () => {
     await expect(ytdlpClient.extractVideoInfo('file:///etc/passwd')).rejects.toThrow(/HTTP\/HTTPS/i);
     await expect(ytdlpClient.extractVideoInfo('javascript:alert(1)')).rejects.toThrow(/HTTP\/HTTPS/i);
+    await expect(ytdlpClient.extractVideoInfo('http://127.0.0.1:8080/x')).rejects.toThrow(/HTTP\/HTTPS/i);
+    await expect(ytdlpClient.extractVideoInfo('http://169.254.169.254/latest/meta-data/')).rejects.toThrow(/HTTP\/HTTPS/i);
     expect(invoke).not.toHaveBeenCalled();
+  });
+
+  it('strips control chars, omits invalid referrer, and caps header field lengths', async () => {
+    vi.mocked(invoke).mockResolvedValue(JSON.stringify({ title: 'Cap', url: 'https://example.com/v.mp4', formats: [] }));
+    await ytdlpClient.extractVideoInfo('https://example.com/watch?v=1', {
+      cookies: `a=1\x1b\x7f${'x'.repeat(40000)}`,
+      userAgent: `UA\t${'u'.repeat(2000)}`,
+      referrer: 'javascript:alert(1)',
+    });
+    const args = vi.mocked(invoke).mock.calls.at(-1)?.[1] as Record<string, string>;
+    expect(args.cookies).toHaveLength(32 * 1024);
+    expect(args.cookies).not.toMatch(/[\x00-\x1f\x7f]/);
+    expect(args.userAgent).toHaveLength(1024);
+    expect(args.userAgent).not.toMatch(/[\x00-\x1f\x7f]/);
+    expect(args.referrer).toBeUndefined();
   });
 
   it('invokes ytdlp_extract_info with trimmed videoUrl', async () => {
@@ -224,6 +241,68 @@ describe('ytdlpClient.extractVideoInfo', () => {
     expect(invoke).toHaveBeenCalledWith('ytdlp_extract_info', {
       videoUrl: 'https://www.youtube.com/watch?v=cipher-test',
     });
+  });
+
+  it('forwards Cookie, User-Agent, and Referer case-insensitively from options.headers', async () => {
+    const capturedCalls: Array<{ cmd: string; args: unknown }> = [];
+    vi.mocked(invoke).mockImplementation(async (cmd, args) => {
+      capturedCalls.push({ cmd, args });
+      return JSON.stringify({
+        title: 'Auth Video',
+        url: 'https://video.twimg.com/clip.mp4',
+        formats: [],
+      });
+    });
+
+    const first = await ytdlpClient.extractVideoInfo('https://x.com/user/status/123', {
+      headers: {
+        cookie: 'auth_token=tok123; ct0=csrf456\r\n',
+        'user-agent': 'Mozilla/5.0 Test\0',
+        referer: 'https://x.com/user/status/123',
+        'x-ignored': 'should-not-forward',
+      },
+    });
+    const second = await ytdlpClient.extractVideoInfo('https://www.facebook.com/reel/999', {
+      headers: [
+        'Cookie: c_user=42; xs=secret',
+        'Referer: https://www.facebook.com/',
+        'User-Agent: CustomUA/2.0',
+        'X-Other: ignored',
+      ],
+    });
+    const third = await ytdlpClient.extractVideoInfo('https://x.com/user/status/124', {
+      headers: [],
+    });
+
+    expect(first.title).toBe('Auth Video');
+    expect(second.url).toBe('https://video.twimg.com/clip.mp4');
+    expect(third.formats).toEqual([]);
+    expect(capturedCalls).toEqual([
+      {
+        cmd: 'ytdlp_extract_info',
+        args: {
+          videoUrl: 'https://x.com/user/status/123',
+          cookies: 'auth_token=tok123; ct0=csrf456',
+          userAgent: 'Mozilla/5.0 Test',
+          referrer: 'https://x.com/user/status/123',
+        },
+      },
+      {
+        cmd: 'ytdlp_extract_info',
+        args: {
+          videoUrl: 'https://www.facebook.com/reel/999',
+          cookies: 'c_user=42; xs=secret',
+          userAgent: 'CustomUA/2.0',
+          referrer: 'https://www.facebook.com/',
+        },
+      },
+      {
+        cmd: 'ytdlp_extract_info',
+        args: {
+          videoUrl: 'https://x.com/user/status/124',
+        },
+      },
+    ]);
   });
 });
 
@@ -332,6 +411,19 @@ describe('ytdlpClient.downloadMediaStream', () => {
       })
     ).rejects.toThrow('sidecar failed');
     expect(unlistenSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('blocks loopback downloadMediaStream URLs without rangeProxyTarget but allows them with it', async () => {
+    await expect(
+      downloadMediaStream({ url: 'http://127.0.0.1:54321/stream/tok' })
+    ).rejects.toThrow(/HTTP\/HTTPS/i);
+    vi.mocked(listen).mockResolvedValue(vi.fn());
+    vi.mocked(invoke).mockResolvedValue({ code: 0, stdout: 'ok', stderr: '' });
+    const res = await downloadMediaStream({
+      url: 'http://127.0.0.1:54321/stream/tok',
+      rangeProxyTarget: 'http://127.0.0.1:54321/stream/tok',
+    });
+    expect(res.code).toBe(0);
   });
 
   it('sanitizes format or top-level http_headers against CRLF and spoofing headers', async () => {

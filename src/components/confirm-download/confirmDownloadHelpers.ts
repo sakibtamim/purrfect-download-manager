@@ -2,8 +2,6 @@ import type { AudioDownloadInput, StagedDownload } from "@/store/types";
 import { decodeFilename, sanitizeHeaderLines, sanitizeHeaderRecord } from "@/lib/utils";
 import type { YtDlpFormat } from "@/lib/ytdlpClient";
 
-export type SecurityStatus = 'scanning' | 'safe' | 'unsafe' | 'no-key' | 'error';
-
 export function formatResolutionLabel(format: YtDlpFormat): string {
   let width = format.width;
   let height = format.height;
@@ -94,11 +92,8 @@ export function computeFormatTotalBytes(format?: YtDlpFormat, selectedAudioUrls?
   return format.fileSize || 0;
 }
 
-export function isConfirmSubmitDisabled(
-  securityStatus: SecurityStatus,
-  isSubmitting: boolean
-): boolean {
-  return securityStatus === 'unsafe' || securityStatus === 'scanning' || isSubmitting;
+export function isConfirmSubmitDisabled(isSubmitting: boolean): boolean {
+  return isSubmitting;
 }
 
 export function reconcileSelectedAudioUrls(
@@ -146,19 +141,74 @@ export function resolveInitialDownloadSelection(staged: {
   return { selectedUrl, selectedFormatId, displaySize };
 }
 
-export function getInitialFilename(stagedDownload: StagedDownload): string {
-  if (stagedDownload.filename) {
-    return decodeFilename(stagedDownload.filename);
+const KNOWN_MEDIA_EXTS = new Set([
+  'mp4',
+  'webm',
+  'mkv',
+  'mov',
+  'avi',
+  'flv',
+  'm4v',
+  '3gp',
+  'm4a',
+  'mp3',
+  'opus',
+  'ogg',
+  'wav',
+  'aac',
+  'flac',
+  'ts',
+]);
+
+const SAFE_EXTENSION_RE = /^[a-z0-9]{1,10}$/i;
+
+/**
+ * Ensures filename ends with targetExt (replacing a previous format or known media extension)
+ * without clobbering dots in the base title.
+ */
+export function syncFilenameExtension(
+  filename: string,
+  targetExt: string,
+  previousExt?: string
+): string {
+  const trimmed = filename.replace(/[\x00-\x1f\x7f/\\]/g, '').trim();
+  const cleanTarget = targetExt.trim().replace(/^\.+/, '').toLowerCase();
+  if (!cleanTarget || !SAFE_EXTENSION_RE.test(cleanTarget) || !trimmed) {
+    return trimmed;
   }
-  if (stagedDownload.url) {
-    try {
-      const raw = new URL(stagedDownload.url).pathname.split('/').pop() || "Unknown";
-      return decodeFilename(raw);
-    } catch {
-      return "Unknown";
+
+  const cleanPrev = previousExt?.trim().replace(/^\.+/, '').toLowerCase();
+  const lastDot = trimmed.lastIndexOf('.');
+  if (lastDot > 0) {
+    const existingExt = trimmed.slice(lastDot + 1).toLowerCase();
+    if (existingExt === cleanTarget) {
+      return trimmed;
+    }
+    if ((cleanPrev && existingExt === cleanPrev) || KNOWN_MEDIA_EXTS.has(existingExt)) {
+      return `${trimmed.slice(0, lastDot)}.${cleanTarget}`;
     }
   }
-  return "Unknown";
+  return `${trimmed}.${cleanTarget}`;
+}
+
+export function getInitialFilename(stagedDownload: StagedDownload): string {
+  let baseName = "Unknown";
+  if (stagedDownload.filename) {
+    baseName = decodeFilename(stagedDownload.filename);
+  } else if (stagedDownload.url) {
+    try {
+      const raw = new URL(stagedDownload.url).pathname.split('/').pop() || "Unknown";
+      baseName = decodeFilename(raw);
+    } catch {
+      baseName = "Unknown";
+    }
+  }
+
+  const topFormatExt = stagedDownload.mediaFormats?.[0]?.ext;
+  if (topFormatExt) {
+    return syncFilenameExtension(baseName, topFormatExt);
+  }
+  return baseName;
 }
 
 export function buildFormatAudioSelection(

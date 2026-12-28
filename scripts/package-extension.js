@@ -155,6 +155,7 @@ function buildTargetManifest(baseManifest, target) {
       }
     }
   } else if (target === 'firefox') {
+    delete manifest.key;
     if (manifest.background && typeof manifest.background === 'object') {
       delete manifest.background.service_worker;
     }

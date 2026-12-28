@@ -1,5 +1,5 @@
 import { aria2Client } from '@/lib/aria2Client';
-import { fetchPublicUrl, isTauri, redactUrlForLog } from '@/lib/platform';
+import { fetchPublicUrl, isTauri, openProgressWindow, redactUrlForLog } from '@/lib/platform';
 import {
   formatChecksum,
   decodeFilename,
@@ -38,7 +38,8 @@ export function createAddDownloadAction(ctx: DownloadSliceContext) {
     checksum?: DetectedChecksum | string,
     sourceUrl?: string,
     fileSize?: number,
-    audioTracks?: AudioDownloadInput[]
+    audioTracks?: AudioDownloadInput[],
+    addOptions?: { skipProgressWindow?: boolean }
   ): Promise<void> => {
     if (!isSafeHttpUrl(url)) {
       throw new Error('Invalid download URL: only HTTP/HTTPS URLs are supported.');
@@ -123,6 +124,7 @@ export function createAddDownloadAction(ctx: DownloadSliceContext) {
           : [];
 
     const localReservationKeys: string[] = [];
+    let openedGid: string | null = null;
     try {
       if (normalizedAudioInputs.length > 0 && sanitizedFilename) {
         // agyis: no-mutant
@@ -174,6 +176,7 @@ export function createAddDownloadAction(ctx: DownloadSliceContext) {
           ...options,
           out: videoFilename,
         });
+        openedGid = videoGid;
         const audioGids: string[] = [];
         try {
           for (let idx = 0; idx < proxiedAudioUrls.length; idx++) {
@@ -385,6 +388,7 @@ export function createAddDownloadAction(ctx: DownloadSliceContext) {
         }
         const proxiedUrl = await resolveAria2DownloadUrl(cleanUrl, effectiveHeaders);
         const gid = await aria2Client.addUri([proxiedUrl], options);
+        openedGid = gid;
 
         if (effectiveHeaders.length > 0) {
           setActiveHeaders(gid, effectiveHeaders);
@@ -426,6 +430,17 @@ export function createAddDownloadAction(ctx: DownloadSliceContext) {
       for (const key of localReservationKeys) {
         reservedFilenames.delete(key);
       }
+    }
+
+    if (
+      openedGid &&
+      !addOptions?.skipProgressWindow &&
+      get().autoOpenProgressWindow !== false &&
+      isTauri()
+    ) {
+      openProgressWindow(openedGid).catch((err) => {
+        console.warn('Failed to open progress window:', err);
+      });
     }
 
     await get().fetchDownloads();

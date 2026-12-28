@@ -12,6 +12,7 @@ import {
   Copy,
   Info,
   Trash2,
+  ExternalLink,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { copyTextToClipboard } from "@/lib/downloadUiHelpers";
@@ -36,6 +37,7 @@ export interface DownloadContextMenuProps {
   onOpenFolder?: (filePath: string) => void;
   onRedownload?: (gid: string) => void;
   onViewDetails?: (gid: string) => void;
+  onOpenProgressWindow?: (gid: string) => void;
   onCopyPath?: (path: string) => void;
   onDelete?: (gid: string) => void;
   isPlayfulMode?: boolean;
@@ -143,6 +145,7 @@ export function DownloadContextMenu({
   onOpenFolder,
   onRedownload,
   onViewDetails,
+  onOpenProgressWindow,
   onCopyPath,
   onDelete,
   isPlayfulMode: propPlayfulMode,
@@ -396,7 +399,21 @@ export function DownloadContextMenu({
         <span className="truncate">Copy File Path</span>
       </button>
 
-      {/* 8. View Details */}
+      {/* 8. Open Progress Window */}
+      <button
+        type="button"
+        role="menuitem"
+        className="w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-left text-xs font-medium text-foreground hover:bg-muted/80 focus:bg-muted/80 focus:outline-none transition-colors cursor-pointer"
+        onClick={() => {
+          onOpenProgressWindow?.(download.gid);
+          onClose();
+        }}
+      >
+        <ExternalLink className="h-3.5 w-3.5 text-primary shrink-0" />
+        <span className="truncate">Open Progress Window</span>
+      </button>
+
+      {/* 9. View Details */}
       <button
         type="button"
         role="menuitem"

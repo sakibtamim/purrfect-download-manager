@@ -8,6 +8,7 @@ mod bridge;
 mod desktop;
 mod drives;
 mod fs_ops;
+pub mod native_messaging;
 mod net_security;
 mod range_proxy;
 mod sidecars;
@@ -43,6 +44,9 @@ pub fn run() {
         Arc::new(std::sync::Mutex::new(None));
     let aria2_conf_for_setup = Arc::clone(&aria2_conf_cleanup);
     let aria2_conf_for_exit = Arc::clone(&aria2_conf_cleanup);
+    let aria2_lifecycle = aria2::Aria2Lifecycle::default();
+    let aria2_lifecycle_for_setup = aria2_lifecycle.clone();
+    let aria2_lifecycle_for_exit = aria2_lifecycle.clone();
 
     tauri::Builder::default()
         .plugin(tauri_plugin_autostart::Builder::new().build())
@@ -60,6 +64,9 @@ pub fn run() {
                 }
             }
             WindowEvent::CloseRequested { api, .. } => {
+                if window.label() != "main" {
+                    return;
+                }
                 let app = window.app_handle();
                 let close_to_tray = app
                     .store("settings.json")
@@ -78,6 +85,9 @@ pub fn run() {
                 }
             }
             WindowEvent::Resized(_) if window.is_minimized().unwrap_or(false) => {
+                if window.label() != "main" {
+                    return;
+                }
                 let app = window.app_handle();
                 let minimize_to_tray = app
                     .store("settings.json")
@@ -104,34 +114,25 @@ pub fn run() {
                 desktop::ensure_linux_desktop_window_rules(enable_kwin_focus_rule);
             }
 
-            let rust_config_dir = bridge::resolve_rust_config_dir(app.handle()).map_err(|err| {
-                log::error!("{}", err);
-                std::io::Error::other(err)
-            })?;
-            let legacy_allowed_ids = bridge::read_legacy_allowed_extension_ids(app.handle());
-            let bridge_state = bridge::load_or_init_bridge_config(
-                rust_config_dir.join("bridge-config.json"),
-                legacy_allowed_ids,
-            )
-            .map_err(|err| {
-                log::error!("Failed to initialize bridge config: {}", err);
-                std::io::Error::other(err)
-            })?;
-            app.manage(Arc::clone(&bridge_state));
-
-            let secrets_state = bridge::load_or_init_secrets(rust_config_dir.join("secrets.json"));
-            app.manage(secrets_state);
+            if let Err(err) =
+                native_messaging::register_native_messaging_manifests(app.handle(), None)
+            {
+                log::warn!("Failed to register native messaging manifests: {}", err);
+            }
 
             app.manage(single_instance::StartupActionState::new(
                 initial_cli_command,
             ));
+            app.manage(Arc::new(
+                single_instance::PendingExtensionEventsState::default(),
+            ));
 
             #[cfg(unix)]
-            if let Some(cmd_rx) = single_instance_rx {
+            if let Some(msg_rx) = single_instance_rx {
                 let app_handle_for_ipc = app.handle().clone();
                 std::thread::spawn(move || {
-                    while let Ok(cmd) = cmd_rx.recv() {
-                        desktop::handle_single_instance_command(&app_handle_for_ipc, cmd);
+                    while let Ok(msg) = msg_rx.recv() {
+                        desktop::handle_single_instance_message(&app_handle_for_ipc, msg);
                     }
                 });
             }
@@ -146,8 +147,12 @@ pub fn run() {
                 .and_then(|store| store.get("startMinimized"))
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
+            let launch_background = initial_cli_command == SingleInstanceCommand::Background
+                || std::env::args_os().any(|a| a == "--background");
 
-            if start_minimized && initial_cli_command != SingleInstanceCommand::New {
+            if (start_minimized || launch_background)
+                && initial_cli_command != SingleInstanceCommand::New
+            {
                 if let Some(window) = app.get_webview_window("main") {
                     let _ = window.hide();
                 }
@@ -181,17 +186,12 @@ pub fn run() {
                 &error_state,
                 &secret_token,
                 &aria2_conf_for_setup,
+                &aria2_lifecycle_for_setup,
             )?;
             app.manage(aria2::Aria2Config {
                 port: aria2_port,
                 secret: secret_token,
             });
-
-            bridge::spawn_extension_http_server(
-                app.handle().clone(),
-                Arc::clone(&bridge_state),
-                aria2_port,
-            );
 
             Ok(())
         })
@@ -201,18 +201,17 @@ pub fn run() {
             fs_ops::open_file,
             fs_ops::reveal_in_folder,
             desktop::raise_window,
+            desktop::open_progress_window,
             single_instance::take_pending_startup_action,
+            single_instance::take_pending_extension_events,
             desktop::update_tray_tooltip,
             desktop::set_taskbar_progress,
             desktop::sync_tray_autostart,
             aria2::get_aria2_secret,
             aria2::get_aria2_config,
             aria2::get_aria2_error,
-            bridge::get_bridge_config,
-            bridge::regenerate_bridge_token,
-            bridge::set_allowed_extension_ids,
-            bridge::get_safe_browsing_api_key,
-            bridge::set_safe_browsing_api_key,
+            native_messaging::get_native_messaging_status,
+            native_messaging::register_native_messaging_origins,
             net_security::fetch_public_url,
             drives::get_system_drives,
             register_range_proxy_target,
@@ -224,6 +223,7 @@ pub fn run() {
         .expect("error while building tauri application")
         .run(move |_app_handle, event| {
             if let tauri::RunEvent::Exit = event {
+                aria2_lifecycle_for_exit.shutdown_and_kill();
                 if let Ok(mut conf_opt) = aria2_conf_for_exit.lock() {
                     if let Some(conf_path) = conf_opt.take() {
                         let _ = fs::remove_file(conf_path);
@@ -237,6 +237,7 @@ pub fn run() {
                 }
             }
         });
+    aria2_lifecycle.shutdown_and_kill();
     if let Ok(mut conf_opt) = aria2_conf_cleanup.lock() {
         if let Some(conf_path) = conf_opt.take() {
             let _ = fs::remove_file(conf_path);

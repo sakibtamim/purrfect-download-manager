@@ -19,6 +19,8 @@ export interface MuxTaskDescriptor {
   progress?: number;
 }
 
+import type { CompletionOptions } from '../types';
+
 export interface CachedMeta {
   totalLength: string;
   completedLength: string;
@@ -33,6 +35,8 @@ export interface CachedMeta {
   dir?: string;
   status?: string;
   fileMissing?: boolean;
+  completionOptions?: CompletionOptions;
+  completionActionsRan?: boolean;
   companionGid?: string;
   companionAudioGid?: string;
   companionAudioTracks?: MuxTrackDescriptor[];

@@ -133,8 +133,22 @@ describe('settingsSlice - autostart sync', () => {
 
     await useTestStore.getState().initSettings();
     expect(useTestStore.getState().defaultDownloadDir).toBe('/my/stored/dir');
+    expect(useTestStore.getState().autoOpenProgressWindow).toBe(true);
     expect(aria2Client.changeGlobalOption).toHaveBeenCalledWith(
       expect.objectContaining({ dir: '/my/stored/dir' })
     );
+  });
+
+  it('defaults autoOpenProgressWindow and showCompletionDialog to true and persists updates', async () => {
+    const useTestStore = create<SettingsSlice>()((set, get, api) =>
+      createSettingsSlice(set, get as () => DownloadState, api as unknown as StoreApi<DownloadState>)
+    );
+
+    expect(useTestStore.getState().autoOpenProgressWindow).toBe(true);
+    expect(useTestStore.getState().showCompletionDialog).toBe(true);
+    await useTestStore.getState().setAutoOpenProgressWindow(false);
+    await useTestStore.getState().setShowCompletionDialog(false);
+    expect(useTestStore.getState().autoOpenProgressWindow).toBe(false);
+    expect(useTestStore.getState().showCompletionDialog).toBe(false);
   });
 });

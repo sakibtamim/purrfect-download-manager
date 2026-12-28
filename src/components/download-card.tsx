@@ -11,6 +11,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Play, Pause, X, FolderOpen, RefreshCw, Trash2, AlertCircle } from "lucide-react";
 import { cn, formatSpeed } from "@/lib/utils";
+import { openProgressWindow } from "@/lib/platform";
 import {
   copyTextToClipboard,
   formatAddedAt,
@@ -127,6 +128,7 @@ export function DownloadCard({ download }: { download: Aria2Download }) {
       aria-label={`Download ${fileName}`}
       data-selected={isSelected || undefined}
       onClick={() => setSelectedDownload(isSelected ? null : download.gid)}
+      onDoubleClick={() => void openProgressWindow(download.gid)}
       onContextMenu={(e) => {
         e.preventDefault();
         e.stopPropagation();
@@ -296,6 +298,7 @@ export function DownloadCard({ download }: { download: Aria2Download }) {
         onOpenFolder={(path) => void revealDownloadInFolder(path, download.dir)}
         onRedownload={() => void handleRedownload()}
         onViewDetails={(gid) => setSelectedDownload(gid)}
+        onOpenProgressWindow={(gid) => void openProgressWindow(gid)}
         onCopyPath={(path) => void copyTextToClipboard(path)}
         onDelete={() => setIsDeleteDialogOpen(true)}
       />

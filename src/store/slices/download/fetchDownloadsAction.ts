@@ -2,6 +2,8 @@ import { isPermissionGranted, requestPermission, sendNotification } from '@tauri
 import { aria2Client, type Aria2Download } from '@/lib/aria2Client';
 import { isTauri } from '@/lib/platform';
 import { decodeFilename } from '@/lib/utils';
+import { getDownloadFileName, getDownloadFilePath, openDownloadFile, revealDownloadInFolder } from '@/lib/downloadUiHelpers';
+import { runCompletionActionsOnce } from '@/components/progress/progressHelpers';
 import type { DownloadMetadata } from '../../types';
 import { type CachedMeta, getMuxAudioGids } from '../muxRunner';
 import { LOOPBACK_RANGE_PROXY_RE, rebindStaleProxyUri } from '../rangeProxyHelpers';
@@ -55,7 +57,8 @@ async function executeFetchDownloads(ctx: DownloadSliceContext, myGen: number): 
     const stopped = snapshot.stopped.map(cloneDl);
     const stats = snapshot.stats;
 
-    if (getIsInitialFetch()) {
+    const wasInitialFetch = getIsInitialFetch();
+    if (wasInitialFetch) {
       setIsInitialFetch(false);
       if (isTauri() && active.length > 0) {
         for (const dl of active) {
@@ -278,12 +281,55 @@ async function executeFetchDownloads(ctx: DownloadSliceContext, myGen: number): 
       getCachedMeta,
     });
 
-    if (newCompleted.length > 0 && prevCompleted.length > 0) {
+    if (newCompleted.length > 0 && !wasInitialFetch) {
       const nonMuxCompleted = newCompleted.filter(
         (c) => !pendingMuxes.some((m) => m.videoGid === c.gid || getMuxAudioGids(m).includes(c.gid))
       );
-      if (nonMuxCompleted.length > 0) {
-        notify('Download Complete', `${nonMuxCompleted.length} file(s) finished downloading.`);
+      if (nonMuxCompleted.length > 0 && typeof metaStore.reload === 'function') {
+        try {
+          await metaStore.reload();
+        } catch (reloadErr) {
+          console.debug('metaStore.reload unavailable:', reloadErr);
+        }
+      }
+      let bulkNotifyCount = 0;
+      for (const dl of nonMuxCompleted) {
+        // Re-read latest metadata directly from metaStore so completion options toggled
+        // in the detached /progress?gid=... window are picked up immediately.
+        let freshMeta: CachedMeta | null | undefined;
+        try {
+          freshMeta = await metaStore.get<CachedMeta>(dl.gid);
+        } catch {
+          freshMeta = undefined;
+        }
+        const effectiveMeta = freshMeta || (await getCachedMeta(dl.gid));
+        const opts = effectiveMeta?.completionOptions;
+        if (opts) {
+          await runCompletionActionsOnce(
+            dl.gid,
+            effectiveMeta?.title || getDownloadFileName(dl),
+            effectiveMeta?.path || getDownloadFilePath(dl),
+            dl.dir || effectiveMeta?.dir,
+            {
+              ...opts,
+              notifyOnComplete: opts.notifyOnComplete ?? true,
+            },
+            {
+              notify,
+              openFile: async (p) => {
+                await openDownloadFile(p);
+              },
+              revealInFolder: async (p, d) => {
+                await revealDownloadInFolder(p, d);
+              },
+            }
+          );
+        } else {
+          bulkNotifyCount++;
+        }
+      }
+      if (bulkNotifyCount > 0) {
+        notify('Download Complete', `${bulkNotifyCount} file(s) finished downloading.`);
       }
     }
     if (newFailed.length > 0 && prevFailed.length > 0 && newFailed.some((f) => f.status === 'error')) {

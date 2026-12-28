@@ -1,9 +1,430 @@
+use std::collections::VecDeque;
 use std::fs;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tauri::{Emitter, Manager};
 use tauri_plugin_shell::ShellExt;
 
 use crate::bridge::{ensure_file_mode_0600, write_secure_file_0600};
+
+const ARIA2_RESTART_MAX_ATTEMPTS: usize = 3;
+const ARIA2_RESTART_WINDOW: Duration = Duration::from_secs(60);
+const ARIA2_RESTART_BACKOFF_SECS: [u64; ARIA2_RESTART_MAX_ATTEMPTS] = [1, 2, 4];
+const ARIA2_VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+#[cfg(unix)]
+const TRUSTED_SYSTEM_ARIA2_PATHS: &[&str] = &["/usr/bin/aria2c", "/usr/local/bin/aria2c"];
+
+#[derive(Default)]
+struct Aria2LifecycleInner {
+    shutdown: bool,
+    child: Option<tauri_plugin_shell::process::CommandChild>,
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct Aria2Lifecycle(Arc<std::sync::Mutex<Aria2LifecycleInner>>);
+
+impl Aria2Lifecycle {
+    pub(crate) fn is_shutdown(&self) -> bool {
+        self.0.lock().map(|g| g.shutdown).unwrap_or(true)
+    }
+
+    pub(crate) fn shutdown_and_kill(&self) {
+        let child = match self.0.lock() {
+            Ok(mut guard) => {
+                guard.shutdown = true;
+                guard.child.take()
+            }
+            Err(poisoned) => {
+                let mut guard = poisoned.into_inner();
+                guard.shutdown = true;
+                guard.child.take()
+            }
+        };
+        if let Some(child) = child {
+            let _ = child.kill();
+        }
+    }
+
+    fn spawn_if_not_shutdown<F>(
+        &self,
+        spawn_fn: F,
+    ) -> Result<
+        Option<tauri::async_runtime::Receiver<tauri_plugin_shell::process::CommandEvent>>,
+        tauri_plugin_shell::Error,
+    >
+    where
+        F: FnOnce() -> Result<
+            (
+                tauri::async_runtime::Receiver<tauri_plugin_shell::process::CommandEvent>,
+                tauri_plugin_shell::process::CommandChild,
+            ),
+            tauri_plugin_shell::Error,
+        >,
+    {
+        let mut guard = match self.0.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if guard.shutdown {
+            return Ok(None);
+        }
+        let (rx, child) = spawn_fn()?;
+        if let Some(prev) = guard.child.replace(child) {
+            let _ = prev.kill();
+        }
+        Ok(Some(rx))
+    }
+
+    fn clear_child(&self) {
+        if let Ok(mut guard) = self.0.lock() {
+            guard.child = None;
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Aria2BinaryChoice {
+    Sidecar,
+    System(PathBuf),
+}
+
+pub(crate) fn parse_aria2_version(stdout: &str) -> Option<(u32, u32, u32)> {
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        let Some(idx) = trimmed.to_ascii_lowercase().find("aria2 version ") else {
+            continue;
+        };
+        let rest = trimmed[idx + "aria2 version ".len()..].trim();
+        let Some(ver_token) = rest.split_whitespace().next() else {
+            continue;
+        };
+        let mut parts = ver_token.split('.');
+        let Some(major_raw) = parts.next() else {
+            continue;
+        };
+        let Ok(major) = major_raw.parse::<u32>() else {
+            continue;
+        };
+        let Some(minor_raw) = parts.next() else {
+            continue;
+        };
+        let Ok(minor) = minor_raw.parse::<u32>() else {
+            continue;
+        };
+        let Some(patch_raw) = parts.next() else {
+            continue;
+        };
+        let patch_digits_end = patch_raw
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(patch_raw.len());
+        if patch_digits_end == 0 {
+            continue;
+        }
+        let Ok(patch) = patch_raw[..patch_digits_end].parse::<u32>() else {
+            continue;
+        };
+        return Some((major, minor, patch));
+    }
+    None
+}
+
+fn should_prefer_system_aria2(
+    sidecar_version: Option<(u32, u32, u32)>,
+    system_version: Option<(u32, u32, u32)>,
+) -> bool {
+    matches!((sidecar_version, system_version), (Some(side), Some(sys)) if sys > side)
+}
+
+#[cfg(unix)]
+fn validate_trusted_system_binary(path: &Path) -> Option<PathBuf> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    if !path.is_absolute() {
+        return None;
+    }
+    let _link_meta = fs::symlink_metadata(path).ok()?;
+    let canon = fs::canonicalize(path).ok()?;
+    let meta = fs::metadata(&canon).ok()?;
+    if !meta.is_file() || meta.len() == 0 {
+        return None;
+    }
+    let mode = meta.permissions().mode();
+    let euid = unsafe { libc::geteuid() };
+    let owner_ok = meta.uid() == 0 || meta.uid() == euid;
+    if !owner_ok || (mode & 0o111) == 0 || (mode & 0o022) != 0 {
+        return None;
+    }
+    let parent = canon.parent()?;
+    let parent_meta = fs::metadata(parent).ok()?;
+    let parent_mode = parent_meta.permissions().mode();
+    let parent_owner_ok = parent_meta.uid() == 0 || parent_meta.uid() == euid;
+    if !parent_meta.is_dir() || !parent_owner_ok || (parent_mode & 0o022) != 0 {
+        return None;
+    }
+    Some(canon)
+}
+
+#[cfg(unix)]
+fn resolve_trusted_system_aria2_path() -> Option<PathBuf> {
+    TRUSTED_SYSTEM_ARIA2_PATHS
+        .iter()
+        .find_map(|candidate| validate_trusted_system_binary(Path::new(candidate)))
+}
+
+#[cfg(not(unix))]
+fn resolve_trusted_system_aria2_path() -> Option<PathBuf> {
+    None
+}
+
+fn probe_aria2_binary_version(program: &std::ffi::OsStr) -> Option<(u32, u32, u32)> {
+    use std::io::Read;
+    let mut cmd = std::process::Command::new(program);
+    cmd.arg("--version")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    let mut child = cmd.spawn().ok()?;
+    let mut stdout_pipe = child.stdout.take()?;
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(1);
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = (&mut stdout_pipe).take(4096).read_to_end(&mut buf);
+        let _ = tx.send(buf);
+        // Drain remaining output so verbose children cannot block on a full pipe before exiting.
+        let mut sink = [0u8; 4096];
+        while let Ok(n) = stdout_pipe.read(&mut sink) {
+            if n == 0 {
+                break;
+            }
+        }
+    });
+
+    let deadline = Instant::now() + ARIA2_VERSION_PROBE_TIMEOUT;
+    let status = loop {
+        match child.try_wait().ok()? {
+            Some(st) => break st,
+            None if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+            None => std::thread::sleep(Duration::from_millis(20)),
+        }
+    };
+    if !status.success() {
+        return None;
+    }
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    let stdout_buf = rx.recv_timeout(remaining).ok()?;
+    let stdout = String::from_utf8_lossy(&stdout_buf);
+    parse_aria2_version(&stdout)
+}
+
+fn select_aria2_binary() -> Aria2BinaryChoice {
+    let trusted_system = resolve_trusted_system_aria2_path();
+    let Some(sidecar_path) = crate::sidecars::resolve_sidecar_binary_path("pdm-aria2c")
+        .filter(|p| crate::sidecars::is_usable_sidecar_binary(p))
+    else {
+        if let Some(sys_path) = trusted_system {
+            log::info!(
+                "Bundled pdm-aria2c sidecar is empty/missing; using trusted system aria2c at '{}'",
+                sys_path.display()
+            );
+            return Aria2BinaryChoice::System(sys_path);
+        }
+        log::info!(
+            "Bundled pdm-aria2c sidecar is empty/missing and no trusted system aria2c was found"
+        );
+        return Aria2BinaryChoice::Sidecar;
+    };
+
+    let sidecar_ver = probe_aria2_binary_version(sidecar_path.as_os_str());
+    let Some(side_ver) = sidecar_ver else {
+        log::warn!("Failed to parse bundled pdm-aria2c version; failing closed to bundled sidecar");
+        return Aria2BinaryChoice::Sidecar;
+    };
+    let Some(sys_path) = trusted_system else {
+        return Aria2BinaryChoice::Sidecar;
+    };
+    let sys_ver = probe_aria2_binary_version(sys_path.as_os_str());
+    if should_prefer_system_aria2(Some(side_ver), sys_ver) {
+        log::info!(
+            "Using newer trusted system aria2c ({:?}) at '{}' over bundled ({:?})",
+            sys_ver,
+            sys_path.display(),
+            side_ver
+        );
+        Aria2BinaryChoice::System(sys_path)
+    } else {
+        Aria2BinaryChoice::Sidecar
+    }
+}
+
+struct RestartBudget {
+    timestamps: VecDeque<Instant>,
+    max_restarts: usize,
+    window: Duration,
+}
+
+impl RestartBudget {
+    fn new(max_restarts: usize, window: Duration) -> Self {
+        Self {
+            timestamps: VecDeque::new(),
+            max_restarts,
+            window,
+        }
+    }
+
+    fn prune(&mut self, now: Instant) {
+        while let Some(&front) = self.timestamps.front() {
+            if now.saturating_duration_since(front) >= self.window {
+                self.timestamps.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn try_acquire(&mut self, now: Instant) -> Option<(usize, Duration)> {
+        self.prune(now);
+        if self.timestamps.len() >= self.max_restarts {
+            return None;
+        }
+        let attempt = self.timestamps.len() + 1;
+        self.timestamps.push_back(now);
+        let backoff_secs = ARIA2_RESTART_BACKOFF_SECS
+            .get(attempt - 1)
+            .copied()
+            .unwrap_or_else(|| *ARIA2_RESTART_BACKOFF_SECS.last().unwrap_or(&4));
+        Some((attempt, Duration::from_secs(backoff_secs)))
+    }
+}
+
+#[cfg(unix)]
+fn format_signal_name(sig: i32) -> Option<&'static str> {
+    match sig {
+        libc::SIGHUP => Some("SIGHUP"),
+        libc::SIGINT => Some("SIGINT"),
+        libc::SIGQUIT => Some("SIGQUIT"),
+        libc::SIGILL => Some("SIGILL"),
+        libc::SIGTRAP => Some("SIGTRAP"),
+        libc::SIGABRT => Some("SIGABRT"),
+        libc::SIGBUS => Some("SIGBUS"),
+        libc::SIGFPE => Some("SIGFPE"),
+        libc::SIGKILL => Some("SIGKILL"),
+        libc::SIGSEGV => Some("SIGSEGV"),
+        libc::SIGPIPE => Some("SIGPIPE"),
+        libc::SIGTERM => Some("SIGTERM"),
+        _ => None,
+    }
+}
+
+#[cfg(not(unix))]
+fn format_signal_name(_sig: i32) -> Option<&'static str> {
+    None
+}
+
+fn format_exit_log_detail(code: Option<i32>, signal: Option<i32>) -> String {
+    if let Some(sig) = signal {
+        if let Some(name) = format_signal_name(sig) {
+            format!("exit code: {:?}, signal: Some({}) ({})", code, sig, name)
+        } else {
+            format!("exit code: {:?}, signal: Some({})", code, sig)
+        }
+    } else {
+        format!("exit code: {:?}", code)
+    }
+}
+
+fn format_exit_short_reason(code: Option<i32>, signal: Option<i32>) -> String {
+    if let Some(sig) = signal {
+        if let Some(name) = format_signal_name(sig) {
+            name.to_string()
+        } else {
+            format!("signal {}", sig)
+        }
+    } else if let Some(c) = code {
+        format!("exit code {}", c)
+    } else {
+        "unknown exit".to_string()
+    }
+}
+
+fn set_aria2_error(error_state: &Aria2ErrorState, msg: Option<String>) {
+    if let Ok(mut guard) = error_state.0.lock() {
+        *guard = msg;
+    }
+}
+
+async fn sleep_with_shutdown(duration: Duration, lifecycle: &Aria2Lifecycle) -> bool {
+    let lifecycle_clone = lifecycle.clone();
+    let step = Duration::from_millis(50);
+    let finished = tauri::async_runtime::spawn_blocking(move || {
+        let deadline = Instant::now() + duration;
+        loop {
+            if lifecycle_clone.is_shutdown() {
+                return false;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return true;
+            }
+            std::thread::sleep((deadline - now).min(step));
+        }
+    })
+    .await;
+    matches!(finished, Ok(true))
+}
+
+fn spawn_aria2_process(
+    app: &tauri::AppHandle,
+    args: &[String],
+    binary_choice: &Aria2BinaryChoice,
+) -> Result<
+    (
+        tauri::async_runtime::Receiver<tauri_plugin_shell::process::CommandEvent>,
+        tauri_plugin_shell::process::CommandChild,
+    ),
+    tauri_plugin_shell::Error,
+> {
+    match binary_choice {
+        Aria2BinaryChoice::Sidecar => {
+            let sidecar_spawn = app
+                .shell()
+                .sidecar("pdm-aria2c")
+                .and_then(|cmd| cmd.args(args.iter().map(String::as_str)).spawn());
+            match sidecar_spawn {
+                Ok(child) => Ok(child),
+                Err(err) => {
+                    if let Some(sys_path) = resolve_trusted_system_aria2_path() {
+                        log::warn!(
+                            "Bundled pdm-aria2c sidecar spawn failed ({}), falling back to trusted system aria2c at '{}'...",
+                            err,
+                            sys_path.display()
+                        );
+                        app.shell()
+                            .command(sys_path)
+                            .args(args.iter().map(String::as_str))
+                            .spawn()
+                    } else {
+                        Err(err)
+                    }
+                }
+            }
+        }
+        Aria2BinaryChoice::System(path) => app
+            .shell()
+            .command(path)
+            .args(args.iter().map(String::as_str))
+            .spawn(),
+    }
+}
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct Aria2Config {
@@ -125,6 +546,7 @@ pub(crate) fn start_aria2_daemon(
     error_state: &Aria2ErrorState,
     secret_token: &str,
     conf_cleanup: &Arc<std::sync::Mutex<Option<std::path::PathBuf>>>,
+    lifecycle: &Aria2Lifecycle,
 ) -> std::io::Result<u16> {
     let aria2_port_opt = find_available_port(6800, 6820);
     let aria2_port = match aria2_port_opt {
@@ -201,92 +623,155 @@ pub(crate) fn start_aria2_daemon(
 
     let stop_with_process_arg = format!("--stop-with-process={}", current_pid);
 
-    let mut aria2_args: Vec<&str> = vec![
-        "--enable-rpc",
-        "--rpc-listen-all=false",
-        &port_arg,
-        "--check-certificate=true",
-        "--file-allocation=falloc",
-        "--save-session-interval=10",
-        "--continue=true",
-        "--split=32",
-        "--max-connection-per-server=16",
-        "--min-split-size=1M",
-        "--disk-cache=64M",
-        "--piece-length=1M",
-        "--stream-piece-selector=inorder",
-        &stop_with_process_arg,
-        &session_arg,
-        &input_file_arg,
-        &conf_arg,
-        "--user-agent=Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36",
+    let mut aria2_args: Vec<String> = vec![
+        "--enable-rpc".to_string(),
+        "--rpc-listen-all=false".to_string(),
+        port_arg,
+        "--check-certificate=true".to_string(),
+        // Avoid Btrfs COW/zstd extent flush bugs (aria2 errorCode 17 / SIGABRT on Pause)
+        // by delegating allocation and write caching to the OS kernel page cache.
+        "--file-allocation=none".to_string(),
+        "--save-session-interval=10".to_string(),
+        "--continue=true".to_string(),
+        "--split=32".to_string(),
+        "--max-connection-per-server=16".to_string(),
+        "--min-split-size=1M".to_string(),
+        "--disk-cache=0".to_string(),
+        "--piece-length=1M".to_string(),
+        "--stream-piece-selector=inorder".to_string(),
+        stop_with_process_arg,
+        session_arg,
+        input_file_arg,
+        conf_arg,
+        "--user-agent=Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36".to_string(),
     ];
-    if let Some(ref d) = dir_arg {
-        aria2_args.push(d.as_str());
+    if let Some(d) = dir_arg {
+        aria2_args.push(d);
     }
 
-    // Try bundled pdm-aria2c sidecar first; fall back to system aria2c if spawn fails
-    let sidecar_spawn = app
-        .shell()
-        .sidecar("pdm-aria2c")
-        .and_then(|cmd| cmd.args(aria2_args.clone()).spawn());
-    let final_spawn = match sidecar_spawn {
-        Ok(child) => Ok(child),
-        Err(err) => {
-            log::warn!(
-                "Bundled pdm-aria2c sidecar spawn failed ({}), falling back to system aria2c...",
-                err
-            );
-            app.shell().command("aria2c").args(aria2_args).spawn()
-        }
-    };
+    let binary_choice = select_aria2_binary();
+    let initial_spawn =
+        lifecycle.spawn_if_not_shutdown(|| spawn_aria2_process(app, &aria2_args, &binary_choice));
 
     let app_handle_for_events = app.clone();
     let error_state_for_events = error_state.clone();
-    match final_spawn {
-        Ok((mut rx, _child)) => {
+    let lifecycle_for_events = lifecycle.clone();
+    match initial_spawn {
+        Ok(None) => {
+            log::info!("Skipping aria2 daemon launch because shutdown is already in progress");
+        }
+        Ok(Some(initial_rx)) => {
             tauri::async_runtime::spawn(async move {
-                let _child_keep_alive = _child;
-                while let Some(event) = rx.recv().await {
-                    use tauri_plugin_shell::process::CommandEvent;
-                    match event {
-                        CommandEvent::Stderr(bytes) => {
-                            let msg = String::from_utf8_lossy(&bytes);
-                            if msg.contains("Failed to bind")
-                                || msg.contains("Exception")
-                                || msg.contains("errorCode=")
-                            {
-                                log::error!("aria2 error: {}", msg);
-                                eprintln!("aria2 error: {}", msg);
-                                if let Ok(mut guard) = error_state_for_events.0.lock() {
-                                    *guard = Some(msg.to_string());
+                let mut current_rx = Some(initial_rx);
+                let mut budget =
+                    RestartBudget::new(ARIA2_RESTART_MAX_ATTEMPTS, ARIA2_RESTART_WINDOW);
+
+                while let Some(mut rx) = current_rx.take() {
+                    let mut exit_code: Option<i32> = None;
+                    let mut exit_signal: Option<i32> = None;
+                    let mut saw_terminated = false;
+                    let mut process_error: Option<String> = None;
+
+                    while let Some(event) = rx.recv().await {
+                        use tauri_plugin_shell::process::CommandEvent;
+                        match event {
+                            CommandEvent::Stderr(bytes) => {
+                                let msg = String::from_utf8_lossy(&bytes);
+                                if msg.contains("Failed to bind")
+                                    || msg.contains("Exception")
+                                    || msg.contains("errorCode=")
+                                {
+                                    log::error!("aria2 error: {}", msg);
+                                    eprintln!("aria2 error: {}", msg);
+                                    set_aria2_error(&error_state_for_events, Some(msg.to_string()));
+                                    let _ =
+                                        app_handle_for_events.emit("aria2-error", msg.to_string());
                                 }
-                                let _ = app_handle_for_events.emit("aria2-error", msg.to_string());
                             }
-                        }
-                        CommandEvent::Terminated(payload) => {
-                            if payload.code != Some(0) {
-                                let err_msg = format!(
-                                    "aria2 daemon terminated unexpectedly with exit code: {:?}",
-                                    payload.code
-                                );
-                                log::error!("{}", err_msg);
-                                eprintln!("{}", err_msg);
-                                if let Ok(mut guard) = error_state_for_events.0.lock() {
-                                    *guard = Some(err_msg.clone());
-                                }
-                                let _ = app_handle_for_events.emit("aria2-error", err_msg);
+                            CommandEvent::Terminated(payload) => {
+                                saw_terminated = true;
+                                exit_code = payload.code;
+                                exit_signal = payload.signal;
                             }
-                        }
-                        CommandEvent::Error(err) => {
-                            log::error!("aria2 process error: {}", err);
-                            eprintln!("aria2 process error: {}", err);
-                            if let Ok(mut guard) = error_state_for_events.0.lock() {
-                                *guard = Some(err.clone());
+                            CommandEvent::Error(err) => {
+                                log::error!("aria2 process error: {}", err);
+                                eprintln!("aria2 process error: {}", err);
+                                process_error = Some(err.clone());
+                                set_aria2_error(&error_state_for_events, Some(err.clone()));
+                                let _ = app_handle_for_events.emit("aria2-error", err);
                             }
-                            let _ = app_handle_for_events.emit("aria2-error", err);
+                            _ => {}
                         }
-                        _ => {}
+                    }
+                    lifecycle_for_events.clear_child();
+
+                    if lifecycle_for_events.is_shutdown() {
+                        break;
+                    }
+
+                    if saw_terminated && exit_code == Some(0) && exit_signal.is_none() {
+                        break;
+                    }
+
+                    let detail = format_exit_log_detail(exit_code, exit_signal);
+                    let short_reason = match process_error.as_deref() {
+                        Some(_) if !saw_terminated => "process error".to_string(),
+                        _ => format_exit_short_reason(exit_code, exit_signal),
+                    };
+                    let err_log = format!("aria2 daemon terminated unexpectedly ({})", detail);
+                    log::error!("{}", err_log);
+                    eprintln!("{}", err_log);
+
+                    let Some((attempt, backoff)) = budget.try_acquire(Instant::now()) else {
+                        let crashed_msg = format!(
+                            "Download engine crashed repeatedly ({}). Restart PDM or update aria2c.",
+                            short_reason
+                        );
+                        log::error!("{}", crashed_msg);
+                        eprintln!("{}", crashed_msg);
+                        set_aria2_error(&error_state_for_events, Some(crashed_msg.clone()));
+                        let _ = app_handle_for_events.emit("aria2-crashed", crashed_msg);
+                        break;
+                    };
+
+                    let restarting_msg = format!(
+                        "Download engine crashed ({}) — restarting ({}/{})...",
+                        short_reason, attempt, ARIA2_RESTART_MAX_ATTEMPTS
+                    );
+                    log::warn!("{}", restarting_msg);
+                    set_aria2_error(&error_state_for_events, Some(restarting_msg.clone()));
+                    let _ = app_handle_for_events.emit("aria2-error", restarting_msg);
+
+                    if !sleep_with_shutdown(backoff, &lifecycle_for_events).await {
+                        break;
+                    }
+
+                    match lifecycle_for_events.spawn_if_not_shutdown(|| {
+                        spawn_aria2_process(&app_handle_for_events, &aria2_args, &binary_choice)
+                    }) {
+                        Ok(None) => break,
+                        Ok(Some(next_rx)) => {
+                            set_aria2_error(&error_state_for_events, None);
+                            let _ = app_handle_for_events.emit("aria2-restarted", aria2_port);
+                            log::info!(
+                                "aria2 daemon restarted successfully (attempt {}/{}) on port {}",
+                                attempt,
+                                ARIA2_RESTART_MAX_ATTEMPTS,
+                                aria2_port
+                            );
+                            current_rx = Some(next_rx);
+                        }
+                        Err(err) => {
+                            let spawn_err = format!(
+                                "Failed to restart aria2 daemon (attempt {}/{}): {}",
+                                attempt, ARIA2_RESTART_MAX_ATTEMPTS, err
+                            );
+                            log::error!("{}", spawn_err);
+                            eprintln!("{}", spawn_err);
+                            set_aria2_error(&error_state_for_events, Some(spawn_err.clone()));
+                            let _ = app_handle_for_events.emit("aria2-crashed", spawn_err);
+                            break;
+                        }
                     }
                 }
             });
@@ -298,9 +783,7 @@ pub(crate) fn start_aria2_daemon(
             );
             log::error!("{}", err_msg);
             eprintln!("{}", err_msg);
-            if let Ok(mut guard) = error_state.0.lock() {
-                *guard = Some(err_msg.clone());
-            }
+            set_aria2_error(error_state, Some(err_msg.clone()));
             let _ = app.emit("aria2-error", err_msg);
         }
     }
@@ -433,6 +916,169 @@ mod tests {
         if !is_process_alive_unix(i32::MAX as u32) {
             assert!(!dead_file.exists());
         }
+
+        let _ = fs::remove_dir_all(temp_dir);
+    }
+
+    #[test]
+    fn test_restart_budget_allows_three_in_window_then_blocks_and_resets() {
+        let mut budget = RestartBudget::new(3, Duration::from_secs(60));
+        let t0 = Instant::now();
+
+        assert_eq!(budget.try_acquire(t0), Some((1, Duration::from_secs(1))));
+        assert_eq!(
+            budget.try_acquire(t0 + Duration::from_secs(5)),
+            Some((2, Duration::from_secs(2)))
+        );
+        assert_eq!(
+            budget.try_acquire(t0 + Duration::from_secs(10)),
+            Some((3, Duration::from_secs(4)))
+        );
+        // 4th attempt inside 60s window must be rejected
+        assert_eq!(budget.try_acquire(t0 + Duration::from_secs(15)), None);
+        assert_eq!(budget.try_acquire(t0 + Duration::from_secs(59)), None);
+
+        // Once earliest timestamp expires (>= 60s), one slot opens up
+        assert_eq!(
+            budget.try_acquire(t0 + Duration::from_secs(60)),
+            Some((3, Duration::from_secs(4)))
+        );
+        assert_eq!(budget.try_acquire(t0 + Duration::from_secs(61)), None);
+
+        // Once entire window elapses past all previous attempts, budget resets cleanly to attempt 1
+        assert_eq!(
+            budget.try_acquire(t0 + Duration::from_secs(121)),
+            Some((1, Duration::from_secs(1)))
+        );
+    }
+
+    #[test]
+    fn test_exit_signal_formatting() {
+        #[cfg(unix)]
+        {
+            assert_eq!(
+                format_exit_log_detail(None, Some(libc::SIGABRT)),
+                format!("exit code: None, signal: Some({}) (SIGABRT)", libc::SIGABRT)
+            );
+            assert_eq!(
+                format_exit_short_reason(None, Some(libc::SIGABRT)),
+                "SIGABRT"
+            );
+            assert_eq!(
+                format_exit_short_reason(None, Some(libc::SIGSEGV)),
+                "SIGSEGV"
+            );
+        }
+        assert_eq!(format_exit_log_detail(Some(1), None), "exit code: Some(1)");
+        assert_eq!(format_exit_short_reason(Some(1), None), "exit code 1");
+        assert_eq!(format_exit_short_reason(None, Some(99)), "signal 99");
+        assert_eq!(format_exit_short_reason(None, None), "unknown exit");
+    }
+
+    #[test]
+    fn test_parse_aria2_version() {
+        assert_eq!(
+            parse_aria2_version(
+                "aria2 version 1.37.0\nCopyright (C) 2006, 2019 Tatsuhiro Tsujikawa\n"
+            ),
+            Some((1, 37, 0))
+        );
+        assert_eq!(
+            parse_aria2_version("aria2 version 1.36.0\nEnabled Features: Async DNS\n"),
+            Some((1, 36, 0))
+        );
+        assert_eq!(parse_aria2_version("not aria2 output"), None);
+        assert_eq!(parse_aria2_version(""), None);
+        assert_eq!(parse_aria2_version("aria2 version abc.def.ghi"), None);
+        // Continues past an unparseable token to find a valid version line later
+        assert_eq!(
+            parse_aria2_version("aria2 version invalid\naria2 version 1.37.0\n"),
+            Some((1, 37, 0))
+        );
+    }
+
+    #[test]
+    fn test_should_prefer_system_aria2() {
+        assert!(should_prefer_system_aria2(
+            Some((1, 36, 0)),
+            Some((1, 37, 0))
+        ));
+        assert!(!should_prefer_system_aria2(
+            Some((1, 36, 0)),
+            Some((1, 36, 0))
+        ));
+        assert!(!should_prefer_system_aria2(
+            Some((1, 36, 0)),
+            Some((1, 35, 0))
+        ));
+        assert!(!should_prefer_system_aria2(Some((1, 36, 0)), None));
+        // Fail closed when sidecar version cannot be parsed
+        assert!(!should_prefer_system_aria2(None, Some((1, 37, 0))));
+        assert!(!should_prefer_system_aria2(None, None));
+    }
+
+    #[test]
+    fn test_aria2_lifecycle_blocks_spawn_after_shutdown() {
+        let lifecycle = Aria2Lifecycle::default();
+        assert!(!lifecycle.is_shutdown());
+        lifecycle.shutdown_and_kill();
+        assert!(lifecycle.is_shutdown());
+        let res = lifecycle.spawn_if_not_shutdown(|| panic!("must not spawn after shutdown"));
+        assert!(res.unwrap().is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_validate_trusted_system_binary_rejects_writable() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp_dir =
+            std::env::temp_dir().join(format!("pdm_test_aria2_trust_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp_dir);
+        fs::create_dir_all(&temp_dir).unwrap();
+        fs::set_permissions(&temp_dir, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let bin = temp_dir.join("aria2c");
+        fs::write(&bin, b"#!/bin/sh\necho ok\n").unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(validate_trusted_system_binary(&bin).is_none());
+
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(validate_trusted_system_binary(&bin).is_some());
+
+        // World-writable parent dir must be rejected
+        fs::set_permissions(&temp_dir, fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(validate_trusted_system_binary(&bin).is_none());
+
+        // Relative path must be rejected
+        assert!(validate_trusted_system_binary(Path::new("aria2c")).is_none());
+
+        let _ = fs::remove_dir_all(temp_dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_probe_aria2_binary_version_drains_large_stdout_without_deadlock() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp_dir =
+            std::env::temp_dir().join(format!("pdm_test_aria2_probe_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp_dir);
+        fs::create_dir_all(&temp_dir).unwrap();
+
+        let script = temp_dir.join("fake-aria2c.sh");
+        // Emit valid header + >128 KiB trailing output (exceeds typical 64 KiB pipe buffer)
+        fs::write(
+            &script,
+            b"#!/bin/sh\necho 'aria2 version 1.37.0'\nhead -c 131072 /dev/zero | tr '\\0' 'x'\n",
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert_eq!(
+            probe_aria2_binary_version(script.as_os_str()),
+            Some((1, 37, 0))
+        );
 
         let _ = fs::remove_dir_all(temp_dir);
     }

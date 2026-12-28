@@ -16,6 +16,21 @@ const MAX_BUFFERED_STDERR_BYTES: usize = 1024 * 1024;
 const BUFFERED_COMMAND_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_TASK_ID_LEN: usize = 128;
 const MAX_FORMAT_ID_LEN: usize = 64;
+const MAX_COOKIE_HEADER_BYTES: usize = 32 * 1024;
+const MAX_EXTRACT_HEADER_VALUE_BYTES: usize = 1024;
+
+const SUBDOMAIN_COOKIE_ALLOWLIST: &[&str] = &[
+    "x.com",
+    "twitter.com",
+    "facebook.com",
+    "instagram.com",
+    "youtube.com",
+    "reddit.com",
+    "tiktok.com",
+    "vimeo.com",
+    "twitch.tv",
+    "dailymotion.com",
+];
 
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -369,9 +384,266 @@ fn has_node_on_path() -> bool {
         .any(|dir| bin_names.iter().any(|name| dir.join(name).is_file()))
 }
 
-pub(crate) fn build_ytdlp_extract_args_with_node(
+#[derive(Default)]
+pub(crate) struct YtdlpExtractOptions<'a> {
+    pub(crate) cookies_path: Option<&'a Path>,
+    pub(crate) user_agent: Option<&'a str>,
+    pub(crate) referrer: Option<&'a str>,
+}
+
+struct TempCookieFile(PathBuf);
+
+impl TempCookieFile {
+    // Ephemeral cookie jars are created with O_CREAT | O_EXCL (0600) and removed on Drop.
+    // Callers with an AppHandle prefer a 0700 subdirectory under app_local_data_dir()
+    // (falling back to temp_dir()); a startup sweep can prune orphaned `pdm-ytdlp-cookies-*.txt`
+    // files if the process is killed with SIGKILL mid-extraction.
+    fn create(contents: &[u8]) -> Result<Self, String> {
+        let token = crate::bridge::generate_ephemeral_token()?;
+        let path = std::env::temp_dir().join(format!("pdm-ytdlp-cookies-{}.txt", token));
+        Self::create_at(path, contents)
+    }
+
+    fn create_for_app(app: &tauri::AppHandle, contents: &[u8]) -> Result<Self, String> {
+        let token = crate::bridge::generate_ephemeral_token()?;
+        let file_name = format!("pdm-ytdlp-cookies-{}.txt", token);
+        if let Ok(base) = app.path().app_local_data_dir() {
+            let cookie_dir = base.join("cookies");
+            if fs::create_dir_all(&cookie_dir).is_ok() {
+                let is_real_dir = fs::symlink_metadata(&cookie_dir)
+                    .is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir());
+                if is_real_dir {
+                    #[cfg(unix)]
+                    let perms_ok = {
+                        use std::os::unix::fs::PermissionsExt;
+                        fs::set_permissions(&cookie_dir, fs::Permissions::from_mode(0o700)).is_ok()
+                    };
+                    #[cfg(not(unix))]
+                    let perms_ok = true;
+                    if perms_ok {
+                        return Self::create_at(cookie_dir.join(&file_name), contents);
+                    }
+                }
+            }
+        }
+        Self::create(contents)
+    }
+
+    fn create_at(path: PathBuf, contents: &[u8]) -> Result<Self, String> {
+        use std::io::Write;
+        let mut open_opts = fs::OpenOptions::new();
+        open_opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            open_opts.mode(0o600);
+        }
+        let mut file = open_opts
+            .open(&path)
+            .map_err(|_| "Failed to create ephemeral cookie file".to_string())?;
+        let guard = Self(path);
+        if file
+            .write_all(contents)
+            .and_then(|()| file.sync_all())
+            .is_err()
+        {
+            return Err("Failed to write ephemeral cookie file".to_string());
+        }
+        drop(file);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if fs::set_permissions(&guard.0, fs::Permissions::from_mode(0o600)).is_err() {
+                return Err("Failed to secure ephemeral cookie file permissions".to_string());
+            }
+        }
+        Ok(guard)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempCookieFile {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+fn normalize_cookie_host(raw_host: &str) -> Result<String, String> {
+    let cleaned = raw_host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if cleaned.is_empty()
+        || cleaned == "localhost"
+        || cleaned.ends_with(".localhost")
+        || cleaned.ends_with(".local")
+    {
+        return Err("Cookies are not allowed for this host".to_string());
+    }
+    if cleaned.parse::<std::net::IpAddr>().is_ok() {
+        return Ok(cleaned);
+    }
+    if !cleaned
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.'))
+    {
+        return Err("Invalid cookie target host".to_string());
+    }
+    let labels: Vec<&str> = cleaned.split('.').collect();
+    if labels.len() < 2 || labels.iter().any(|l| l.is_empty()) {
+        return Err("Cookie target host must be a valid domain".to_string());
+    }
+    Ok(cleaned)
+}
+
+/// Returns `(domain, include_subdomains)`.
+/// Defaults to host-only `(cleaned, false)` for IP literals and all unlisted domains
+/// to prevent cross-tenant cookie widening (e.g. `.github.io`, `.com.bd`, `.amazonaws.com`).
+pub(crate) fn cookie_domain_for_host(raw_host: &str) -> Result<(String, bool), String> {
+    let cleaned = normalize_cookie_host(raw_host)?;
+    if cleaned.parse::<std::net::IpAddr>().is_ok() {
+        return Ok((cleaned, false));
+    }
+    for &base in SUBDOMAIN_COOKIE_ALLOWLIST {
+        if cleaned == base || cleaned.ends_with(&format!(".{}", base)) {
+            return Ok((format!(".{}", base), true));
+        }
+    }
+    Ok((cleaned, false))
+}
+
+fn is_valid_cookie_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.bytes().all(|b| {
+            b > 0x20
+                && b < 0x7f
+                && !matches!(
+                    b,
+                    b';' | b'='
+                        | b'('
+                        | b')'
+                        | b'<'
+                        | b'>'
+                        | b'@'
+                        | b','
+                        | b':'
+                        | b'\\'
+                        | b'"'
+                        | b'/'
+                        | b'['
+                        | b']'
+                        | b'?'
+                        | b'{'
+                        | b'}'
+                )
+        })
+}
+
+pub(crate) fn format_netscape_cookies(
+    raw_cookie_header: &str,
+    target_url: &reqwest::Url,
+) -> Result<Option<String>, String> {
+    if raw_cookie_header.len() > MAX_COOKIE_HEADER_BYTES {
+        return Err(format!(
+            "Cookie header exceeds maximum allowed size ({} bytes)",
+            MAX_COOKIE_HEADER_BYTES
+        ));
+    }
+    if raw_cookie_header.trim().is_empty() {
+        return Ok(None);
+    }
+    let host = target_url
+        .host_str()
+        .ok_or_else(|| "Target URL missing host for cookies".to_string())?;
+    let exact_host = normalize_cookie_host(host)?;
+    let (scoped_domain, scoped_subdomains) = cookie_domain_for_host(&exact_host)?;
+    let is_secure = if target_url.scheme() == "https" {
+        "TRUE"
+    } else {
+        "FALSE"
+    };
+
+    let mut out = String::from("# Netscape HTTP Cookie File\n");
+    let mut wrote_any = false;
+    for segment in raw_cookie_header.split(';') {
+        if segment.contains(['\r', '\n', '\t', '\0']) {
+            continue;
+        }
+        let trimmed = segment.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Some((raw_name, raw_value)) = trimmed.split_once('=') else {
+            continue;
+        };
+        let name = raw_name.trim();
+        let value = raw_value.trim();
+        if !is_valid_cookie_name(name) || value.chars().any(|c| c.is_control()) {
+            continue;
+        }
+        let (cookie_domain, include_subdomains) = if name.starts_with("__Host-") {
+            (exact_host.as_str(), "FALSE")
+        } else if scoped_subdomains {
+            (scoped_domain.as_str(), "TRUE")
+        } else {
+            (scoped_domain.as_str(), "FALSE")
+        };
+        out.push_str(&format!(
+            "{}\t{}\t/\t{}\t0\t{}\t{}\n",
+            cookie_domain, include_subdomains, is_secure, name, value
+        ));
+        wrote_any = true;
+    }
+
+    if !wrote_any {
+        Ok(None)
+    } else {
+        Ok(Some(out))
+    }
+}
+
+pub(crate) fn sanitize_extract_header_value(raw: Option<&str>) -> Option<String> {
+    let value = raw?;
+    let mut cleaned = String::with_capacity(value.len().min(MAX_EXTRACT_HEADER_VALUE_BYTES));
+    let mut pending_space = false;
+    for ch in value.chars() {
+        if ch.is_control() {
+            continue;
+        }
+        if ch.is_whitespace() {
+            if !cleaned.is_empty() {
+                pending_space = true;
+            }
+            continue;
+        }
+        if pending_space {
+            if cleaned.len() + 1 > MAX_EXTRACT_HEADER_VALUE_BYTES {
+                break;
+            }
+            cleaned.push(' ');
+            pending_space = false;
+        }
+        if cleaned.len() + ch.len_utf8() > MAX_EXTRACT_HEADER_VALUE_BYTES {
+            break;
+        }
+        cleaned.push(ch);
+    }
+    if cleaned.is_empty() || cleaned.starts_with('-') {
+        None
+    } else {
+        Some(cleaned)
+    }
+}
+
+pub(crate) fn build_ytdlp_extract_args_with_options(
     validated_url: &str,
     include_node_runtime: bool,
+    options: &YtdlpExtractOptions<'_>,
 ) -> Vec<String> {
     let mut args = vec![
         "-f".to_string(),
@@ -385,11 +657,36 @@ pub(crate) fn build_ytdlp_extract_args_with_node(
         args.push("--js-runtimes".to_string());
         args.push("node".to_string());
     }
+    if let Some(cookie_path) = options.cookies_path {
+        args.push("--cookies".to_string());
+        args.push(path_for_cli(cookie_path));
+    }
+    if let Some(ua) = sanitize_extract_header_value(options.user_agent) {
+        args.push("--user-agent".to_string());
+        args.push(ua);
+    }
+    if let Some(referer) = sanitize_extract_header_value(options.referrer) {
+        args.push("--referer".to_string());
+        args.push(referer);
+    }
     args.push("--".to_string());
     args.push(validated_url.to_string());
     args
 }
 
+#[cfg(test)]
+pub(crate) fn build_ytdlp_extract_args_with_node(
+    validated_url: &str,
+    include_node_runtime: bool,
+) -> Vec<String> {
+    build_ytdlp_extract_args_with_options(
+        validated_url,
+        include_node_runtime,
+        &YtdlpExtractOptions::default(),
+    )
+}
+
+#[cfg(test)]
 pub(crate) fn build_ytdlp_extract_args(validated_url: &str) -> Vec<String> {
     build_ytdlp_extract_args_with_node(validated_url, has_node_on_path())
 }
@@ -534,6 +831,120 @@ fn append_bounded_line(buf: &mut String, line: &str) {
     append_bounded_line_with_limit(buf, line, MAX_SIDECAR_OUTPUT_BYTES);
 }
 
+const MAX_CONCISE_STDERR_BYTES: usize = 512;
+
+pub(crate) fn is_usable_sidecar_binary(path: &Path) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() == 0 {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        (meta.permissions().mode() & 0o111) != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+pub(crate) fn resolve_sidecar_binary_path(sidecar_name: &str) -> Option<PathBuf> {
+    let exe_path = std::env::current_exe().ok()?;
+    let exe_dir = exe_path.parent()?;
+    // Mirror tauri-plugin-shell relative_command_path: tests live under target/<profile>/deps/.
+    let base_dir = if exe_dir.ends_with("deps") {
+        exe_dir.parent().unwrap_or(exe_dir)
+    } else {
+        exe_dir
+    };
+    let command_path = base_dir.join(sidecar_name);
+    #[cfg(windows)]
+    let command_path = {
+        let already_exe = command_path.extension().is_some_and(|ext| ext == "exe");
+        if !already_exe {
+            let mut os_name = command_path.into_os_string();
+            os_name.push(".exe");
+            PathBuf::from(os_name)
+        } else {
+            command_path
+        }
+    };
+    Some(command_path)
+}
+
+pub(crate) fn has_usable_sidecar(sidecar_name: &str) -> bool {
+    resolve_sidecar_binary_path(sidecar_name).is_some_and(|path| is_usable_sidecar_binary(&path))
+}
+
+fn concise_stderr(stderr: &str) -> String {
+    let trimmed = stderr.trim();
+    if trimmed.len() <= MAX_CONCISE_STDERR_BYTES {
+        return trimmed.to_string();
+    }
+    let mut end = MAX_CONCISE_STDERR_BYTES;
+    while end > 0 && !trimmed.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}...", &trimmed[..end])
+}
+
+fn ytdlp_stderr_hint(stderr: &str) -> Option<&'static str> {
+    let lower = stderr.to_ascii_lowercase();
+    if lower.contains("javascript runtime")
+        || lower.contains("nsig")
+        || lower.contains("deno")
+        || lower.contains("nodejs")
+        || (lower.contains("node")
+            && (lower.contains("runtime")
+                || lower.contains("youtube")
+                || lower.contains("extract")
+                || lower.contains("js")))
+    {
+        Some("Hint: Install nodejs or deno so yt-dlp can solve YouTube JavaScript challenges.")
+    } else if lower.contains("sign in") {
+        Some("Hint: YouTube may require authentication or an updated yt-dlp; try updating yt-dlp or passing browser cookies.")
+    } else {
+        None
+    }
+}
+
+fn is_command_not_found_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("no such file or directory")
+        || lower.contains("notfound")
+        || lower.contains("not found")
+        || lower.contains("os error 2")
+        || lower.contains("cannot find the file")
+}
+
+fn format_system_only_ytdlp_error(system_res: &Result<SidecarExecOutput, String>) -> String {
+    match system_res {
+        Ok(out) => {
+            let detail = concise_stderr(&out.stderr);
+            let mut msg = if detail.is_empty() {
+                format!("yt-dlp failed (code {})", out.code)
+            } else {
+                format!("yt-dlp failed (code {}): {}", out.code, detail)
+            };
+            if let Some(hint) = ytdlp_stderr_hint(&out.stderr) {
+                msg.push(' ');
+                msg.push_str(hint);
+            }
+            msg
+        }
+        Err(err) => {
+            if is_command_not_found_error(err) {
+                "yt-dlp is not installed on this system. Install yt-dlp (and nodejs/deno for YouTube) to download streaming media.".to_string()
+            } else {
+                format!("yt-dlp failed: {}", concise_stderr(err))
+            }
+        }
+    }
+}
+
 fn should_fallback_to_system_ytdlp(sidecar_res: &Result<SidecarExecOutput, String>) -> bool {
     // Only fall back to system yt-dlp when the bundled sidecar fails to spawn / is missing,
     // not on normal non-zero exits (e.g. HTTP 404 or video unavailable).
@@ -547,21 +958,21 @@ fn format_ytdlp_failure_message(
     let describe_attempt = |label: &str, res: &Result<SidecarExecOutput, String>| -> String {
         match res {
             Ok(out) => {
-                let err_detail = out.stderr.trim();
+                let err_detail = concise_stderr(&out.stderr);
                 if err_detail.is_empty() {
                     format!("{} exited with code {}", label, out.code)
                 } else {
                     format!("{} exited with code {}: {}", label, out.code, err_detail)
                 }
             }
-            Err(err) => format!("{} failed: {}", label, err),
+            Err(err) => format!("{} failed: {}", label, concise_stderr(err)),
         }
     };
 
-    match (sidecar_res, system_res) {
+    let mut msg = match (sidecar_res, system_res) {
         (Ok(side), Ok(sys)) => {
-            let side_err = side.stderr.trim();
-            let sys_err = sys.stderr.trim();
+            let side_err = concise_stderr(&side.stderr);
+            let sys_err = concise_stderr(&sys.stderr);
             if sys_err.is_empty() && !side_err.is_empty() {
                 format!(
                     "yt-dlp failed (sidecar code {}: {}; system code {})",
@@ -577,7 +988,7 @@ fn format_ytdlp_failure_message(
             }
         }
         (Ok(side), Err(sys_err)) => {
-            let side_err = side.stderr.trim();
+            let side_err = concise_stderr(&side.stderr);
             if side_err.is_empty() {
                 format!(
                     "yt-dlp sidecar exited with code {} and system fallback failed: {}",
@@ -595,26 +1006,63 @@ fn format_ytdlp_failure_message(
             "Failed to execute yt-dlp (sidecar: {}; system: {})",
             side_err, sys_err
         ),
+    };
+
+    let hint = system_res
+        .as_ref()
+        .ok()
+        .and_then(|out| ytdlp_stderr_hint(&out.stderr))
+        .or_else(|| {
+            sidecar_res
+                .as_ref()
+                .ok()
+                .and_then(|out| ytdlp_stderr_hint(&out.stderr))
+        });
+    if let Some(h) = hint {
+        msg.push(' ');
+        msg.push_str(h);
     }
+    msg
 }
 
 fn select_ytdlp_outcome(
-    sidecar_res: Result<SidecarExecOutput, String>,
+    sidecar_res: Option<Result<SidecarExecOutput, String>>,
     system_res: Option<Result<SidecarExecOutput, String>>,
 ) -> Result<SidecarExecOutput, String> {
-    if let Ok(ref out) = sidecar_res {
+    let Some(side_res) = sidecar_res else {
+        let Some(sys_res) = system_res else {
+            return Err(
+                "yt-dlp is not installed on this system. Install yt-dlp (and nodejs/deno for YouTube) to download streaming media.".to_string(),
+            );
+        };
+        if let Ok(ref sys_out) = sys_res {
+            if sys_out.code == 0 {
+                return sys_res;
+            }
+        }
+        return Err(format_system_only_ytdlp_error(&sys_res));
+    };
+
+    if let Ok(ref out) = side_res {
         if out.code == 0 {
-            return sidecar_res;
+            return side_res;
         }
     }
 
     let Some(sys_res) = system_res else {
-        return match sidecar_res {
-            Ok(out) => Err(format!(
-                "yt-dlp exited with code {}: {}",
-                out.code,
-                out.stderr.trim()
-            )),
+        return match side_res {
+            Ok(out) => {
+                let mut msg = format!(
+                    "yt-dlp exited with code {}: {}",
+                    out.code,
+                    concise_stderr(&out.stderr)
+                );
+                if let Some(hint) = ytdlp_stderr_hint(&out.stderr) {
+                    msg.push(' ');
+                    msg.push_str(hint);
+                }
+                Err(msg)
+            }
             Err(err) => Err(err),
         };
     };
@@ -625,7 +1073,7 @@ fn select_ytdlp_outcome(
         }
     }
 
-    Err(format_ytdlp_failure_message(&sidecar_res, &sys_res))
+    Err(format_ytdlp_failure_message(&side_res, &sys_res))
 }
 
 async fn run_command_streaming_once(
@@ -817,29 +1265,35 @@ async fn run_ytdlp_with_fallback(
     args: &[String],
     streaming_progress: Option<(&str, &str)>,
 ) -> Result<SidecarExecOutput, String> {
-    let sidecar_cmd = app.shell().sidecar("pdm-yt-dlp").map(|cmd| cmd.args(args));
-    let sidecar_res = match streaming_progress {
-        Some((task_id, progress_event)) => {
-            run_command_streaming_once(app, sidecar_cmd, "pdm-yt-dlp", task_id, progress_event)
-                .await
+    let sidecar_res = if has_usable_sidecar("pdm-yt-dlp") {
+        let sidecar_cmd = app.shell().sidecar("pdm-yt-dlp").map(|cmd| cmd.args(args));
+        let res = match streaming_progress {
+            Some((task_id, progress_event)) => {
+                run_command_streaming_once(app, sidecar_cmd, "pdm-yt-dlp", task_id, progress_event)
+                    .await
+            }
+            None => run_command_buffered_once(sidecar_cmd, "pdm-yt-dlp").await,
+        };
+
+        if !should_fallback_to_system_ytdlp(&res) {
+            return select_ytdlp_outcome(Some(res), None);
         }
-        None => run_command_buffered_once(sidecar_cmd, "pdm-yt-dlp").await,
+
+        match &res {
+            Ok(out) => log::warn!(
+                "Sidecar 'pdm-yt-dlp' exited with code {}, falling back to system 'yt-dlp'",
+                out.code
+            ),
+            Err(err) => log::warn!(
+                "Sidecar 'pdm-yt-dlp' failed ({}), falling back to system 'yt-dlp'",
+                err
+            ),
+        }
+        Some(res)
+    } else {
+        log::info!("Bundled sidecar is empty/missing; using system yt-dlp");
+        None
     };
-
-    if !should_fallback_to_system_ytdlp(&sidecar_res) {
-        return select_ytdlp_outcome(sidecar_res, None);
-    }
-
-    match &sidecar_res {
-        Ok(out) => log::warn!(
-            "Sidecar 'pdm-yt-dlp' exited with code {}, falling back to system 'yt-dlp'",
-            out.code
-        ),
-        Err(err) => log::warn!(
-            "Sidecar 'pdm-yt-dlp' failed ({}), falling back to system 'yt-dlp'",
-            err
-        ),
-    }
 
     let system_cmd = Ok(app.shell().command("yt-dlp").args(args));
     let system_res = match streaming_progress {
@@ -860,6 +1314,30 @@ async fn run_sidecar_streaming(
     task_id: &str,
     progress_event: &str,
 ) -> Result<SidecarExecOutput, String> {
+    let run_system = || async {
+        let fallback = Ok(app.shell().command(fallback_cmd).args(args));
+        run_command_streaming_once(app, fallback, fallback_cmd, task_id, progress_event)
+            .await
+            .map_err(|err| {
+                if is_command_not_found_error(&err) {
+                    format!(
+                        "{} is not installed on this system. Install {} to enable media muxing.",
+                        fallback_cmd, fallback_cmd
+                    )
+                } else {
+                    format!("{} failed: {}", fallback_cmd, concise_stderr(&err))
+                }
+            })
+    };
+
+    if !has_usable_sidecar(sidecar_name) {
+        log::info!(
+            "Bundled sidecar is empty/missing; using system {}",
+            fallback_cmd
+        );
+        return run_system().await;
+    }
+
     let sidecar_cmd = app.shell().sidecar(sidecar_name).map(|cmd| cmd.args(args));
     match run_command_streaming_once(app, sidecar_cmd, sidecar_name, task_id, progress_event).await
     {
@@ -871,8 +1349,7 @@ async fn run_sidecar_streaming(
                 sidecar_err,
                 fallback_cmd
             );
-            let fallback = Ok(app.shell().command(fallback_cmd).args(args));
-            run_command_streaming_once(app, fallback, fallback_cmd, task_id, progress_event).await
+            run_system().await
         }
     }
 }
@@ -881,11 +1358,27 @@ async fn run_sidecar_streaming(
 pub async fn ytdlp_extract_info(
     app: tauri::AppHandle,
     video_url: String,
+    cookies: Option<String>,
+    user_agent: Option<String>,
+    referrer: Option<String>,
 ) -> Result<String, String> {
     let parsed = validate_public_http_url_with_dns(&video_url).await?;
-    let args = build_ytdlp_extract_args(parsed.as_str());
-    let output = run_ytdlp_with_fallback(&app, &args, None).await?;
-    Ok(output.stdout)
+    let cookie_file = match cookies.as_deref() {
+        Some(raw) => match format_netscape_cookies(raw, &parsed)? {
+            Some(jar) => Some(TempCookieFile::create_for_app(&app, jar.as_bytes())?),
+            None => None,
+        },
+        None => None,
+    };
+    let options = YtdlpExtractOptions {
+        cookies_path: cookie_file.as_ref().map(TempCookieFile::path),
+        user_agent: user_agent.as_deref(),
+        referrer: referrer.as_deref(),
+    };
+    let args = build_ytdlp_extract_args_with_options(parsed.as_str(), has_node_on_path(), &options);
+    let output = run_ytdlp_with_fallback(&app, &args, None).await;
+    drop(cookie_file);
+    Ok(output?.stdout)
 }
 
 #[tauri::command]
@@ -1191,7 +1684,10 @@ mod tests {
             stderr: String::new(),
         });
         assert!(!should_fallback_to_system_ytdlp(&sidecar_ok));
-        assert_eq!(select_ytdlp_outcome(sidecar_ok.clone(), None), sidecar_ok);
+        assert_eq!(
+            select_ytdlp_outcome(Some(sidecar_ok.clone()), None),
+            sidecar_ok
+        );
 
         // Non-zero sidecar exit does NOT trigger fallback (avoids masking HTTP 404 / video unavailable)
         let sidecar_nonzero = Ok(SidecarExecOutput {
@@ -1206,7 +1702,7 @@ mod tests {
             stderr: String::new(),
         });
         assert_eq!(
-            select_ytdlp_outcome(sidecar_nonzero.clone(), Some(sys_ok.clone())),
+            select_ytdlp_outcome(Some(sidecar_nonzero.clone()), Some(sys_ok.clone())),
             sys_ok
         );
 
@@ -1215,7 +1711,7 @@ mod tests {
             Err("sidecar missing".to_string());
         assert!(should_fallback_to_system_ytdlp(&sidecar_spawn_err));
         assert_eq!(
-            select_ytdlp_outcome(sidecar_spawn_err.clone(), Some(sys_ok.clone())),
+            select_ytdlp_outcome(Some(sidecar_spawn_err.clone()), Some(sys_ok.clone())),
             sys_ok
         );
 
@@ -1226,12 +1722,12 @@ mod tests {
             stderr: "ERROR: Video unavailable".to_string(),
         });
         let err_both_nonzero =
-            select_ytdlp_outcome(sidecar_nonzero.clone(), Some(sys_nonzero)).unwrap_err();
+            select_ytdlp_outcome(Some(sidecar_nonzero.clone()), Some(sys_nonzero)).unwrap_err();
         assert!(err_both_nonzero.contains("Video unavailable"));
         assert!(err_both_nonzero.contains("Signature extraction failed"));
 
         let err_sys_missing = select_ytdlp_outcome(
-            sidecar_nonzero,
+            Some(sidecar_nonzero),
             Some(Err("Failed to spawn yt-dlp: NotFound".to_string())),
         )
         .unwrap_err();
@@ -1256,5 +1752,284 @@ mod tests {
         assert!(dl_with_node
             .windows(2)
             .any(|w| w == ["--js-runtimes", "node"]));
+    }
+
+    #[test]
+    fn test_is_usable_sidecar_binary_rejects_empty_stub_and_missing() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("pdm_test_sidecar_usable_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp_dir);
+        fs::create_dir_all(&temp_dir).unwrap();
+
+        let missing = temp_dir.join("missing-bin");
+        assert!(!is_usable_sidecar_binary(&missing));
+
+        let empty_stub = temp_dir.join("empty-stub");
+        fs::write(&empty_stub, b"").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&empty_stub, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        assert!(!is_usable_sidecar_binary(&empty_stub));
+
+        let real_bin = temp_dir.join("real-bin");
+        fs::write(&real_bin, b"#!/bin/sh\necho ok\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&real_bin, fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(!is_usable_sidecar_binary(&real_bin));
+            fs::set_permissions(&real_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        assert!(is_usable_sidecar_binary(&real_bin));
+
+        let _ = fs::remove_dir_all(temp_dir);
+    }
+
+    #[test]
+    fn test_format_system_only_ytdlp_error_is_clean() {
+        let err_missing = select_ytdlp_outcome(
+            None,
+            Some(Err(
+                "Failed to spawn yt-dlp: No such file or directory (os error 2)".to_string(),
+            )),
+        )
+        .unwrap_err();
+        assert_eq!(
+            err_missing,
+            "yt-dlp is not installed on this system. Install yt-dlp (and nodejs/deno for YouTube) to download streaming media."
+        );
+        assert!(!err_missing.to_ascii_lowercase().contains("sidecar"));
+
+        let err_nonzero = select_ytdlp_outcome(
+            None,
+            Some(Ok(SidecarExecOutput {
+                code: 1,
+                stdout: String::new(),
+                stderr: "ERROR: [youtube] No supported JavaScript runtime could be found"
+                    .to_string(),
+            })),
+        )
+        .unwrap_err();
+        assert!(err_nonzero.starts_with("yt-dlp failed (code 1): "));
+        assert!(!err_nonzero.to_ascii_lowercase().contains("sidecar"));
+        assert!(err_nonzero.contains("nodejs or deno"));
+
+        let huge_stderr = "E".repeat(1200);
+        let err_huge = select_ytdlp_outcome(
+            None,
+            Some(Ok(SidecarExecOutput {
+                code: 2,
+                stdout: String::new(),
+                stderr: huge_stderr,
+            })),
+        )
+        .unwrap_err();
+        assert!(err_huge.starts_with("yt-dlp failed (code 2): "));
+        assert!(err_huge.ends_with("..."));
+        assert!(err_huge.len() < 600);
+    }
+
+    #[test]
+    fn test_cookie_domain_for_host_scoping() {
+        assert_eq!(
+            cookie_domain_for_host("www.facebook.com").unwrap(),
+            (".facebook.com".to_string(), true)
+        );
+        assert_eq!(
+            cookie_domain_for_host("x.com").unwrap(),
+            (".x.com".to_string(), true)
+        );
+        assert_eq!(
+            cookie_domain_for_host("mobile.twitter.com").unwrap(),
+            (".twitter.com".to_string(), true)
+        );
+        assert_eq!(
+            cookie_domain_for_host("www.instagram.com").unwrap(),
+            (".instagram.com".to_string(), true)
+        );
+        assert_eq!(
+            cookie_domain_for_host("www.youtube.com").unwrap(),
+            (".youtube.com".to_string(), true)
+        );
+        assert_eq!(
+            cookie_domain_for_host("old.reddit.com").unwrap(),
+            (".reddit.com".to_string(), true)
+        );
+        assert_eq!(
+            cookie_domain_for_host("www.tiktok.com").unwrap(),
+            (".tiktok.com".to_string(), true)
+        );
+        assert_eq!(
+            cookie_domain_for_host("player.vimeo.com").unwrap(),
+            (".vimeo.com".to_string(), true)
+        );
+        assert_eq!(
+            cookie_domain_for_host("www.twitch.tv").unwrap(),
+            (".twitch.tv".to_string(), true)
+        );
+        assert_eq!(
+            cookie_domain_for_host("www.dailymotion.com").unwrap(),
+            (".dailymotion.com".to_string(), true)
+        );
+        // Unlisted domains and multi-tenant suffixes MUST stay host-only
+        assert_eq!(
+            cookie_domain_for_host("alice.github.io").unwrap(),
+            ("alice.github.io".to_string(), false)
+        );
+        assert_eq!(
+            cookie_domain_for_host("shop.com.bd").unwrap(),
+            ("shop.com.bd".to_string(), false)
+        );
+        assert_eq!(
+            cookie_domain_for_host("bucket.s3.amazonaws.com").unwrap(),
+            ("bucket.s3.amazonaws.com".to_string(), false)
+        );
+        assert_eq!(
+            cookie_domain_for_host("www.bbc.co.uk").unwrap(),
+            ("www.bbc.co.uk".to_string(), false)
+        );
+        assert_eq!(
+            cookie_domain_for_host("evil-x.com").unwrap(),
+            ("evil-x.com".to_string(), false)
+        );
+        assert_eq!(
+            cookie_domain_for_host("127.0.0.1").unwrap(),
+            ("127.0.0.1".to_string(), false)
+        );
+        assert_eq!(
+            cookie_domain_for_host("[::1]").unwrap(),
+            ("::1".to_string(), false)
+        );
+        assert!(cookie_domain_for_host("localhost").is_err());
+        assert!(cookie_domain_for_host("sub.localhost").is_err());
+        assert!(cookie_domain_for_host("printer.local").is_err());
+        assert!(cookie_domain_for_host("intranet").is_err());
+        assert!(cookie_domain_for_host("").is_err());
+    }
+
+    #[test]
+    fn test_format_netscape_cookies_sanitizes_and_bounds() {
+        let https_url = reqwest::Url::parse("https://mobile.x.com/user/status/123").unwrap();
+        let jar = format_netscape_cookies(
+            "auth_token=abc123; __Host-csrf=tok99; ct0=xyz=456==; bad\nline=1; tab\tval=2; cr\r=3; nul\0=4; =empty; noeq; ok=final",
+            &https_url,
+        )
+        .unwrap()
+        .expect("cookie jar");
+        let lines: Vec<&str> = jar.lines().collect();
+        assert_eq!(lines[0], "# Netscape HTTP Cookie File");
+        assert_eq!(lines[1], ".x.com\tTRUE\t/\tTRUE\t0\tauth_token\tabc123");
+        assert_eq!(
+            lines[2],
+            "mobile.x.com\tFALSE\t/\tTRUE\t0\t__Host-csrf\ttok99"
+        );
+        assert_eq!(lines[3], ".x.com\tTRUE\t/\tTRUE\t0\tct0\txyz=456==");
+        assert_eq!(lines[4], ".x.com\tTRUE\t/\tTRUE\t0\tok\tfinal");
+        assert_eq!(lines.len(), 5);
+
+        let gh_url = reqwest::Url::parse("https://alice.github.io/video").unwrap();
+        let gh_jar = format_netscape_cookies("sid=gh", &gh_url)
+            .unwrap()
+            .expect("gh cookie jar");
+        assert_eq!(
+            gh_jar,
+            "# Netscape HTTP Cookie File\nalice.github.io\tFALSE\t/\tTRUE\t0\tsid\tgh\n"
+        );
+
+        let ip_http_url = reqwest::Url::parse("http://127.0.0.1:8080/video").unwrap();
+        let ip_jar = format_netscape_cookies("sid=hello", &ip_http_url)
+            .unwrap()
+            .expect("ip cookie jar");
+        assert_eq!(
+            ip_jar,
+            "# Netscape HTTP Cookie File\n127.0.0.1\tFALSE\t/\tFALSE\t0\tsid\thello\n"
+        );
+
+        assert_eq!(
+            format_netscape_cookies("   ; =noval ; bad\tpair=1", &https_url).unwrap(),
+            None
+        );
+
+        let oversized = format!("tok={}", "a".repeat(MAX_COOKIE_HEADER_BYTES));
+        assert!(format_netscape_cookies(&oversized, &https_url).is_err());
+    }
+
+    #[test]
+    fn test_build_ytdlp_extract_args_with_options_and_crlf_stripping() {
+        let cookie_path = Path::new("/tmp/pdm-ytdlp-cookies-test.txt");
+        let opts = YtdlpExtractOptions {
+            cookies_path: Some(cookie_path),
+            user_agent: Some("MyBrowser/1.0\r\nX-Injected: bad\0"),
+            referrer: Some("https://x.com/user/status/1\r\nEvil: 1"),
+        };
+        let args =
+            build_ytdlp_extract_args_with_options("https://x.com/user/status/1", false, &opts);
+        let dash_dash = args.iter().position(|a| a == "--").unwrap();
+        let cookies_pos = args.iter().position(|a| a == "--cookies").unwrap();
+        let ua_pos = args.iter().position(|a| a == "--user-agent").unwrap();
+        let ref_pos = args.iter().position(|a| a == "--referer").unwrap();
+
+        assert!(cookies_pos < dash_dash);
+        assert!(ua_pos < dash_dash);
+        assert!(ref_pos < dash_dash);
+        assert_eq!(args[cookies_pos + 1], path_for_cli(cookie_path));
+        assert_eq!(args[ua_pos + 1], "MyBrowser/1.0X-Injected: bad");
+        assert_eq!(args[ref_pos + 1], "https://x.com/user/status/1Evil: 1");
+
+        // Ensure raw Cookie header is never placed on argv
+        assert!(!args
+            .iter()
+            .any(|a| a.to_ascii_lowercase().contains("cookie:")));
+
+        // Default helper still appends `-- <url>` without auth flags
+        let default_args = build_ytdlp_extract_args("https://x.com/user/status/1");
+        assert!(
+            default_args.ends_with(&["--".to_string(), "https://x.com/user/status/1".to_string(),])
+        );
+        assert!(!default_args.iter().any(|a| a == "--cookies"));
+
+        // Leading-dash header values are omitted to prevent flag injection
+        let bad_opts = YtdlpExtractOptions {
+            cookies_path: None,
+            user_agent: Some("--exec=bad"),
+            referrer: Some("-flag"),
+        };
+        let plain =
+            build_ytdlp_extract_args_with_options("https://x.com/user/status/1", false, &bad_opts);
+        assert!(!plain.iter().any(|a| a == "--cookies"));
+        assert!(!plain.iter().any(|a| a == "--user-agent"));
+        assert!(!plain.iter().any(|a| a == "--referer"));
+        assert_eq!(
+            sanitize_extract_header_value(Some(&"u".repeat(2048)))
+                .unwrap()
+                .len(),
+            MAX_EXTRACT_HEADER_VALUE_BYTES
+        );
+        // All ASCII control chars are stripped and whitespace is collapsed
+        assert_eq!(
+            sanitize_extract_header_value(Some("  Agent/1.0\x1b[31m\x07\x7f   Extra\tTab  ")),
+            Some("Agent/1.0[31m ExtraTab".to_string())
+        );
+    }
+
+    #[test]
+    fn test_temp_cookie_file_permissions_and_drop_cleanup() {
+        let guard = TempCookieFile::create(b"# Netscape HTTP Cookie File\n").unwrap();
+        let path = guard.path().to_path_buf();
+        assert!(path.exists());
+        assert!(path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with("pdm-ytdlp-cookies-") && n.ends_with(".txt")));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        drop(guard);
+        assert!(!path.exists());
     }
 }

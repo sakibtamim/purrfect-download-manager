@@ -19,6 +19,7 @@ depends=(
   'hicolor-icon-theme'
 )
 optdepends=(
+  'nodejs: JavaScript runtime for yt-dlp YouTube extraction'
   'python-curl_cffi: browser impersonation for yt-dlp stream downloads'
   'atomicparsley: embed metadata and thumbnails into audio files'
 )

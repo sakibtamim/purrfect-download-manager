@@ -19,10 +19,11 @@ export interface PublicUrlResponse {
   finalUrl: string;
 }
 
-export interface BridgeConfig {
-  token: string;
-  allowedExtensionIds: string[];
-  portRange: [number, number];
+export interface NativeMessagingStatus {
+  registered: boolean;
+  hostName: string;
+  manifestPaths: string[];
+  extraOrigins: string[];
 }
 
 /**
@@ -154,21 +155,21 @@ export async function fetchPublicUrl(request: PublicUrlRequest): Promise<PublicU
   };
 }
 
-export async function getBridgeConfig(): Promise<BridgeConfig | null> {
+export async function openProgressWindow(gid: string): Promise<void> {
+  if (!isTauri()) return;
+  const trimmed = gid.trim();
+  if (!trimmed) return;
+  await invoke<void>('open_progress_window', { gid: trimmed });
+}
+
+export async function getNativeMessagingStatus(): Promise<NativeMessagingStatus | null> {
   if (!isTauri()) return null;
-  return invoke<BridgeConfig>('get_bridge_config');
+  return invoke<NativeMessagingStatus>('get_native_messaging_status');
 }
 
-export async function regenerateBridgeToken(): Promise<string> {
+export async function registerNativeMessagingOrigins(origins: string[]): Promise<string[]> {
   if (!isTauri()) {
-    throw new Error('Bridge token regeneration requires the Tauri desktop runtime.');
+    throw new Error('Native messaging registration requires the Tauri desktop runtime.');
   }
-  return invoke<string>('regenerate_bridge_token');
-}
-
-export async function setAllowedExtensionIds(ids: string[]): Promise<string[]> {
-  if (!isTauri()) {
-    throw new Error('Extension ID allowlist management requires the Tauri desktop runtime.');
-  }
-  return invoke<string[]>('set_allowed_extension_ids', { ids });
+  return invoke<string[]>('register_native_messaging_origins', { origins });
 }

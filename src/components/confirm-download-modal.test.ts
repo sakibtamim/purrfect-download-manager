@@ -9,7 +9,6 @@ const mockStoreState = vi.hoisted(() => ({
   clearStagedDownload: vi.fn(),
   addDownload: vi.fn(),
   defaultDownloadDir: '/downloads',
-  safeBrowsingApiKey: '',
   getUniqueFilename: vi.fn(async (n: string) => n),
 }));
 
@@ -43,6 +42,8 @@ import {
   computeFormatTotalBytes,
   reconcileSelectedAudioUrls,
   isConfirmSubmitDisabled,
+  getInitialFilename,
+  syncFilenameExtension,
 } from './confirm-download-modal';
 
 describe('formatResolutionLabel', () => {
@@ -404,27 +405,26 @@ describe('multi-audio selection helpers', () => {
 describe('ConfirmDownloadModal submission guard & format_id selection', () => {
   beforeEach(() => {
     mockStoreState.stagedDownload = null;
-    mockStoreState.safeBrowsingApiKey = '';
     mockStoreState.defaultDownloadDir = '/downloads';
   });
 
-  it('blocks submission while securityStatus is scanning, unsafe, or isSubmitting is true', () => {
-    expect(isConfirmSubmitDisabled('scanning', false)).toBe(true);
-    expect(isConfirmSubmitDisabled('unsafe', false)).toBe(true);
-    expect(isConfirmSubmitDisabled('safe', true)).toBe(true);
-    expect(isConfirmSubmitDisabled('no-key', true)).toBe(true);
-    expect(isConfirmSubmitDisabled('safe', false)).toBe(false);
-    expect(isConfirmSubmitDisabled('no-key', false)).toBe(false);
-    expect(isConfirmSubmitDisabled('error', false)).toBe(false);
+  it('blocks submission only while isSubmitting is true', () => {
+    expect(isConfirmSubmitDisabled(true)).toBe(true);
+    expect(isConfirmSubmitDisabled(false)).toBe(false);
   });
 
-  it('disables Start Download while Safe Browsing is scanning and differentiates formats sharing identical URL by format_id', () => {
+  it('renders streamlined modal with read-only checksum badge and differentiates formats sharing identical URL by format_id', () => {
     const sharedUrl = 'https://cdn.example.com/shared-video.mp4';
-    mockStoreState.safeBrowsingApiKey = 'test-key-123';
     mockStoreState.stagedDownload = {
       url: sharedUrl,
+      sourceUrl: 'https://www.youtube.com/watch?v=abc',
       headers: [],
       filename: 'video.mp4',
+      checksum: {
+        algorithm: 'sha256',
+        digest: 'a'.repeat(64),
+        source: 'labeled',
+      },
       mediaFormats: [
         {
           format_id: 'fmt-1080-mp4',
@@ -444,9 +444,47 @@ describe('ConfirmDownloadModal submission guard & format_id selection', () => {
     };
 
     const html = renderToStaticMarkup(React.createElement(ConfirmDownloadModal));
-    expect(html).toContain('Scanning...');
-    expect(html).toMatch(/<button[^>]*disabled[^>]*>Start Download<\/button>/);
+    expect(html).not.toContain('Scanning...');
+    expect(html).not.toContain('Source Page');
+    expect(html).toContain('SHA256 detected');
     expect(html).toContain('value="fmt-1080-mp4"');
     expect(html).toContain('value="fmt-720-mkv"');
+  });
+
+  it('syncs initial filename extension and format switches with the selected media container', () => {
+    const stagedWebmNameMp4Top: StagedDownload = {
+      url: 'https://cdn.example.com/video.mp4',
+      headers: [],
+      filename: 'Sample.2026.Video.webm',
+      mediaFormats: [
+        {
+          format_id: '137',
+          ext: 'mp4',
+          resolution: '1920x1080',
+          fileSize: 410.7 * 1024 * 1024,
+          url: 'https://cdn.example.com/video-1080.mp4',
+        },
+        {
+          format_id: '248',
+          ext: 'webm',
+          resolution: '1920x1080',
+          fileSize: 280 * 1024 * 1024,
+          url: 'https://cdn.example.com/video-1080.webm',
+        },
+      ],
+    };
+
+    expect(getInitialFilename(stagedWebmNameMp4Top)).toBe('Sample.2026.Video.mp4');
+    expect(syncFilenameExtension('Sample.2026.Video.mp4', 'webm', 'mp4')).toBe('Sample.2026.Video.webm');
+    expect(syncFilenameExtension('Sample.2026.Video.webm', 'mkv', 'webm')).toBe('Sample.2026.Video.mkv');
+    expect(syncFilenameExtension('My.Awesome.Video', 'mp4')).toBe('My.Awesome.Video.mp4');
+    expect(syncFilenameExtension('dir/sub\\video.mp4\x00\x1f', 'webm', 'mp4')).toBe('dirsubvideo.webm');
+    expect(syncFilenameExtension('video.mp4', '../evil')).toBe('video.mp4');
+    expect(syncFilenameExtension('video.mp4', 'toolongextension')).toBe('video.mp4');
+
+    mockStoreState.stagedDownload = stagedWebmNameMp4Top;
+    const html = renderToStaticMarkup(React.createElement(ConfirmDownloadModal));
+    expect(html).toContain('value="Sample.2026.Video.mp4"');
+    expect(html).not.toContain('value="Sample.2026.Video.webm"');
   });
 });

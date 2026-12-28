@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useEffect, useRef } from "react";
+import { useState, useEffect } from "react";
 import { useDownloadStore } from "@/store/downloadStore";
 import { useThemeStore } from "@/store/themeStore";
 import { open } from "@tauri-apps/plugin-dialog";
@@ -10,10 +10,10 @@ import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
 import { Label } from "@/components/ui/label";
 import { DriveQuickPicker } from "@/components/drive-quick-picker";
+import { ExtensionBridgeCard } from "@/components/settings/extension-bridge-card";
 import {
   FolderOpen,
   HardDrive,
-  Activity,
   Cat,
   Globe,
   Moon,
@@ -21,41 +21,12 @@ import {
   Monitor,
   Palette,
   AppWindow,
-  ShieldCheck,
-  CheckCircle2,
   AlertCircle,
-  Copy,
-  Eye,
-  EyeOff,
-  RefreshCw,
-  KeyRound,
 } from "lucide-react";
 import { loadSystemDrives } from "@/lib/drivePicker";
-import { copyTextToClipboard } from "@/lib/downloadUiHelpers";
-import {
-  getBridgeConfig,
-  isTauri,
-  regenerateBridgeToken,
-  setAllowedExtensionIds,
-  type BridgeConfig,
-} from "@/lib/platform";
-import { validateSafeBrowsingApiKey } from "@/lib/safeBrowsing";
 import { cn, type SystemDrive } from "@/lib/utils";
 
 type ThemeMode = "dark" | "light" | "system";
-
-function parseExtensionIdInput(raw: string): string[] {
-  const seen = new Set<string>();
-  const out: string[] = [];
-  for (const part of raw.split(/[\s,]+/)) {
-    const id = part.trim();
-    if (id && !seen.has(id)) {
-      seen.add(id);
-      out.push(id);
-    }
-  }
-  return out;
-}
 
 export default function SettingsPage() {
   const {
@@ -71,8 +42,6 @@ export default function SettingsPage() {
     setAutoStart,
     isPlayfulMode,
     togglePlayfulMode,
-    safeBrowsingApiKey,
-    setSafeBrowsingApiKey,
     closeToTray,
     setCloseToTray,
     minimizeToTray,
@@ -81,129 +50,31 @@ export default function SettingsPage() {
     setStartMinimized,
     showTaskbarProgress,
     setShowTaskbarProgress,
+    autoOpenProgressWindow,
+    setAutoOpenProgressWindow,
   } = useDownloadStore();
 
   const { theme, setTheme } = useThemeStore();
 
-  const [draftApiKey, setDraftApiKey] = useState<string | null>(null);
-  const tempApiKey = draftApiKey ?? (safeBrowsingApiKey || "");
-  const [apiKeyStatus, setApiKeyStatus] = useState<"idle" | "validating" | "success" | "error">("idle");
-  const [apiErrorMessage, setApiErrorMessage] = useState("");
   const [settingsError, setSettingsError] = useState("");
   const [browserTab, setBrowserTab] = useState<"firefox" | "chromium">("firefox");
   const [drives, setDrives] = useState<SystemDrive[]>([]);
 
-  // Browser Extension Bridge state
-  const [bridgeConfig, setBridgeConfig] = useState<BridgeConfig | null>(null);
-  const [revealToken, setRevealToken] = useState(false);
-  const [tokenCopied, setTokenCopied] = useState(false);
-  const [isRegeneratingToken, setIsRegeneratingToken] = useState(false);
-  const [extensionIdsInput, setExtensionIdsInput] = useState("");
-  const [bridgeStatus, setBridgeStatus] = useState<"idle" | "saving" | "saved" | "error">("idle");
-  const [bridgeMessage, setBridgeMessage] = useState("");
-
-  const apiSuccessTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const tokenCopyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const bridgeStatusTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-
-  useEffect(() => {
-    return () => {
-      if (apiSuccessTimerRef.current) clearTimeout(apiSuccessTimerRef.current);
-      if (tokenCopyTimerRef.current) clearTimeout(tokenCopyTimerRef.current);
-      if (bridgeStatusTimerRef.current) clearTimeout(bridgeStatusTimerRef.current);
-    };
-  }, []);
-
   useEffect(() => {
     let active = true;
-    loadSystemDrives().then((result) => {
-      if (active && result.length > 0) {
-        setDrives(result);
-      }
-    }).catch((err) => {
-      console.warn("Failed to load drives:", err);
-    });
-
-    if (isTauri()) {
-      getBridgeConfig()
-        .then((cfg) => {
-          if (active && cfg) {
-            setBridgeConfig(cfg);
-            setExtensionIdsInput(cfg.allowedExtensionIds.join("\n"));
-          }
-        })
-        .catch((err) => {
-          if (active) {
-            setBridgeStatus("error");
-            setBridgeMessage(err instanceof Error ? err.message : "Failed to load bridge configuration.");
-          }
-        });
-    }
-
+    loadSystemDrives()
+      .then((result) => {
+        if (active && result.length > 0) {
+          setDrives(result);
+        }
+      })
+      .catch((err) => {
+        console.warn("Failed to load drives:", err);
+      });
     return () => {
       active = false;
     };
   }, []);
-
-  const handleCopyBridgeToken = async () => {
-    if (!bridgeConfig?.token) return;
-    const ok = await copyTextToClipboard(bridgeConfig.token);
-    if (!ok) {
-      setBridgeStatus("error");
-      setBridgeMessage("Unable to copy pairing token to clipboard.");
-      return;
-    }
-    setTokenCopied(true);
-    if (tokenCopyTimerRef.current) clearTimeout(tokenCopyTimerRef.current);
-    tokenCopyTimerRef.current = setTimeout(() => setTokenCopied(false), 2000);
-  };
-
-  const handleRegenerateBridgeToken = async () => {
-    if (isRegeneratingToken) return;
-    setIsRegeneratingToken(true);
-    setBridgeStatus("idle");
-    setBridgeMessage("");
-    try {
-      const nextToken = await regenerateBridgeToken();
-      setBridgeConfig((prev) =>
-        prev ? { ...prev, token: nextToken } : { token: nextToken, allowedExtensionIds: [], portRange: [0, 0] }
-      );
-      setRevealToken(true);
-      setBridgeStatus("saved");
-      setBridgeMessage("Pairing token regenerated. Update your browser extension with the new token.");
-      if (bridgeStatusTimerRef.current) clearTimeout(bridgeStatusTimerRef.current);
-      bridgeStatusTimerRef.current = setTimeout(() => setBridgeStatus("idle"), 4000);
-    } catch (err) {
-      setBridgeStatus("error");
-      setBridgeMessage(err instanceof Error ? err.message : "Failed to regenerate pairing token.");
-    } finally {
-      setIsRegeneratingToken(false);
-    }
-  };
-
-  const handleSaveExtensionIds = async () => {
-    const parsedIds = parseExtensionIdInput(extensionIdsInput);
-    setBridgeStatus("saving");
-    setBridgeMessage("");
-    try {
-      const savedIds = await setAllowedExtensionIds(parsedIds);
-      setBridgeConfig((prev) =>
-        prev ? { ...prev, allowedExtensionIds: savedIds } : { token: "", allowedExtensionIds: savedIds, portRange: [0, 0] }
-      );
-      setExtensionIdsInput(savedIds.join("\n"));
-      setBridgeStatus("saved");
-      setBridgeMessage(
-        savedIds.length > 0
-          ? `Saved ${savedIds.length} allowed extension ID(s).`
-          : "Cleared allowed extension ID list."
-      );
-      if (bridgeStatusTimerRef.current) clearTimeout(bridgeStatusTimerRef.current);
-      bridgeStatusTimerRef.current = setTimeout(() => setBridgeStatus("idle"), 3000);
-    } catch (err) {
-      setBridgeStatus("error");
-      setBridgeMessage(err instanceof Error ? err.message : "Failed to update allowed extension IDs.");
-    }
-  };
 
   const handleUpdateDir = async (dir: string) => {
     setSettingsError("");
@@ -229,38 +100,6 @@ export default function SettingsPage() {
       await setSplitConnections(value);
     } catch (err) {
       setSettingsError(err instanceof Error ? err.message : "Failed to update split connections.");
-    }
-  };
-
-  const handleValidateApiKey = async () => {
-    const trimmed = tempApiKey.trim();
-    if (!trimmed) {
-      try {
-        await setSafeBrowsingApiKey("");
-        setDraftApiKey(null);
-        setApiKeyStatus("success");
-        if (apiSuccessTimerRef.current) clearTimeout(apiSuccessTimerRef.current);
-        apiSuccessTimerRef.current = setTimeout(() => setApiKeyStatus("idle"), 3000);
-      } catch (e: unknown) {
-        setApiKeyStatus("error");
-        setApiErrorMessage(e instanceof Error ? e.message : "Failed to clear API Key");
-      }
-      return;
-    }
-
-    setApiKeyStatus("validating");
-    setApiErrorMessage("");
-
-    try {
-      await validateSafeBrowsingApiKey(trimmed);
-      await setSafeBrowsingApiKey(trimmed);
-      setDraftApiKey(null);
-      setApiKeyStatus("success");
-      if (apiSuccessTimerRef.current) clearTimeout(apiSuccessTimerRef.current);
-      apiSuccessTimerRef.current = setTimeout(() => setApiKeyStatus("idle"), 3000);
-    } catch (e: unknown) {
-      setApiKeyStatus("error");
-      setApiErrorMessage(e instanceof Error ? e.message : "Invalid API Key");
     }
   };
 
@@ -500,6 +339,23 @@ export default function SettingsPage() {
           <div className="divide-y divide-border/50 text-xs">
             <div className="flex items-center justify-between py-2">
               <div className="space-y-0.5">
+                <Label htmlFor="auto-open-progress" className="text-xs font-medium text-foreground cursor-pointer">
+                  Auto-open Progress Window
+                </Label>
+                <p className="text-[11px] text-muted-foreground">
+                  Show compact progress window on download start (keep main window in background).
+                </p>
+              </div>
+              <Switch
+                id="auto-open-progress"
+                checked={autoOpenProgressWindow}
+                onCheckedChange={(checked) => void setAutoOpenProgressWindow(checked)}
+                aria-label="Toggle auto-open progress window"
+              />
+            </div>
+
+            <div className="flex items-center justify-between py-2">
+              <div className="space-y-0.5">
                 <Label htmlFor="close-to-tray" className="text-xs font-medium text-foreground cursor-pointer">Close to System Tray</Label>
                 <p className="text-[11px] text-muted-foreground">Keep app running in system tray when close button (✕) is clicked.</p>
               </div>
@@ -612,183 +468,8 @@ export default function SettingsPage() {
           </div>
         </section>
 
-        {/* Section 4b: Browser Extension Bridge Pairing */}
-        <section className="bg-card/70 border border-border rounded-xl p-3.5 space-y-3">
-          <div className="flex items-center justify-between gap-2">
-            <div className="flex items-center gap-2 text-indigo-500 dark:text-indigo-400">
-              <KeyRound className="h-4 w-4" />
-              <h2 className="text-xs font-semibold uppercase tracking-wider text-foreground">
-                Browser Extension Bridge
-              </h2>
-            </div>
-            {bridgeConfig?.portRange && bridgeConfig.portRange[0] > 0 && (
-              <span className="text-[10px] font-mono text-muted-foreground">
-                Ports {bridgeConfig.portRange[0]}–{bridgeConfig.portRange[1]}
-              </span>
-            )}
-          </div>
-
-          <div className="space-y-2.5">
-            <div className="space-y-1">
-              <Label htmlFor="bridge-pairing-token" className="text-xs font-medium text-foreground">
-                Pairing Token
-              </Label>
-              <p className="text-[11px] text-muted-foreground">
-                Paste this token into your browser extension options to authenticate local bridge requests.
-              </p>
-              <div className="flex gap-2">
-                <Input
-                  id="bridge-pairing-token"
-                  type={revealToken ? "text" : "password"}
-                  readOnly
-                  value={bridgeConfig?.token || ""}
-                  placeholder={isTauri() ? "Loading token..." : "Available in desktop app"}
-                  className="bg-background border-border text-foreground text-xs h-8 font-mono"
-                />
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  onClick={() => setRevealToken((v) => !v)}
-                  disabled={!bridgeConfig?.token}
-                  aria-label={revealToken ? "Hide pairing token" : "Reveal pairing token"}
-                  className="h-8 shrink-0 text-xs gap-1"
-                >
-                  {revealToken ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
-                  {revealToken ? "Hide" : "Reveal"}
-                </Button>
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  onClick={() => void handleCopyBridgeToken()}
-                  disabled={!bridgeConfig?.token}
-                  className="h-8 shrink-0 text-xs gap-1"
-                >
-                  <Copy className="w-3.5 h-3.5" />
-                  {tokenCopied ? "Copied" : "Copy"}
-                </Button>
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  onClick={() => void handleRegenerateBridgeToken()}
-                  disabled={!isTauri() || isRegeneratingToken}
-                  className="h-8 shrink-0 text-xs gap-1"
-                >
-                  <RefreshCw className={cn("w-3.5 h-3.5", isRegeneratingToken && "animate-spin")} />
-                  Regenerate
-                </Button>
-              </div>
-            </div>
-
-            <div className="pt-2 border-t border-border/50 space-y-1.5">
-              <Label htmlFor="bridge-extension-ids" className="text-xs font-medium text-foreground">
-                Allowed Extension IDs
-              </Label>
-              <p className="text-[11px] text-muted-foreground">
-                Comma- or newline-separated browser extension IDs permitted to connect to the local bridge.
-              </p>
-              <textarea
-                id="bridge-extension-ids"
-                rows={3}
-                value={extensionIdsInput}
-                onChange={(e) => {
-                  setExtensionIdsInput(e.target.value);
-                  if (bridgeStatus === "saved" || bridgeStatus === "error") {
-                    setBridgeStatus("idle");
-                  }
-                }}
-                disabled={!isTauri()}
-                placeholder="e.g. abcdefghijklmnopqrstuvwxyz123456"
-                className="w-full rounded-md bg-background border border-border px-3 py-2 text-xs font-mono text-foreground placeholder:text-muted-foreground/60 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-primary disabled:opacity-50"
-              />
-              <div className="flex items-center justify-between gap-2">
-                <div className="min-h-4">
-                  {bridgeStatus === "error" && bridgeMessage && (
-                    <p className="text-xs text-red-500 flex items-center gap-1.5">
-                      <AlertCircle className="w-3.5 h-3.5 shrink-0" />
-                      {bridgeMessage}
-                    </p>
-                  )}
-                  {bridgeStatus === "saved" && bridgeMessage && (
-                    <p className="text-xs text-emerald-600 dark:text-emerald-400 flex items-center gap-1.5">
-                      <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
-                      {bridgeMessage}
-                    </p>
-                  )}
-                </div>
-                <Button
-                  type="button"
-                  size="sm"
-                  onClick={() => void handleSaveExtensionIds()}
-                  disabled={!isTauri() || bridgeStatus === "saving"}
-                  className="h-8 text-xs shrink-0"
-                >
-                  {bridgeStatus === "saving" ? "Saving..." : "Save IDs"}
-                </Button>
-              </div>
-            </div>
-          </div>
-        </section>
-
-        {/* Section 5: Security & Antivirus */}
-        <section className="bg-card/70 border border-border rounded-xl p-3.5 space-y-3">
-          <div className="flex items-center gap-2 text-rose-500 dark:text-rose-400">
-            <ShieldCheck className="h-4 w-4" />
-            <h2 className="text-xs font-semibold uppercase tracking-wider text-foreground">
-              Security &amp; Antivirus
-            </h2>
-          </div>
-
-          <div className="space-y-2">
-            <Label htmlFor="safe-browsing-api-key" className="text-xs font-medium text-foreground">
-              Google Safe Browsing API Key
-            </Label>
-            <p className="text-[11px] text-muted-foreground">
-              Scans URLs for malware and phishing before downloading. Leave blank to disable.
-            </p>
-            <div className="flex gap-2">
-              <Input
-                id="safe-browsing-api-key"
-                aria-label="Google Safe Browsing API Key"
-                type="password"
-                value={tempApiKey}
-                onChange={(e) => {
-                  setDraftApiKey(e.target.value);
-                  setApiKeyStatus("idle");
-                }}
-                placeholder="AIzaSyB..."
-                className="bg-background border-border text-foreground text-xs h-8 font-mono"
-              />
-              <Button
-                onClick={() => void handleValidateApiKey()}
-                disabled={apiKeyStatus === "validating"}
-                size="sm"
-                className="h-8 shrink-0 text-xs"
-              >
-                {apiKeyStatus === "validating" ? (
-                  <Activity className="w-3.5 h-3.5 animate-spin mr-1.5" />
-                ) : null}
-                {apiKeyStatus === "validating" ? "Validating..." : "Save & Validate"}
-              </Button>
-            </div>
-
-            {apiKeyStatus === "error" && (
-              <p className="text-xs text-red-500 flex items-center gap-1.5 mt-1">
-                <AlertCircle className="w-3.5 h-3.5 shrink-0" />
-                {apiErrorMessage}
-              </p>
-            )}
-
-            {apiKeyStatus === "success" && (
-              <p className="text-xs text-emerald-600 dark:text-emerald-400 flex items-center gap-1.5 mt-1">
-                <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
-                {tempApiKey.trim() ? "API Key successfully validated and saved!" : "Security scanning disabled."}
-              </p>
-            )}
-          </div>
-        </section>
+        {/* Section 4b: Native Messaging & Legacy Bridge */}
+        <ExtensionBridgeCard />
       </div>
     </div>
   );

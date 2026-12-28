@@ -46,10 +46,31 @@ export interface PendingMux {
   progress?: number;
 }
 
+export interface CompletionOptions {
+  notifyOnComplete?: boolean;
+  openFileOnComplete?: boolean;
+  revealInFolderOnComplete?: boolean;
+}
+
+export interface BatchDownloadItem {
+  url: string;
+  filename?: string;
+  cookies?: string;
+}
+
+export interface BatchDownloadPayload {
+  urls: BatchDownloadItem[];
+  referrer?: string;
+  cookies?: string;
+  userAgent?: string;
+  pageUrl?: string;
+}
+
 export interface DownloadMetadata {
   sourceUrl?: string;
   title?: string;
   downloadUrl?: string;
+  completionOptions?: CompletionOptions;
 }
 
 export type SettingsState = SettingsSlice;
