@@ -1,5 +1,4 @@
 use std::fs;
-use std::net::{IpAddr, ToSocketAddrs};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -8,7 +7,8 @@ use tauri_plugin_http::reqwest;
 use tauri_plugin_shell::process::CommandEvent;
 use tauri_plugin_shell::ShellExt;
 
-use crate::range_proxy::{is_public_ip, RangeProxyState};
+use crate::net_security::{validate_public_url_dns, validate_public_url_syntax};
+use crate::range_proxy::RangeProxyState;
 
 const MAX_SIDECAR_OUTPUT_BYTES: usize = 512 * 1024;
 const MAX_BUFFERED_STDOUT_BYTES: usize = 16 * 1024 * 1024;
@@ -71,93 +71,6 @@ pub(crate) fn path_for_cli(path: &Path) -> String {
     {
         path.to_string_lossy().into_owned()
     }
-}
-
-pub(crate) fn validate_public_url_syntax(raw_url: &str) -> Result<reqwest::Url, String> {
-    let trimmed = raw_url.trim();
-    if trimmed.is_empty() {
-        return Err("URL must not be empty".to_string());
-    }
-    if trimmed.starts_with('-') {
-        return Err("URL must not start with '-'".to_string());
-    }
-    if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
-        return Err("URL must not contain whitespace or control characters".to_string());
-    }
-
-    let parsed = reqwest::Url::parse(trimmed).map_err(|e| format!("Invalid URL: {}", e))?;
-    match parsed.scheme() {
-        "http" | "https" => {}
-        other => {
-            return Err(format!(
-                "Disallowed URL scheme '{}' (expected http or https)",
-                other
-            ))
-        }
-    }
-
-    if !parsed.username().is_empty() || parsed.password().is_some() {
-        return Err("URL must not contain userinfo credentials".to_string());
-    }
-
-    let host_raw = parsed
-        .host_str()
-        .ok_or_else(|| "URL is missing a host".to_string())?;
-    let host = host_raw.trim_end_matches('.').to_ascii_lowercase();
-    if host.is_empty()
-        || host == "localhost"
-        || host.ends_with(".localhost")
-        || host.ends_with(".local")
-        || host.ends_with(".internal")
-    {
-        return Err(format!("Disallowed private or local host '{}'", host));
-    }
-
-    let host_unbracketed = host.trim_start_matches('[').trim_end_matches(']');
-    if let Ok(ip) = host_unbracketed.parse::<IpAddr>() {
-        if !is_public_ip(ip) {
-            return Err(format!("Disallowed non-public IP host '{}'", ip));
-        }
-    }
-
-    Ok(parsed)
-}
-
-pub(crate) fn validate_public_url_dns(parsed: &reqwest::Url) -> Result<(), String> {
-    let host_raw = parsed
-        .host_str()
-        .ok_or_else(|| "URL is missing a host".to_string())?;
-    let host = host_raw.trim_start_matches('[').trim_end_matches(']');
-    let port = parsed.port_or_known_default().unwrap_or(80);
-
-    if let Ok(ip) = host.parse::<IpAddr>() {
-        if !is_public_ip(ip) {
-            return Err(format!("Disallowed non-public IP host '{}'", ip));
-        }
-        return Ok(());
-    }
-
-    let addrs = (host, port)
-        .to_socket_addrs()
-        .map_err(|e| format!("DNS resolution failed for '{}': {}", host, e))?;
-    let mut saw_any = false;
-    for addr in addrs {
-        saw_any = true;
-        if !is_public_ip(addr.ip()) {
-            return Err(format!(
-                "Blocked non-public IP '{}' resolved for host '{}'",
-                addr.ip(),
-                host
-            ));
-        }
-    }
-    if !saw_any {
-        return Err(format!(
-            "DNS resolution for '{}' returned no addresses",
-            host
-        ));
-    }
-    Ok(())
 }
 
 pub(crate) fn is_public_http_url(raw_url: &str) -> Result<reqwest::Url, String> {
@@ -1001,7 +914,7 @@ pub async fn ytdlp_download_media_stream(
             .await
             .map_err(|e| format!("DNS validation task failed: {}", e))??;
     }
-    let allowed_roots = crate::resolve_allowed_download_roots(&app);
+    let allowed_roots = crate::fs_ops::resolve_allowed_download_roots(&app);
     let resolved_output_dir = match output_dir
         .as_deref()
         .map(str::trim)
@@ -1057,7 +970,7 @@ pub async fn ffmpeg_mux(
         return Err("At least one audio input is required for FFmpeg muxing".to_string());
     }
 
-    let allowed_roots = crate::resolve_allowed_download_roots(&app);
+    let allowed_roots = crate::fs_ops::resolve_allowed_download_roots(&app);
     let safe_v_path = validate_ffmpeg_input_file(&v_path, &allowed_roots)?;
 
     let mut validated_audios = Vec::with_capacity(audio_inputs.len());
@@ -1093,28 +1006,6 @@ pub async fn ffmpeg_mux(
 mod tests {
     use super::*;
     use std::fs;
-
-    #[test]
-    fn test_is_public_http_url_validation() {
-        assert!(is_public_http_url("https://www.youtube.com/watch?v=dQw4w9WgXcQ").is_ok());
-        assert!(is_public_http_url("http://example.com/video.mp4").is_ok());
-
-        assert!(is_public_http_url("").is_err());
-        assert!(is_public_http_url("-v").is_err());
-        assert!(is_public_http_url("https://example.com/a b").is_err());
-        assert!(is_public_http_url("https://example.com/a\nb").is_err());
-        assert!(is_public_http_url("file:///etc/passwd").is_err());
-        assert!(is_public_http_url("javascript:alert(1)").is_err());
-        assert!(is_public_http_url("http://localhost:8080/x").is_err());
-        assert!(is_public_http_url("http://127.0.0.1:6800/jsonrpc").is_err());
-        assert!(is_public_http_url("http://169.254.169.254/latest").is_err());
-        assert!(is_public_http_url("http://10.0.0.1/internal").is_err());
-        assert!(is_public_http_url("http://[::1]:8080/").is_err());
-        assert!(is_public_http_url("https://user:pass@example.com/video.mp4").is_err());
-        assert!(is_public_http_url("http://[64:ff9b::127.0.0.1]/").is_err());
-        assert!(is_public_http_url("http://[2002:7f00:0001::]/").is_err());
-        assert!(is_public_http_url("http://[2001:0000::1]/").is_err());
-    }
 
     #[test]
     fn test_sidecar_filename_escapes_percent_and_append_bounded_line() {

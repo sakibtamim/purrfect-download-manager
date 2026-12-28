@@ -2,7 +2,15 @@
 use std::collections::HashSet;
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
+use std::net::IpAddr;
+#[cfg(test)]
+use std::net::SocketAddr;
+
+#[cfg(test)]
+use crate::net_security::filter_public_socket_addrs;
+use crate::net_security::{
+    is_allowed_loopback_host, is_allowed_sec_fetch_site, is_public_ip, PublicIpOnlyResolver,
+};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -133,150 +141,6 @@ impl Drop for RangeProxyState {
         self.worker_pool.shutdown();
         self.server.unblock();
     }
-}
-
-pub(crate) fn is_public_ipv4(v4: Ipv4Addr) -> bool {
-    let octets = v4.octets();
-    let is_this_network = octets[0] == 0;
-    let is_cgnat = octets[0] == 100 && (octets[1] & 0b1100_0000) == 64;
-    let is_ietf_protocol = octets[0] == 192 && octets[1] == 0 && octets[2] == 0;
-    let is_benchmarking = octets[0] == 198 && (octets[1] == 18 || octets[1] == 19);
-    let is_reserved = octets[0] >= 240;
-
-    !(v4.is_loopback()
-        || v4.is_private()
-        || v4.is_link_local()
-        || v4.is_multicast()
-        || v4.is_broadcast()
-        || v4.is_unspecified()
-        || v4.is_documentation()
-        || is_this_network
-        || is_cgnat
-        || is_ietf_protocol
-        || is_benchmarking
-        || is_reserved)
-}
-
-pub(crate) fn is_public_ipv6(v6: Ipv6Addr) -> bool {
-    if let Some(mapped_v4) = v6.to_ipv4_mapped() {
-        return is_public_ipv4(mapped_v4);
-    }
-    let segs = v6.segments();
-    // Reject deprecated IPv4-compatible IPv6 addresses (::/96)
-    if segs[0..6] == [0, 0, 0, 0, 0, 0] {
-        return false;
-    }
-    let is_unique_local = (segs[0] & 0xfe00) == 0xfc00;
-    let is_unicast_link_local = (segs[0] & 0xffc0) == 0xfe80;
-    let is_site_local = (segs[0] & 0xffc0) == 0xfec0;
-    let is_documentation = segs[0] == 0x2001 && segs[1] == 0x0db8;
-    let is_teredo = segs[0] == 0x2001 && segs[1] == 0x0000;
-    let is_benchmarking = segs[0] == 0x2001 && segs[1] == 0x0002 && segs[2] == 0;
-    let is_orchid = segs[0] == 0x2001 && (segs[1] & 0xfff0) == 0x0010;
-    let is_orchid_v2 = segs[0] == 0x2001 && (segs[1] & 0xfff0) == 0x0020;
-    let is_6to4 = segs[0] == 0x2002;
-    let is_discard = segs[0] == 0x0100 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0;
-    let is_nat64_well_known = segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2..6] == [0, 0, 0, 0];
-    let is_nat64_local = segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2] == 0x0001;
-
-    !(v6.is_loopback()
-        || v6.is_unspecified()
-        || v6.is_multicast()
-        || is_unique_local
-        || is_unicast_link_local
-        || is_site_local
-        || is_documentation
-        || is_teredo
-        || is_benchmarking
-        || is_orchid
-        || is_orchid_v2
-        || is_6to4
-        || is_discard
-        || is_nat64_well_known
-        || is_nat64_local)
-}
-
-pub(crate) fn is_public_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => is_public_ipv4(v4),
-        IpAddr::V6(v6) => is_public_ipv6(v6),
-    }
-}
-
-fn filter_public_socket_addrs(
-    host: &str,
-    addrs: Vec<SocketAddr>,
-) -> Result<reqwest::dns::Addrs, Box<dyn std::error::Error + Send + Sync>> {
-    if addrs.is_empty() {
-        return Err(io::Error::new(
-            io::ErrorKind::AddrNotAvailable,
-            format!("DNS resolution for '{}' returned no addresses", host),
-        )
-        .into());
-    }
-    for addr in &addrs {
-        if !is_public_ip(addr.ip()) {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                format!(
-                    "Blocked non-public IP address '{}' resolved for host '{}'",
-                    addr.ip(),
-                    host
-                ),
-            )
-            .into());
-        }
-    }
-    Ok(Box::new(addrs.into_iter()))
-}
-
-pub(crate) struct PublicIpOnlyResolver;
-
-impl reqwest::dns::Resolve for PublicIpOnlyResolver {
-    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
-        let host = name.as_str().to_string();
-        Box::pin(async move {
-            let host_for_lookup = host.clone();
-            let addrs: Vec<SocketAddr> = match tauri::async_runtime::TokioHandle::try_current() {
-                Ok(handle) => handle
-                    .spawn_blocking(move || (host_for_lookup.as_str(), 0u16).to_socket_addrs())
-                    .await
-                    .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?
-                    .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?
-                    .collect(),
-                Err(_) => (host.as_str(), 0u16)
-                    .to_socket_addrs()
-                    .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?
-                    .collect(),
-            };
-            filter_public_socket_addrs(&host, addrs)
-        })
-    }
-}
-
-pub(crate) fn build_public_reqwest_client(
-    timeout: Duration,
-    max_redirects: usize,
-) -> Result<reqwest::Client, String> {
-    let redirect_policy = reqwest::redirect::Policy::custom(move |attempt| {
-        if attempt.previous().len() >= max_redirects {
-            return attempt.stop();
-        }
-        if crate::sidecars::validate_public_url_syntax(attempt.url().as_str()).is_ok() {
-            attempt.follow()
-        } else {
-            attempt.error("Blocked redirect to disallowed or non-public URL")
-        }
-    });
-
-    reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(10))
-        .timeout(timeout)
-        .no_proxy()
-        .redirect(redirect_policy)
-        .dns_resolver(Arc::new(PublicIpOnlyResolver))
-        .build()
-        .map_err(|e| format!("Failed to build public HTTP client: {}", e))
 }
 
 pub(crate) fn is_allowed_proxy_url(raw_url: &str) -> Result<reqwest::Url, String> {
@@ -607,9 +471,9 @@ impl RangeProxyState {
             }
         }
 
-        let mut token = crate::generate_ephemeral_token()?;
+        let mut token = crate::bridge::generate_ephemeral_token()?;
         while targets.contains_key(&token) {
-            token = crate::generate_ephemeral_token()?;
+            token = crate::bridge::generate_ephemeral_token()?;
         }
 
         let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
@@ -636,7 +500,6 @@ impl RangeProxyState {
         let target = targets.get(token).cloned()?;
         if target.is_expired() {
             targets.remove(token);
-            drop(targets);
             if let Ok(mut dedup) = self.dedup_index.lock() {
                 dedup.remove(&(target.url.clone(), target.raw_headers.clone()));
             }
@@ -1013,34 +876,6 @@ fn extract_content_type(resp: &reqwest::Response) -> Option<String> {
     Some(sanitize_upstream_content_type(raw))
 }
 
-fn is_valid_loopback_host_header(request: &tiny_http::Request, port: u16) -> bool {
-    let mut host_headers = request.headers().iter().filter(|h| h.field.equiv("Host"));
-    let Some(first_host) = host_headers.next() else {
-        return false;
-    };
-    if host_headers.next().is_some() {
-        return false;
-    }
-    let expected_ip = format!("127.0.0.1:{}", port);
-    let expected_name = format!("localhost:{}", port);
-    let val = first_host.value.as_str().trim();
-    val.eq_ignore_ascii_case(&expected_ip) || val.eq_ignore_ascii_case(&expected_name)
-}
-
-fn is_allowed_sec_fetch_site(request: &tiny_http::Request) -> bool {
-    for h in request
-        .headers()
-        .iter()
-        .filter(|h| h.field.equiv("Sec-Fetch-Site"))
-    {
-        let val = h.value.as_str().trim().to_ascii_lowercase();
-        if val != "none" && val != "same-origin" {
-            return false;
-        }
-    }
-    true
-}
-
 fn handle_request(state: Arc<RangeProxyState>, request: tiny_http::Request) {
     // Enforce loopback-only client address
     let is_loopback = request
@@ -1053,7 +888,7 @@ fn handle_request(state: Arc<RangeProxyState>, request: tiny_http::Request) {
     }
 
     // Validate Host header to prevent DNS rebinding / host confusion
-    if !is_valid_loopback_host_header(&request, state.port) {
+    if !is_allowed_loopback_host(&request, state.port) {
         respond_status(request, 403, "Forbidden");
         return;
     }
@@ -3452,32 +3287,6 @@ mod tests {
 
         proxy.worker_pool.active_requests.store(0, Ordering::SeqCst);
         assert_eq!(status, reqwest::StatusCode::SERVICE_UNAVAILABLE);
-    }
-
-    #[test]
-    fn test_is_public_ipv6_blocks_transition_and_reserved_ranges() {
-        for blocked in [
-            "64:ff9b::127.0.0.1",
-            "64:ff9b:1::1",
-            "2002:7f00:0001::",
-            "2001::1",
-            "fec0::1",
-            "2001:10::1",
-            "2001:20::1",
-            "fc00::1",
-            "fe80::1",
-            "::1",
-            "::ffff:127.0.0.1",
-        ] {
-            let ip: IpAddr = blocked.parse().unwrap();
-            assert!(
-                !is_public_ip(ip),
-                "expected IPv6 '{}' to be rejected as non-public",
-                blocked
-            );
-        }
-        let public_v6: IpAddr = "2606:4700:4700::1111".parse().unwrap();
-        assert!(is_public_ip(public_v6));
     }
 
     #[test]
