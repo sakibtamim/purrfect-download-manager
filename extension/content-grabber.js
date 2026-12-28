@@ -9,6 +9,8 @@
   const MAX_MUTED_HOSTS = 200;
   const MIN_VIDEO_WIDTH = 160;
   const MIN_VIDEO_HEIGHT = 100;
+  const YT_PREVIEW_SELECTORS =
+    "ytd-video-preview, #inline-preview-player, ytd-moving-thumbnail-renderer, ytd-thumbnail, #video-preview";
   const LITERAL_URL_REGEX = /https?:\/\/[^\s<>"'`)\]]+/gi;
 
   const DOWNLOADABLE_EXT_REGEX =
@@ -343,9 +345,18 @@
     if (tag !== "video" && tag !== "audio") return false;
     if (typeof el.getBoundingClientRect !== "function") return false;
     const rect = el.getBoundingClientRect();
-    return tag === "video"
-      ? rect.width >= MIN_VIDEO_WIDTH && rect.height >= MIN_VIDEO_HEIGHT
-      : rect.width > 0 && rect.height > 0;
+    if (tag === "audio") return rect.width > 0 && rect.height > 0;
+    if (rect.width < MIN_VIDEO_WIDTH || rect.height < MIN_VIDEO_HEIGHT) return false;
+
+    const closest = typeof el.closest === "function" ? (sel) => el.closest(sel) : () => null;
+    if (closest(YT_PREVIEW_SELECTORS)) return false;
+    if (closest("a[href]") && !el.controls && (rect.width < 560 || rect.height < 315)) {
+      return false;
+    }
+    if (el.muted && !el.controls && el.loop && (rect.width < 480 || rect.height < 270)) {
+      return false;
+    }
+    return true;
   }
 
   function scanPageLinks() {
