@@ -141,19 +141,72 @@ export function resolveInitialDownloadSelection(staged: {
   return { selectedUrl, selectedFormatId, displaySize };
 }
 
-export function getInitialFilename(stagedDownload: StagedDownload): string {
-  if (stagedDownload.filename) {
-    return decodeFilename(stagedDownload.filename);
+const KNOWN_MEDIA_EXTS = new Set([
+  'mp4',
+  'webm',
+  'mkv',
+  'mov',
+  'avi',
+  'flv',
+  'm4v',
+  '3gp',
+  'm4a',
+  'mp3',
+  'opus',
+  'ogg',
+  'wav',
+  'aac',
+  'flac',
+  'ts',
+]);
+
+/**
+ * Ensures filename ends with targetExt (replacing a previous format or known media extension)
+ * without clobbering dots in the base title.
+ */
+export function syncFilenameExtension(
+  filename: string,
+  targetExt: string,
+  previousExt?: string
+): string {
+  const cleanTarget = targetExt.trim().replace(/^\.+/, '').toLowerCase();
+  const trimmed = filename.trim();
+  if (!cleanTarget || !trimmed) {
+    return filename;
   }
-  if (stagedDownload.url) {
-    try {
-      const raw = new URL(stagedDownload.url).pathname.split('/').pop() || "Unknown";
-      return decodeFilename(raw);
-    } catch {
-      return "Unknown";
+
+  const cleanPrev = previousExt?.trim().replace(/^\.+/, '').toLowerCase();
+  const lastDot = trimmed.lastIndexOf('.');
+  if (lastDot > 0) {
+    const existingExt = trimmed.slice(lastDot + 1).toLowerCase();
+    if (existingExt === cleanTarget) {
+      return trimmed;
+    }
+    if ((cleanPrev && existingExt === cleanPrev) || KNOWN_MEDIA_EXTS.has(existingExt)) {
+      return `${trimmed.slice(0, lastDot)}.${cleanTarget}`;
     }
   }
-  return "Unknown";
+  return `${trimmed}.${cleanTarget}`;
+}
+
+export function getInitialFilename(stagedDownload: StagedDownload): string {
+  let baseName = "Unknown";
+  if (stagedDownload.filename) {
+    baseName = decodeFilename(stagedDownload.filename);
+  } else if (stagedDownload.url) {
+    try {
+      const raw = new URL(stagedDownload.url).pathname.split('/').pop() || "Unknown";
+      baseName = decodeFilename(raw);
+    } catch {
+      baseName = "Unknown";
+    }
+  }
+
+  const topFormatExt = stagedDownload.mediaFormats?.[0]?.ext;
+  if (topFormatExt) {
+    return syncFilenameExtension(baseName, topFormatExt);
+  }
+  return baseName;
 }
 
 export function buildFormatAudioSelection(

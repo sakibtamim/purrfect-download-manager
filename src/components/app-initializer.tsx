@@ -260,7 +260,9 @@ export function AppInitializer() {
                 url: topFormat?.url || info.url || safeUrl,
                 sourceUrl: targetUrl,
                 headers,
-                filename: info.title ? `${info.title}.${info.ext || "mp4"}` : explicitFilename,
+                filename: info.title
+                  ? `${info.title}.${topFormat?.ext || info.ext || "mp4"}`
+                  : explicitFilename,
                 fileSize: info.fileSize || topFormat?.fileSize || undefined,
                 mediaFormats: info.formats,
               });

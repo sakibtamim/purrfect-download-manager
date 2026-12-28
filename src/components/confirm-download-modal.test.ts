@@ -42,6 +42,8 @@ import {
   computeFormatTotalBytes,
   reconcileSelectedAudioUrls,
   isConfirmSubmitDisabled,
+  getInitialFilename,
+  syncFilenameExtension,
 } from './confirm-download-modal';
 
 describe('formatResolutionLabel', () => {
@@ -447,5 +449,39 @@ describe('ConfirmDownloadModal submission guard & format_id selection', () => {
     expect(html).toContain('SHA256 detected');
     expect(html).toContain('value="fmt-1080-mp4"');
     expect(html).toContain('value="fmt-720-mkv"');
+  });
+
+  it('syncs initial filename extension and format switches with the selected media container', () => {
+    const stagedWebmNameMp4Top: StagedDownload = {
+      url: 'https://cdn.example.com/video.mp4',
+      headers: [],
+      filename: 'Sample.2026.Video.webm',
+      mediaFormats: [
+        {
+          format_id: '137',
+          ext: 'mp4',
+          resolution: '1920x1080',
+          fileSize: 410.7 * 1024 * 1024,
+          url: 'https://cdn.example.com/video-1080.mp4',
+        },
+        {
+          format_id: '248',
+          ext: 'webm',
+          resolution: '1920x1080',
+          fileSize: 280 * 1024 * 1024,
+          url: 'https://cdn.example.com/video-1080.webm',
+        },
+      ],
+    };
+
+    expect(getInitialFilename(stagedWebmNameMp4Top)).toBe('Sample.2026.Video.mp4');
+    expect(syncFilenameExtension('Sample.2026.Video.mp4', 'webm', 'mp4')).toBe('Sample.2026.Video.webm');
+    expect(syncFilenameExtension('Sample.2026.Video.webm', 'mkv', 'webm')).toBe('Sample.2026.Video.mkv');
+    expect(syncFilenameExtension('My.Awesome.Video', 'mp4')).toBe('My.Awesome.Video.mp4');
+
+    mockStoreState.stagedDownload = stagedWebmNameMp4Top;
+    const html = renderToStaticMarkup(React.createElement(ConfirmDownloadModal));
+    expect(html).toContain('value="Sample.2026.Video.mp4"');
+    expect(html).not.toContain('value="Sample.2026.Video.webm"');
   });
 });

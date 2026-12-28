@@ -26,6 +26,7 @@ import {
   resolveInitialDownloadSelection,
   getInitialFilename,
   buildFormatAudioSelection,
+  syncFilenameExtension,
 } from "./confirm-download/confirmDownloadHelpers";
 import { ConfirmDownloadMediaOptions } from "./confirm-download/confirm-download-media-options";
 
@@ -37,6 +38,8 @@ export {
   isConfirmSubmitDisabled,
   reconcileSelectedAudioUrls,
   resolveInitialDownloadSelection,
+  getInitialFilename,
+  syncFilenameExtension,
 } from "./confirm-download/confirmDownloadHelpers";
 
 interface ConfirmDownloadDialogContentProps {
@@ -190,12 +193,10 @@ function ConfirmDownloadDialogContent({ stagedDownload, onClose }: ConfirmDownlo
     if (stagedDownload.mediaFormats) {
       const format = stagedDownload.mediaFormats.find(f => f.format_id === formatId);
       if (format) {
-        let baseName = rawFilename;
-        const lastDot = baseName.lastIndexOf('.');
-        if (lastDot !== -1) {
-          baseName = baseName.substring(0, lastDot);
+        setRawFilename((prevName) => syncFilenameExtension(prevName, format.ext, prevFormat?.ext));
+        if (isUserEditedFilename) {
+          setDisplayFilename((prevName) => syncFilenameExtension(prevName, format.ext, prevFormat?.ext));
         }
-        setRawFilename(`${baseName}.${format.ext}`);
 
         const nextAudioUrls = reconcileSelectedAudioUrls(selectedAudioUrls, prevFormat, format);
         updateAudioSelection(nextAudioUrls, format);

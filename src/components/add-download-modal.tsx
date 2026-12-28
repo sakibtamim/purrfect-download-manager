@@ -149,7 +149,9 @@ export function AddDownloadModal() {
     try {
       const info = await ytdlpClient.extractVideoInfo(trimmedUrl);
       const topFormat = info.formats?.[0];
-      const safeFilename = info.title ? `${info.title}.${info.ext || "mp4"}` : undefined;
+      const safeFilename = info.title
+        ? `${info.title}.${topFormat?.ext || info.ext || "mp4"}`
+        : undefined;
       await stageDownload({
         url: topFormat?.url || info.url || trimmedUrl,
         sourceUrl: trimmedUrl,
