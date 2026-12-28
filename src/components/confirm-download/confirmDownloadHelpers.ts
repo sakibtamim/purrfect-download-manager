@@ -1,0 +1,195 @@
+import type { AudioDownloadInput, StagedDownload } from "@/store/types";
+import { decodeFilename, sanitizeHeaderLines, sanitizeHeaderRecord } from "@/lib/utils";
+import type { YtDlpFormat } from "@/lib/ytdlpClient";
+
+export type SecurityStatus = 'scanning' | 'safe' | 'unsafe' | 'no-key' | 'error';
+
+export function formatResolutionLabel(format: YtDlpFormat): string {
+  let width = format.width;
+  let height = format.height;
+
+  if ((!width || !height) && format.resolution) {
+    const dimMatch = format.resolution.match(/(\d+)\s*[xX×]\s*(\d+)/);
+    if (dimMatch) {
+      width = parseInt(dimMatch[1], 10);
+      height = parseInt(dimMatch[2], 10);
+    } else {
+      const pMatch = format.resolution.match(/(\d+)p/i);
+      if (pMatch) {
+        height = parseInt(pMatch[1], 10);
+      }
+    }
+  }
+
+  let label: string;
+  if ((width && width >= 3840) || (height && height >= 2160)) {
+    label = '4K (2160p)';
+  } else if ((width && width >= 2560) || (height && height >= 1440)) {
+    label = '1440p (2K)';
+  } else if ((width && width >= 1920) || (height && height >= 1000)) {
+    label = '1080p (Full HD)';
+  } else if ((width && width >= 1280) || (height && height >= 700)) {
+    label = '720p (HD)';
+  } else if ((width && width >= 800) || (height && height >= 450)) {
+    label = '480p';
+  } else if ((width && width >= 600) || (height && height >= 300)) {
+    label = '360p';
+  } else {
+    label = format.resolution || 'Standard Quality';
+  }
+
+  const sizeStr = format.fileSize > 0
+    ? `${(format.fileSize / (1024 * 1024)).toFixed(1)} MB`
+    : 'Unknown Size';
+
+  return `${label} • ${sizeStr} • ${format.ext.toUpperCase()}`;
+}
+
+export function mergeFormatHeaders(
+  baseHeaders: string[] = [],
+  formatHttpHeaders?: Record<string, string>
+): string[] {
+  const headers = sanitizeHeaderLines(baseHeaders);
+  if (!formatHttpHeaders) {
+    return headers;
+  }
+  const existingNames = new Set(
+    headers
+      .map(h => h.split(':')[0]?.trim().toLowerCase())
+      .filter(Boolean)
+  );
+  const sanitizedFormatHeaders = sanitizeHeaderRecord(formatHttpHeaders);
+  for (const [key, value] of Object.entries(sanitizedFormatHeaders)) {
+    const normalizedKey = key.toLowerCase();
+    if (!existingNames.has(normalizedKey)) {
+      headers.push(`${key}: ${value}`);
+      existingNames.add(normalizedKey);
+    }
+  }
+  return headers;
+}
+
+export function getDefaultSelectedAudioUrls(format?: YtDlpFormat): string[] {
+  if (!format?.audioTracks || format.audioTracks.length === 0) {
+    return [];
+  }
+  return format.audioTracks.map((track) => track.url);
+}
+
+export function computeFormatTotalBytes(format?: YtDlpFormat, selectedAudioUrls?: string[]): number {
+  if (!format) {
+    return 0;
+  }
+  if (format.videoFileSize !== undefined && format.audioTracks && format.audioTracks.length > 0) {
+    if (format.videoFileSize > 0) {
+      const selectedSet = new Set(selectedAudioUrls ?? getDefaultSelectedAudioUrls(format));
+      const audioBytes = format.audioTracks
+        .filter((track) => selectedSet.has(track.url))
+        .reduce((sum, track) => sum + (track.fileSize || 0), 0);
+      return format.videoFileSize + audioBytes;
+    }
+    const totalAudioBytes = format.audioTracks.reduce((sum, track) => sum + (track.fileSize || 0), 0);
+    return (format.fileSize || 0) > totalAudioBytes ? (format.fileSize || 0) : 0;
+  }
+  return format.fileSize || 0;
+}
+
+export function isConfirmSubmitDisabled(
+  securityStatus: SecurityStatus,
+  isSubmitting: boolean
+): boolean {
+  return securityStatus === 'unsafe' || securityStatus === 'scanning' || isSubmitting;
+}
+
+export function reconcileSelectedAudioUrls(
+  prevSelectedUrls: string[],
+  prevFormat?: YtDlpFormat,
+  nextFormat?: YtDlpFormat
+): string[] {
+  if (!nextFormat?.audioTracks || nextFormat.audioTracks.length === 0) {
+    return [];
+  }
+  if (!prevFormat?.audioTracks || prevFormat.audioTracks.length === 0 || prevSelectedUrls.length === 0) {
+    return getDefaultSelectedAudioUrls(nextFormat);
+  }
+  const prevUrlSet = new Set(prevSelectedUrls);
+  const selectedLanguages = new Set(
+    prevFormat.audioTracks
+      .filter((track) => prevUrlSet.has(track.url))
+      .map((track) => track.language)
+  );
+  const matchedUrls = nextFormat.audioTracks
+    .filter((track) => selectedLanguages.has(track.language))
+    .map((track) => track.url);
+  return matchedUrls.length > 0 ? matchedUrls : getDefaultSelectedAudioUrls(nextFormat);
+}
+
+export function resolveInitialDownloadSelection(staged: {
+  url: string;
+  fileSize?: number;
+  mediaFormats?: YtDlpFormat[];
+}): { selectedUrl: string; selectedFormatId: string; displaySize: string } {
+  const topFormat = staged.mediaFormats && staged.mediaFormats.length > 0 ? staged.mediaFormats[0] : null;
+  const selectedUrl = topFormat ? topFormat.url : staged.url;
+  const selectedFormatId = topFormat ? topFormat.format_id : "";
+  const topFormatBytes = topFormat
+    ? computeFormatTotalBytes(topFormat, getDefaultSelectedAudioUrls(topFormat))
+    : 0;
+  let displaySize: string;
+  if (topFormat && topFormatBytes > 0) {
+    displaySize = `${(topFormatBytes / (1024 * 1024)).toFixed(2)} MB`;
+  } else if (staged.fileSize && staged.fileSize > 0) {
+    displaySize = `${(staged.fileSize / (1024 * 1024)).toFixed(2)} MB`;
+  } else {
+    displaySize = "Unknown size";
+  }
+  return { selectedUrl, selectedFormatId, displaySize };
+}
+
+export function getInitialFilename(stagedDownload: StagedDownload): string {
+  if (stagedDownload.filename) {
+    return decodeFilename(stagedDownload.filename);
+  }
+  if (stagedDownload.url) {
+    try {
+      const raw = new URL(stagedDownload.url).pathname.split('/').pop() || "Unknown";
+      return decodeFilename(raw);
+    } catch {
+      return "Unknown";
+    }
+  }
+  return "Unknown";
+}
+
+export function buildFormatAudioSelection(
+  currentFormat: YtDlpFormat,
+  selectedAudioUrls: string[]
+): {
+  effectiveAudioUrl: string | undefined;
+  audioInputs: AudioDownloadInput[] | undefined;
+  computedBytes: number;
+} {
+  const selectedSet = new Set(selectedAudioUrls);
+  const selectedTracks = currentFormat.audioTracks?.length
+    ? currentFormat.audioTracks.filter((track) => selectedSet.has(track.url))
+    : [];
+  const effectiveTracks = selectedTracks.length > 0
+    ? selectedTracks
+    : currentFormat.audioTracks?.length
+      ? [currentFormat.audioTracks[0]]
+      : [];
+  const audioInputs: AudioDownloadInput[] | undefined = effectiveTracks.length > 0
+    ? effectiveTracks.map((track, idx) => ({
+        url: track.url,
+        ext: track.ext,
+        language: track.iso639_2,
+        label: track.label,
+        isDefault: effectiveTracks.length === 1
+          ? true
+          : track.isDefault || (idx === 0 && !effectiveTracks.some((t) => t.isDefault)),
+      }))
+    : undefined;
+  const effectiveAudioUrl = effectiveTracks[0]?.url ?? currentFormat.audioUrl;
+  const computedBytes = computeFormatTotalBytes(currentFormat, effectiveTracks.map((t) => t.url));
+  return { effectiveAudioUrl, audioInputs, computedBytes };
+}

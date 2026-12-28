@@ -233,15 +233,23 @@ describe('ytdlpClient.downloadMediaStream', () => {
   });
 
   it('invokes ytdlp_download_media_stream, sanitizes filename, listens by taskId, and cleans up unlisten', async () => {
-    const unlistenSpy = vi.fn();
+    let unlistenCount = 0;
+    let subscribedEvent: string | null = null;
+    let capturedInvoke: { cmd: string; args: Record<string, unknown> } | null = null;
+    const progressEvents: Array<{ taskId?: string; progress?: number }> = [];
     let registeredCallback: ((event: { payload: { taskId?: string; progress?: number } }) => void) | null = null;
-    vi.mocked(listen).mockImplementation(async (_eventName, cb) => {
+
+    vi.mocked(listen).mockImplementation(async (eventName, cb) => {
+      subscribedEvent = eventName;
       registeredCallback = cb as (event: { payload: { taskId?: string; progress?: number } }) => void;
-      return unlistenSpy;
+      return () => {
+        unlistenCount++;
+      };
     });
 
-    vi.mocked(invoke).mockImplementation(async (_cmd, args) => {
-      const payload = args as { taskId: string };
+    vi.mocked(invoke).mockImplementation(async (cmd, args) => {
+      const payload = args as Record<string, unknown> & { taskId: string };
+      capturedInvoke = { cmd, args: payload };
       registeredCallback?.({ payload: { taskId: 'other-task', progress: 10 } });
       registeredCallback?.({ payload: { taskId: payload.taskId, progress: 55 } });
       return {
@@ -251,29 +259,32 @@ describe('ytdlpClient.downloadMediaStream', () => {
       };
     });
 
-    const onProgress = vi.fn();
     const result = await downloadMediaStream({
       url: 'https://www.youtube.com/watch?v=stream-test',
       outputDir: '/downloads',
       filename: '../../--my-video.mp4',
       formatId: '137+140',
       rangeProxyTarget: 'http://127.0.0.1:54321/stream/tok',
-      onProgress,
+      onProgress: (ev) => {
+        progressEvents.push(ev as { taskId?: string; progress?: number });
+      },
     });
 
     expect(result.code).toBe(0);
-    expect(listen).toHaveBeenCalledWith('ytdlp-download-progress', expect.any(Function));
-    expect(invoke).toHaveBeenCalledWith('ytdlp_download_media_stream', {
-      taskId: expect.any(String),
-      streamUrl: 'https://www.youtube.com/watch?v=stream-test',
-      outputDir: '/downloads',
-      filename: 'my-video.mp4',
-      formatId: '137+140',
-      rangeProxyTarget: 'tok',
+    expect(subscribedEvent).toBe('ytdlp-download-progress');
+    expect(capturedInvoke).toEqual({
+      cmd: 'ytdlp_download_media_stream',
+      args: {
+        taskId: expect.any(String),
+        streamUrl: 'https://www.youtube.com/watch?v=stream-test',
+        outputDir: '/downloads',
+        filename: 'my-video.mp4',
+        formatId: '137+140',
+        rangeProxyTarget: 'tok',
+      },
     });
-    expect(onProgress).toHaveBeenCalledTimes(1);
-    expect(onProgress).toHaveBeenCalledWith(expect.objectContaining({ progress: 55 }));
-    expect(unlistenSpy).toHaveBeenCalledTimes(1);
+    expect(progressEvents.map((e) => e.progress)).toEqual([55]);
+    expect(unlistenCount).toBe(1);
   });
 
   it('passes trimmed bare rangeProxyTarget token and undefined when blank', async () => {
