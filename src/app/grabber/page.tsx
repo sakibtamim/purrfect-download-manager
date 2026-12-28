@@ -3,7 +3,7 @@
 
 import { useState } from "react";
 import { useDownloadStore } from "@/store/downloadStore";
-import { fetch as tauriFetch } from "@tauri-apps/plugin-http";
+import { fetchPublicUrl } from "@/lib/platform";
 import { ytdlpClient, YtDlpVideoInfo } from "@/lib/ytdlpClient";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
@@ -17,14 +17,11 @@ import {
   Activity,
   Search,
 } from "lucide-react";
-import { cn } from "@/lib/utils";
+import { cn, isPublicHttpUrl, isSafeHttpUrl } from "@/lib/utils";
+import { extractGrabbedLinks, type GrabbedLink } from "@/lib/grabberUtils";
 
-type GrabbedLink = {
-  url: string;
-  type: "image" | "video" | "link";
-  text: string;
-  selected: boolean;
-};
+const SCAN_TIMEOUT_MS = 15_000;
+const MAX_SCAN_HTML_BYTES = 2 * 1024 * 1024;
 
 export default function GrabberPage() {
   const [activeTab, setActiveTab] = useState<"media" | "site">("media");
@@ -39,18 +36,24 @@ export default function GrabberPage() {
   // Site Grabber State
   const [siteUrl, setSiteUrl] = useState("");
   const [isScanning, setIsScanning] = useState(false);
+  const [isQueueing, setIsQueueing] = useState(false);
   const [grabbedLinks, setGrabbedLinks] = useState<GrabbedLink[]>([]);
   const [siteError, setSiteError] = useState("");
 
   // --- MEDIA DOWNLOADER HANDLERS ---
   const handleExtractMedia = async () => {
-    if (!mediaUrl.trim()) return;
+    const trimmed = mediaUrl.trim();
+    if (!trimmed) return;
+    if (!isSafeHttpUrl(trimmed)) {
+      setMediaError("Please enter a valid HTTP or HTTPS URL.");
+      return;
+    }
     setIsExtracting(true);
     setMediaError("");
     setMediaInfo(null);
 
     try {
-      const info = await ytdlpClient.extractVideoInfo(mediaUrl.trim());
+      const info = await ytdlpClient.extractVideoInfo(trimmed);
       setMediaInfo(info);
     } catch (e: unknown) {
       setMediaError(
@@ -68,12 +71,16 @@ export default function GrabberPage() {
     const sanitizedTitle = mediaInfo.title.replace(/[<>:"/\\|?*\x00-\x1F]/g, "_");
     const targetFormat = mediaInfo.formats && mediaInfo.formats.length > 0 ? mediaInfo.formats[0] : null;
     const targetUrl = targetFormat?.url || mediaInfo.url;
+    if (!isSafeHttpUrl(targetUrl)) {
+      setMediaError("Extracted media URL is not a valid HTTP or HTTPS URL.");
+      return;
+    }
     const targetExt = targetFormat?.ext || mediaInfo.ext || "mp4";
     const filename = `${sanitizedTitle}.${targetExt}`;
 
     stageDownload({
       url: targetUrl,
-      sourceUrl: mediaUrl.trim(),
+      sourceUrl: isSafeHttpUrl(mediaUrl.trim()) ? mediaUrl.trim() : undefined,
       headers: [],
       filename: filename,
       fileSize: targetFormat?.fileSize || mediaInfo.fileSize,
@@ -86,90 +93,51 @@ export default function GrabberPage() {
 
   // --- SITE GRABBER HANDLERS ---
   const handleScanSite = async () => {
-    if (!siteUrl.trim()) return;
+    const targetUrl = siteUrl.trim();
+    if (!targetUrl) return;
+    if (!isSafeHttpUrl(targetUrl) || !isPublicHttpUrl(targetUrl)) {
+      setSiteError("Please enter a valid public HTTP or HTTPS URL.");
+      return;
+    }
     setIsScanning(true);
     setSiteError("");
     setGrabbedLinks([]);
 
+    const controller = typeof AbortController !== "undefined" ? new AbortController() : undefined;
+    const timeoutId = setTimeout(() => controller?.abort(), SCAN_TIMEOUT_MS);
+
     try {
-      const res = await tauriFetch(siteUrl.trim(), { method: "GET" });
+      const res = await fetchPublicUrl({
+        url: targetUrl,
+        method: "GET",
+        maxBytes: MAX_SCAN_HTML_BYTES,
+        signal: controller?.signal,
+      });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const html = await res.text();
 
+      const baseUrl = res.finalUrl && isSafeHttpUrl(res.finalUrl) ? res.finalUrl : targetUrl;
       const parser = new DOMParser();
-      const doc = parser.parseFromString(html, "text/html");
-      const targetUrl = siteUrl.trim();
+      const doc = parser.parseFromString(res.body, "text/html");
+      const { links, skippedUnsafe } = extractGrabbedLinks(doc, baseUrl);
 
-      const linksMap = new Map<string, GrabbedLink>();
-
-      // Extract Images
-      doc.querySelectorAll("img").forEach((img) => {
-        const rawSrc = img.getAttribute("src");
-        if (rawSrc) {
-          try {
-            const url = new URL(rawSrc, targetUrl).href;
-            linksMap.set(url, {
-              url,
-              type: "image",
-              text: img.getAttribute("alt") || img.alt || "Image",
-              selected: true,
-            });
-          } catch {
-            /* ignore */
-          }
-        }
-      });
-
-      // Extract Videos
-      doc.querySelectorAll("video, source").forEach((vid) => {
-        const rawSrc = vid.getAttribute("src");
-        if (rawSrc) {
-          try {
-            const url = new URL(rawSrc, targetUrl).href;
-            linksMap.set(url, {
-              url,
-              type: "video",
-              text: "Video Source",
-              selected: true,
-            });
-          } catch {
-            /* ignore */
-          }
-        }
-      });
-
-      // Extract Links
-      doc.querySelectorAll("a").forEach((a) => {
-        const rawHref = a.getAttribute("href");
-        if (rawHref && !rawHref.startsWith("javascript:") && !rawHref.startsWith("mailto:")) {
-          try {
-            const url = new URL(rawHref, targetUrl).href;
-            if (!url.includes("#")) {
-              linksMap.set(url, {
-                url,
-                type: "link",
-                text: a.textContent?.trim() || "Link",
-                selected: false,
-              });
-            }
-          } catch {
-            /* ignore */
-          }
-        }
-      });
-
-      setGrabbedLinks(Array.from(linksMap.values()));
+      setGrabbedLinks(links);
+      if (links.length === 0 && skippedUnsafe > 0) {
+        setSiteError(`Skipped ${skippedUnsafe} unsafe non-HTTP(S) link(s).`);
+      }
     } catch (e: unknown) {
       setSiteError(e instanceof Error ? e.message : "Failed to scan site. Check the URL.");
     } finally {
+      clearTimeout(timeoutId);
       setIsScanning(false);
     }
   };
 
-  const toggleLinkSelection = (index: number) => {
-    const newLinks = [...grabbedLinks];
-    newLinks[index].selected = !newLinks[index].selected;
-    setGrabbedLinks(newLinks);
+  const toggleLinkSelection = (targetUrl: string) => {
+    setGrabbedLinks((links) =>
+      links.map((link) =>
+        link.url === targetUrl ? { ...link, selected: !link.selected } : link
+      )
+    );
   };
 
   const selectAll = (type: "all" | "image" | "video") => {
@@ -185,12 +153,45 @@ export default function GrabberPage() {
     setGrabbedLinks((links) => links.map((l) => ({ ...l, selected: false })));
   };
 
-  const handleDownloadSelected = () => {
+  const handleDownloadSelected = async () => {
     const selected = grabbedLinks.filter((l) => l.selected);
-    selected.forEach((link) => {
-      addDownload(link.url, [], undefined);
-    });
-    setGrabbedLinks((links) => links.filter((l) => !l.selected));
+    if (selected.length === 0 || isQueueing) return;
+
+    setIsQueueing(true);
+    setSiteError("");
+    try {
+      const results = await Promise.allSettled(
+        selected.map((link) => {
+          if (!isSafeHttpUrl(link.url)) {
+            return Promise.reject(new Error(`Unsafe URL skipped: ${link.url}`));
+          }
+          return addDownload(link.url, [], undefined);
+        })
+      );
+
+      const succeededUrls = new Set<string>();
+      const failedMessages: string[] = [];
+
+      results.forEach((result, idx) => {
+        if (result.status === "fulfilled") {
+          succeededUrls.add(selected[idx].url);
+        } else {
+          const reason = result.reason instanceof Error ? result.reason.message : String(result.reason);
+          failedMessages.push(reason);
+        }
+      });
+
+      if (succeededUrls.size > 0) {
+        setGrabbedLinks((links) => links.filter((l) => !succeededUrls.has(l.url)));
+      }
+      if (failedMessages.length > 0) {
+        setSiteError(
+          `Failed to queue ${failedMessages.length} of ${selected.length} download(s): ${failedMessages[0]}`
+        );
+      }
+    } finally {
+      setIsQueueing(false);
+    }
   };
 
   const selectedCount = grabbedLinks.filter((l) => l.selected).length;
@@ -292,7 +293,7 @@ export default function GrabberPage() {
           {mediaInfo && (
             <div className="bg-card border border-border rounded-xl p-4 space-y-3.5 animate-in fade-in duration-200">
               <div className="flex flex-col sm:flex-row gap-4">
-                {mediaInfo.thumbnail ? (
+                {mediaInfo.thumbnail && isSafeHttpUrl(mediaInfo.thumbnail) ? (
                   <img
                     src={mediaInfo.thumbnail}
                     alt={mediaInfo.title}
@@ -412,12 +413,12 @@ export default function GrabberPage() {
                   <div className="w-px h-4 bg-border mx-1" />
                   <Button
                     size="sm"
-                    onClick={handleDownloadSelected}
-                    disabled={selectedCount === 0}
+                    onClick={() => void handleDownloadSelected()}
+                    disabled={selectedCount === 0 || isQueueing}
                     className="h-7 gap-1.5 text-xs shadow-xs"
                   >
                     <Download className="w-3.5 h-3.5" />
-                    Download Selected ({selectedCount})
+                    {isQueueing ? "Queueing..." : `Download Selected (${selectedCount})`}
                   </Button>
                 </div>
               </div>
@@ -447,14 +448,14 @@ export default function GrabberPage() {
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-border/60">
-                    {grabbedLinks.map((link, idx) => (
+                    {grabbedLinks.map((link) => (
                       <tr
-                        key={idx}
+                        key={link.url}
                         className={cn(
                           "h-9 transition-colors cursor-pointer",
                           link.selected ? "bg-primary/10 hover:bg-primary/15" : "hover:bg-muted/40"
                         )}
-                        onClick={() => toggleLinkSelection(idx)}
+                        onClick={() => toggleLinkSelection(link.url)}
                       >
                         <td className="px-3 py-1.5" onClick={(e) => e.stopPropagation()}>
                           <input
@@ -462,7 +463,7 @@ export default function GrabberPage() {
                             aria-label={`Select link ${link.text || link.url}`}
                             className="rounded border-border bg-background text-primary focus:ring-primary"
                             checked={link.selected}
-                            onChange={() => toggleLinkSelection(idx)}
+                            onChange={() => toggleLinkSelection(link.url)}
                           />
                         </td>
                         <td className="px-3 py-1.5 whitespace-nowrap">

@@ -39,9 +39,9 @@ export function Sidebar() {
     { name: "Archives", icon: Archive },
   ];
 
-  const isEngineError = engineStatus === "error"; // agyis: no-mutant UI presentation error state
-  const statusClassName = isEngineError ? "text-destructive" : "text-muted-foreground"; // agyis: no-mutant UI presentation class
-  const statusText = isEngineError // agyis: no-mutant UI presentation text
+  const isEngineError = engineStatus === "error";
+  const statusClassName = isEngineError ? "text-destructive" : "text-muted-foreground";
+  const statusText = isEngineError
     ? "Engine offline"
     : isPlayfulMode
     ? "Ready to catch bytes 🐾"
@@ -71,7 +71,7 @@ export function Sidebar() {
                   )}
                 />
                 <span className="truncate">{item.name}</span>
-                {isActive && ( // agyis: no-mutant active indicator UI marker
+                {isActive && (
                   <div className="ml-auto w-1.5 h-1.5 rounded-full bg-primary animate-in zoom-in duration-200 shrink-0" />
                 )}
               </Link>

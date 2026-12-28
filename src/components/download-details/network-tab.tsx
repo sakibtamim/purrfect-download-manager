@@ -24,7 +24,9 @@ export function resolveConnectionEndpoint(
             viaProxy: true,
           };
         }
-      } catch {}
+      } catch (err) {
+        console.debug("[network-tab] Skipping invalid proxy metadata URL:", err);
+      }
     }
     return {
       host: "Local Range Proxy",
@@ -42,7 +44,9 @@ export function resolveConnectionEndpoint(
     host = parsedUrl.hostname;
     protocol = parsedUrl.protocol.replace(":", "").toUpperCase();
     port = parsedUrl.port || (parsedUrl.protocol === "https:" ? "443" : "80");
-  } catch {}
+  } catch (err) {
+    console.debug("[network-tab] Failed to parse connection URI:", err);
+  }
   return { host, protocol, port, viaProxy: false };
 }
 
@@ -118,13 +122,25 @@ export function NetworkTab({ download, speed, speedUnit, metadata }: NetworkTabP
           </thead>
           <tbody className="divide-y divide-border">
             {uniqueHosts.length > 0 ? (
-              uniqueHosts.map((h, i) => {
-                const sockets =
-                  uniqueHosts.length === 1
-                    ? numConn
-                    : Math.max(1, Math.round((h.count / uris.length) * numConn));
+              uniqueHosts.map((h) => {
+                const statusLabel =
+                  download.status === "active"
+                    ? speed > 0
+                      ? "Active"
+                      : "Connected"
+                    : download.status === "paused"
+                    ? "Paused"
+                    : download.status === "waiting"
+                    ? "Waiting"
+                    : "Idle";
+                const statusBadgeClass =
+                  download.status === "active"
+                    ? "bg-emerald-500/10 text-emerald-500 border-emerald-500/20"
+                    : download.status === "paused"
+                    ? "bg-amber-500/10 text-amber-500 border-amber-500/20"
+                    : "bg-muted text-muted-foreground border-border";
                 return (
-                  <tr key={i} className="hover:bg-muted/30 transition-colors">
+                  <tr key={`${h.host}:${h.port}:${h.protocol}`} className="hover:bg-muted/30 transition-colors">
                     <td className="px-4 py-2 text-foreground font-mono text-xs max-w-[280px]" title={h.host}>
                       <div className="flex items-center gap-1.5 min-w-0">
                         <span className="truncate">{h.host}</span>
@@ -142,14 +158,20 @@ export function NetworkTab({ download, speed, speedUnit, metadata }: NetworkTabP
                       {h.protocol} / {h.port}
                     </td>
                     <td className="px-4 py-2 text-foreground font-mono text-xs">
-                      <span className="font-semibold">{sockets}</span> socket{sockets > 1 ? "s" : ""}
+                      {uniqueHosts.length === 1 ? (
+                        <>
+                          <span className="font-semibold">{numConn}</span> socket{numConn !== 1 ? "s" : ""}
+                        </>
+                      ) : (
+                        <span className="text-muted-foreground font-sans">Shared pool ({numConn} total)</span>
+                      )}
                     </td>
                     <td className="px-4 py-2">
                       <Badge
                         variant="outline"
-                        className="bg-emerald-500/10 text-emerald-500 border-emerald-500/20 text-[10px] py-0 font-normal"
+                        className={`text-[10px] py-0 font-normal ${statusBadgeClass}`}
                       >
-                        Established
+                        {statusLabel}
                       </Badge>
                     </td>
                   </tr>

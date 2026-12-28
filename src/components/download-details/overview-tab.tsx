@@ -145,8 +145,9 @@ export function OverviewTab({
               type="button"
               title="Copy Path"
               aria-label="Copy file path"
+              disabled={!filePath || filePath === "Unknown File"}
               onClick={onCopyPath}
-              className="text-muted-foreground hover:text-foreground p-1 transition-colors cursor-pointer"
+              className="text-muted-foreground hover:text-foreground disabled:opacity-40 disabled:cursor-not-allowed p-1 transition-colors cursor-pointer"
             >
               {copiedPath ? <Check className="w-3.5 h-3.5 text-emerald-500" /> : <Copy className="w-3.5 h-3.5" />}
             </button>

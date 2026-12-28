@@ -5,15 +5,18 @@ import { useRouter, usePathname } from "next/navigation";
 import { useAppStore } from "@/store";
 import type { AudioDownloadInput, StagedDownload } from "@/store/types";
 import { open } from "@tauri-apps/plugin-dialog";
-import { fetch as tauriFetch } from "@tauri-apps/plugin-http";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, DialogFooter } from "@/components/ui/dialog";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Badge } from "@/components/ui/badge";
-import { FolderOpen, Folder, HardDrive, CheckCircle2, ChevronDown, ChevronRight, ShieldCheck, ShieldAlert, Shield, Check } from "lucide-react";
-import { type ChecksumAlgorithm, type DetectedChecksum, type SystemDrive, validateChecksum, decodeFilename, parseContentDispositionFilename, formatDriveSpace, resolveSafeDriveDownloadPath, isPublicHttpUrl, sanitizeHeaderLines, sanitizeHeaderRecord, cn } from "@/lib/utils";
+import { DriveQuickPicker } from "@/components/drive-quick-picker";
+import { FolderOpen, CheckCircle2, ChevronDown, ChevronRight, ShieldCheck, ShieldAlert, Shield, Check, AlertCircle } from "lucide-react";
+import { type ChecksumAlgorithm, type DetectedChecksum, type SystemDrive, validateChecksum, decodeFilename, parseContentDispositionFilename, isPublicHttpUrl, sanitizeHeaderLines, sanitizeHeaderRecord, cn } from "@/lib/utils";
 import { formatBytes } from "@/lib/downloadUiHelpers";
+import { loadSystemDrives } from "@/lib/drivePicker";
+import { fetchPublicUrl } from "@/lib/platform";
+import { checkUrlSafety } from "@/lib/safeBrowsing";
 import { type YtDlpFormat } from "@/lib/ytdlpClient";
 
 export function formatResolutionLabel(format: YtDlpFormat): string {
@@ -182,6 +185,7 @@ function ConfirmDownloadDialogContent({ stagedDownload, onClose }: ConfirmDownlo
   const router = useRouter();
   const pathname = usePathname();
   const addDownload = useAppStore((state) => state.addDownload);
+  const deleteDownload = useAppStore((state) => state.deleteDownload);
   const defaultDownloadDir = useAppStore((state) => state.defaultDownloadDir);
 
   const { selectedFormatId: initialFormatId, displaySize: initialSize } = resolveInitialDownloadSelection(stagedDownload);
@@ -203,6 +207,7 @@ function ConfirmDownloadDialogContent({ stagedDownload, onClose }: ConfirmDownlo
   const [threatDetails, setThreatDetails] = useState<string>('');
   const [selectedFormatId, setSelectedFormatId] = useState<string>(initialFormatId);
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const [submitError, setSubmitError] = useState("");
   const isSubmittingRef = useRef(false);
   const [selectedAudioUrls, setSelectedAudioUrls] = useState<string[]>(() =>
     getDefaultSelectedAudioUrls(stagedDownload.mediaFormats?.[0])
@@ -220,19 +225,19 @@ function ConfirmDownloadDialogContent({ stagedDownload, onClose }: ConfirmDownlo
   );
 
   useEffect(() => {
-    if (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
-      import("@tauri-apps/api/core").then(({ invoke }) => {
-        invoke<SystemDrive[]>("get_system_drives")
-          .then((result) => {
-            if (Array.isArray(result) && result.length > 0) {
-              setDrives(result);
-            }
-          })
-          .catch((err) => {
-            console.warn("Failed to query system drives:", err);
-          });
+    let active = true;
+    loadSystemDrives()
+      .then((result) => {
+        if (active && result.length > 0) {
+          setDrives(result);
+        }
+      })
+      .catch((err) => {
+        console.warn("Failed to load drives:", err);
       });
-    }
+    return () => {
+      active = false;
+    };
   }, []);
 
   useEffect(() => {
@@ -244,10 +249,10 @@ function ConfirmDownloadDialogContent({ stagedDownload, onClose }: ConfirmDownlo
       (!stagedDownload.mediaFormats || stagedDownload.mediaFormats.length === 0) &&
       isPublicHttpUrl(stagedDownload.url)
     ) {
-      tauriFetch(stagedDownload.url, { method: "HEAD", signal: controller.signal })
+      fetchPublicUrl({ url: stagedDownload.url, method: "HEAD", signal: controller.signal })
         .then(res => {
           if (!active || !res.ok) return;
-          const sizeHeader = res.headers.get("content-length");
+          const sizeHeader = res.headers["content-length"];
           if (sizeHeader) {
             const bytes = parseInt(sizeHeader, 10);
             if (!isNaN(bytes) && bytes > 0) {
@@ -255,7 +260,7 @@ function ConfirmDownloadDialogContent({ stagedDownload, onClose }: ConfirmDownlo
             }
           }
 
-          const dispHeader = res.headers.get("content-disposition");
+          const dispHeader = res.headers["content-disposition"];
           if (dispHeader) {
             const parsedName = parseContentDispositionFilename(dispHeader);
             if (parsedName) {
@@ -271,46 +276,22 @@ function ConfirmDownloadDialogContent({ stagedDownload, onClose }: ConfirmDownlo
 
     const apiKey = useAppStore.getState().safeBrowsingApiKey;
     if (apiKey) {
-      tauriFetch("https://safebrowsing.googleapis.com/v4/threatMatches:find", {
-        method: "POST",
-        signal: controller.signal,
-        headers: {
-          "Content-Type": "application/json",
-          "X-Goog-Api-Key": apiKey,
-        },
-        body: JSON.stringify({
-          client: { clientId: "purrfect-download-manager", clientVersion: "1.0.0" },
-          threatInfo: {
-            threatTypes: ["MALWARE", "SOCIAL_ENGINEERING", "UNWANTED_SOFTWARE", "POTENTIALLY_HARMFUL_APPLICATION"],
-            platformTypes: ["ANY_PLATFORM"],
-            threatEntryTypes: ["URL"],
-            threatEntries: [{ url: stagedDownload.url }]
+      checkUrlSafety(stagedDownload.url, apiKey, { signal: controller.signal })
+        .then(result => {
+          if (!active) return;
+          if (!result.safe) {
+            setSecurityStatus('unsafe');
+            setThreatDetails(result.threatType || 'UNKNOWN_THREAT');
+          } else {
+            setSecurityStatus('safe');
           }
         })
-      })
-      .then(async res => {
-        const data = await res.json();
-        if (!active) return null;
-        if (!res.ok || data.error) {
-          throw new Error(data.error?.message || `API Error ${res.status}`);
-        }
-        return data;
-      })
-      .then(data => {
-        if (!active || !data) return;
-        if (data.matches && data.matches.length > 0) {
-          setSecurityStatus('unsafe');
-          setThreatDetails(data.matches[0].threatType);
-        } else {
-          setSecurityStatus('safe');
-        }
-      })
-      .catch(e => {
-        if (!active || controller.signal.aborted) return;
-        console.warn("Security scan failed:", e);
-        setSecurityStatus('error');
-        setThreatDetails(e instanceof Error ? e.message : 'Scan failed');
-      });
+        .catch(e => {
+          if (!active || controller.signal.aborted) return;
+          console.warn("Security scan failed:", e);
+          setSecurityStatus('error');
+          setThreatDetails(e instanceof Error ? e.message : 'Scan failed');
+        });
     }
 
     return () => {
@@ -344,7 +325,7 @@ function ConfirmDownloadDialogContent({ stagedDownload, onClose }: ConfirmDownlo
     const activeFormat = formatOverride ?? selectedFormat;
     if (activeFormat) {
       const totalBytes = computeFormatTotalBytes(activeFormat, nextUrls);
-      setDisplaySize(totalBytes > 0 ? `${(totalBytes / (1024 * 1024)).toFixed(2)} MB` : "Unknown size");
+      setDisplaySize(totalBytes > 0 ? formatBytes(totalBytes, 2) : "Unknown size");
     }
   };
 
@@ -423,22 +404,26 @@ function ConfirmDownloadDialogContent({ stagedDownload, onClose }: ConfirmDownlo
     const finalDir = saveDir || "";
     const audioUrl = currentFormat?.audioUrl;
 
-    if (checksumDigest) {
+    if (checksumDigest.trim()) {
       const c: DetectedChecksum = {
         algorithm: checksumAlgorithm,
-        digest: checksumDigest,
+        digest: checksumDigest.trim(),
         source: (checksumSource || "manual") as "manual"
       };
       if (!validateChecksum(c)) {
-        window.alert(`Invalid ${checksumAlgorithm.toUpperCase()} checksum\nPlease check the length and format of your hash.`);
+        setSubmitError(`Invalid ${checksumAlgorithm.toUpperCase()} checksum. Please check the length and hex format of your hash.`);
+        setIsAdvancedOpen(true);
         return;
       }
     }
 
-    const finalChecksum = checksumDigest ? { algorithm: checksumAlgorithm, digest: checksumDigest, source: checksumSource || "manual" } as DetectedChecksum : undefined;
+    const finalChecksum = checksumDigest.trim()
+      ? ({ algorithm: checksumAlgorithm, digest: checksumDigest.trim(), source: checksumSource || "manual" } as DetectedChecksum)
+      : undefined;
 
     isSubmittingRef.current = true;
     setIsSubmitting(true);
+    setSubmitError("");
     try {
       if (currentFormat) {
         const headers = mergeFormatHeaders(stagedDownload.headers || [], currentFormat.httpHeaders);
@@ -487,6 +472,13 @@ function ConfirmDownloadDialogContent({ stagedDownload, onClose }: ConfirmDownlo
           stagedDownload.fileSize
         );
       }
+      if (stagedDownload.replaceGid) {
+        try {
+          await deleteDownload(stagedDownload.replaceGid, false);
+        } catch (delErr) {
+          console.warn("Failed to remove replaced download entry:", delErr);
+        }
+      }
       onClose();
       if (pathname === '/grabber' || stagedDownload.sourceUrl) {
         try {
@@ -495,6 +487,8 @@ function ConfirmDownloadDialogContent({ stagedDownload, onClose }: ConfirmDownlo
           console.warn("Navigation to / failed:", err);
         }
       }
+    } catch (err) {
+      setSubmitError(err instanceof Error ? err.message : "Failed to start download.");
     } finally {
       isSubmittingRef.current = false;
       setIsSubmitting(false);
@@ -568,7 +562,6 @@ function ConfirmDownloadDialogContent({ stagedDownload, onClose }: ConfirmDownlo
                   id="staged-quality"
                   value={selectedFormatId}
                   onChange={handleFormatChange}
-                  style={{ colorScheme: 'dark' }}
                   className="w-full appearance-none bg-background border border-border text-foreground rounded-md px-3 py-1.5 pr-8 text-sm focus:ring-1 focus:ring-primary outline-none cursor-pointer h-9"
                 >
                   {stagedDownload.mediaFormats.map(format => (
@@ -606,7 +599,7 @@ function ConfirmDownloadDialogContent({ stagedDownload, onClose }: ConfirmDownlo
                 {availableAudioTracks.map((track) => {
                   const isSelected = selectedAudioUrls.includes(track.url);
                   const isLastSelected = isSelected && selectedAudioUrls.length <= 1;
-                  const sizeLabel = track.fileSize > 0 ? `${(track.fileSize / (1024 * 1024)).toFixed(1)} MB` : null;
+                  const sizeLabel = track.fileSize > 0 ? formatBytes(track.fileSize, 1) : null;
                   return (
                     <button
                       key={track.format_id || track.url}
@@ -675,45 +668,12 @@ function ConfirmDownloadDialogContent({ stagedDownload, onClose }: ConfirmDownlo
               </Button>
             </div>
             {/* Quick-Select Drive Pills */}
-            {drives.length > 0 && (
-              <div className="flex flex-wrap items-center gap-1.5 pt-1">
-                {drives.map((drive) => {
-                  const targetPath = resolveSafeDriveDownloadPath(drive.mount_point, defaultDownloadDir);
-                  const isSelected = Boolean(targetPath && (saveDir === targetPath || (!saveDir && defaultDownloadDir === targetPath))); // agyis: no-mutant
-                  const isHome = drive.mount_point === "/home" || drive.label.toLowerCase().includes("home");
-                  return (
-                    <button
-                      key={drive.id || drive.mount_point}
-                      type="button"
-                      onClick={() => {
-                        if (targetPath) {
-                          setSaveDir(targetPath); // agyis: no-mutant
-                        }
-                      }}
-                      className={cn(
-                        "inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[11px] font-medium border transition-colors cursor-pointer",
-                        isSelected
-                          ? "bg-primary/15 border-primary/40 text-primary font-semibold"
-                          : "bg-muted/50 hover:bg-muted border-border/60 text-muted-foreground hover:text-foreground"
-                      )}
-                      title={`${drive.label} (${targetPath || drive.mount_point})`} // agyis: no-mutant
-                    >
-                      {isHome ? (
-                        <Folder className="w-3 h-3 shrink-0" />
-                      ) : (
-                        <HardDrive className="w-3 h-3 shrink-0" />
-                      )}
-                      <span>{drive.label}</span>
-                      {drive.free_space > 0 && (
-                        <span className="text-[10px] opacity-75 font-normal">
-                          • {formatDriveSpace(drive.free_space)}
-                        </span>
-                      )}
-                    </button>
-                  );
-                })}
-              </div>
-            )}
+            <DriveQuickPicker
+              drives={drives}
+              selectedPath={saveDir}
+              fallbackDefaultDir={defaultDownloadDir}
+              onSelect={(targetPath) => setSaveDir(targetPath)}
+            />
           </div>
 
           {/* Security Alert if unsafe */}
@@ -784,9 +744,9 @@ function ConfirmDownloadDialogContent({ stagedDownload, onClose }: ConfirmDownlo
                         onChange={e => {
                           setChecksumAlgorithm(e.target.value as ChecksumAlgorithm);
                           setChecksumSource("manual");
+                          setSubmitError("");
                         }}
                         aria-label="Checksum algorithm"
-                        style={{ colorScheme: 'dark' }}
                         className="appearance-none bg-background border border-border text-foreground text-xs rounded-md pl-2.5 pr-7 py-1.5 h-8 focus:outline-none focus:ring-1 focus:ring-primary cursor-pointer"
                       >
                         <option value="md5">MD5</option>
@@ -814,6 +774,13 @@ function ConfirmDownloadDialogContent({ stagedDownload, onClose }: ConfirmDownlo
             )}
           </div>
         </div>
+
+        {submitError && (
+          <p role="alert" className="text-xs text-destructive bg-destructive/10 border border-destructive/20 rounded-md p-2.5 flex items-start gap-2">
+            <AlertCircle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+            <span>{submitError}</span>
+          </p>
+        )}
 
         <DialogFooter className="flex items-center justify-between sm:justify-between border-t border-border pt-3 mt-1">
           <Button variant="ghost" size="sm" onClick={onClose} className="text-muted-foreground hover:text-foreground h-8 text-xs">

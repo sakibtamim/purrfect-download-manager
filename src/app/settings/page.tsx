@@ -1,18 +1,17 @@
 "use client";
 
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef } from "react";
 import { useDownloadStore } from "@/store/downloadStore";
 import { useThemeStore } from "@/store/themeStore";
-import { fetch as tauriFetch } from "@tauri-apps/plugin-http";
 import { open } from "@tauri-apps/plugin-dialog";
 import { Switch } from "@/components/ui/switch";
 import { Slider } from "@/components/ui/slider";
 import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
 import { Label } from "@/components/ui/label";
+import { DriveQuickPicker } from "@/components/drive-quick-picker";
 import {
   FolderOpen,
-  Folder,
   HardDrive,
   Activity,
   Cat,
@@ -25,10 +24,38 @@ import {
   ShieldCheck,
   CheckCircle2,
   AlertCircle,
+  Copy,
+  Eye,
+  EyeOff,
+  RefreshCw,
+  KeyRound,
 } from "lucide-react";
-import { cn, formatDriveSpace, resolveSafeDriveDownloadPath, type SystemDrive } from "@/lib/utils";
+import { loadSystemDrives } from "@/lib/drivePicker";
+import { copyTextToClipboard } from "@/lib/downloadUiHelpers";
+import {
+  getBridgeConfig,
+  isTauri,
+  regenerateBridgeToken,
+  setAllowedExtensionIds,
+  type BridgeConfig,
+} from "@/lib/platform";
+import { validateSafeBrowsingApiKey } from "@/lib/safeBrowsing";
+import { cn, type SystemDrive } from "@/lib/utils";
 
 type ThemeMode = "dark" | "light" | "system";
+
+function parseExtensionIdInput(raw: string): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const part of raw.split(/[\s,]+/)) {
+    const id = part.trim();
+    if (id && !seen.has(id)) {
+      seen.add(id);
+      out.push(id);
+    }
+  }
+  return out;
+}
 
 export default function SettingsPage() {
   const {
@@ -58,32 +85,166 @@ export default function SettingsPage() {
 
   const { theme, setTheme } = useThemeStore();
 
-  const [tempApiKey, setTempApiKey] = useState(safeBrowsingApiKey || "");
+  const [draftApiKey, setDraftApiKey] = useState<string | null>(null);
+  const tempApiKey = draftApiKey ?? (safeBrowsingApiKey || "");
   const [apiKeyStatus, setApiKeyStatus] = useState<"idle" | "validating" | "success" | "error">("idle");
   const [apiErrorMessage, setApiErrorMessage] = useState("");
+  const [settingsError, setSettingsError] = useState("");
   const [browserTab, setBrowserTab] = useState<"firefox" | "chromium">("firefox");
   const [drives, setDrives] = useState<SystemDrive[]>([]);
 
+  // Browser Extension Bridge state
+  const [bridgeConfig, setBridgeConfig] = useState<BridgeConfig | null>(null);
+  const [revealToken, setRevealToken] = useState(false);
+  const [tokenCopied, setTokenCopied] = useState(false);
+  const [isRegeneratingToken, setIsRegeneratingToken] = useState(false);
+  const [extensionIdsInput, setExtensionIdsInput] = useState("");
+  const [bridgeStatus, setBridgeStatus] = useState<"idle" | "saving" | "saved" | "error">("idle");
+  const [bridgeMessage, setBridgeMessage] = useState("");
+
+  const apiSuccessTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const tokenCopyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const bridgeStatusTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
   useEffect(() => {
-    if (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
-      import("@tauri-apps/api/core").then(({ invoke }) => {
-        invoke<SystemDrive[]>("get_system_drives")
-          .then((result) => {
-            if (Array.isArray(result) && result.length > 0) {
-              setDrives(result);
-            }
-          })
-          .catch((err) => {
-            console.warn("Failed to query system drives:", err);
-          });
-      });
-    }
+    return () => {
+      if (apiSuccessTimerRef.current) clearTimeout(apiSuccessTimerRef.current);
+      if (tokenCopyTimerRef.current) clearTimeout(tokenCopyTimerRef.current);
+      if (bridgeStatusTimerRef.current) clearTimeout(bridgeStatusTimerRef.current);
+    };
   }, []);
 
+  useEffect(() => {
+    let active = true;
+    loadSystemDrives().then((result) => {
+      if (active && result.length > 0) {
+        setDrives(result);
+      }
+    }).catch((err) => {
+      console.warn("Failed to load drives:", err);
+    });
+
+    if (isTauri()) {
+      getBridgeConfig()
+        .then((cfg) => {
+          if (active && cfg) {
+            setBridgeConfig(cfg);
+            setExtensionIdsInput(cfg.allowedExtensionIds.join("\n"));
+          }
+        })
+        .catch((err) => {
+          if (active) {
+            setBridgeStatus("error");
+            setBridgeMessage(err instanceof Error ? err.message : "Failed to load bridge configuration.");
+          }
+        });
+    }
+
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const handleCopyBridgeToken = async () => {
+    if (!bridgeConfig?.token) return;
+    const ok = await copyTextToClipboard(bridgeConfig.token);
+    if (!ok) {
+      setBridgeStatus("error");
+      setBridgeMessage("Unable to copy pairing token to clipboard.");
+      return;
+    }
+    setTokenCopied(true);
+    if (tokenCopyTimerRef.current) clearTimeout(tokenCopyTimerRef.current);
+    tokenCopyTimerRef.current = setTimeout(() => setTokenCopied(false), 2000);
+  };
+
+  const handleRegenerateBridgeToken = async () => {
+    if (isRegeneratingToken) return;
+    setIsRegeneratingToken(true);
+    setBridgeStatus("idle");
+    setBridgeMessage("");
+    try {
+      const nextToken = await regenerateBridgeToken();
+      setBridgeConfig((prev) =>
+        prev ? { ...prev, token: nextToken } : { token: nextToken, allowedExtensionIds: [], portRange: [0, 0] }
+      );
+      setRevealToken(true);
+      setBridgeStatus("saved");
+      setBridgeMessage("Pairing token regenerated. Update your browser extension with the new token.");
+      if (bridgeStatusTimerRef.current) clearTimeout(bridgeStatusTimerRef.current);
+      bridgeStatusTimerRef.current = setTimeout(() => setBridgeStatus("idle"), 4000);
+    } catch (err) {
+      setBridgeStatus("error");
+      setBridgeMessage(err instanceof Error ? err.message : "Failed to regenerate pairing token.");
+    } finally {
+      setIsRegeneratingToken(false);
+    }
+  };
+
+  const handleSaveExtensionIds = async () => {
+    const parsedIds = parseExtensionIdInput(extensionIdsInput);
+    setBridgeStatus("saving");
+    setBridgeMessage("");
+    try {
+      const savedIds = await setAllowedExtensionIds(parsedIds);
+      setBridgeConfig((prev) =>
+        prev ? { ...prev, allowedExtensionIds: savedIds } : { token: "", allowedExtensionIds: savedIds, portRange: [0, 0] }
+      );
+      setExtensionIdsInput(savedIds.join("\n"));
+      setBridgeStatus("saved");
+      setBridgeMessage(
+        savedIds.length > 0
+          ? `Saved ${savedIds.length} allowed extension ID(s).`
+          : "Cleared allowed extension ID list."
+      );
+      if (bridgeStatusTimerRef.current) clearTimeout(bridgeStatusTimerRef.current);
+      bridgeStatusTimerRef.current = setTimeout(() => setBridgeStatus("idle"), 3000);
+    } catch (err) {
+      setBridgeStatus("error");
+      setBridgeMessage(err instanceof Error ? err.message : "Failed to update allowed extension IDs.");
+    }
+  };
+
+  const handleUpdateDir = async (dir: string) => {
+    setSettingsError("");
+    try {
+      await setDefaultDownloadDir(dir);
+    } catch (err) {
+      setSettingsError(err instanceof Error ? err.message : "Failed to update default download directory.");
+    }
+  };
+
+  const handleUpdateMaxConcurrent = async (value: number) => {
+    setSettingsError("");
+    try {
+      await setMaxConcurrentDownloads(value);
+    } catch (err) {
+      setSettingsError(err instanceof Error ? err.message : "Failed to update max concurrent downloads.");
+    }
+  };
+
+  const handleUpdateSplitConnections = async (value: number) => {
+    setSettingsError("");
+    try {
+      await setSplitConnections(value);
+    } catch (err) {
+      setSettingsError(err instanceof Error ? err.message : "Failed to update split connections.");
+    }
+  };
+
   const handleValidateApiKey = async () => {
-    if (!tempApiKey.trim()) {
-      setSafeBrowsingApiKey("");
-      setApiKeyStatus("success");
+    const trimmed = tempApiKey.trim();
+    if (!trimmed) {
+      try {
+        await setSafeBrowsingApiKey("");
+        setDraftApiKey(null);
+        setApiKeyStatus("success");
+        if (apiSuccessTimerRef.current) clearTimeout(apiSuccessTimerRef.current);
+        apiSuccessTimerRef.current = setTimeout(() => setApiKeyStatus("idle"), 3000);
+      } catch (e: unknown) {
+        setApiKeyStatus("error");
+        setApiErrorMessage(e instanceof Error ? e.message : "Failed to clear API Key");
+      }
       return;
     }
 
@@ -91,31 +252,12 @@ export default function SettingsPage() {
     setApiErrorMessage("");
 
     try {
-      const res = await tauriFetch(
-        `https://safebrowsing.googleapis.com/v4/threatMatches:find?key=${tempApiKey.trim()}`,
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            client: { clientId: "purrfect-dl", clientVersion: "1.0.0" },
-            threatInfo: {
-              threatTypes: ["MALWARE"],
-              platformTypes: ["ANY_PLATFORM"],
-              threatEntryTypes: ["URL"],
-              threatEntries: [{ url: "http://example.com" }],
-            },
-          }),
-        }
-      );
-
-      const data = await res.json();
-      if (!res.ok || data.error) {
-        throw new Error(data.error?.message || `API Error ${res.status}`);
-      }
-
-      setSafeBrowsingApiKey(tempApiKey.trim());
+      await validateSafeBrowsingApiKey(trimmed);
+      await setSafeBrowsingApiKey(trimmed);
+      setDraftApiKey(null);
       setApiKeyStatus("success");
-      setTimeout(() => setApiKeyStatus("idle"), 3000);
+      if (apiSuccessTimerRef.current) clearTimeout(apiSuccessTimerRef.current);
+      apiSuccessTimerRef.current = setTimeout(() => setApiKeyStatus("idle"), 3000);
     } catch (e: unknown) {
       setApiKeyStatus("error");
       setApiErrorMessage(e instanceof Error ? e.message : "Invalid API Key");
@@ -132,10 +274,11 @@ export default function SettingsPage() {
         defaultPath,
       });
       if (selectedPath && typeof selectedPath === "string") {
-        setDefaultDownloadDir(selectedPath);
+        await handleUpdateDir(selectedPath);
       }
     } catch (e) {
       console.error("Failed to open dialog", e);
+      setSettingsError(e instanceof Error ? e.message : "Failed to open folder picker.");
     }
   };
 
@@ -248,46 +391,20 @@ export default function SettingsPage() {
                 </Button>
               </div>
               {/* Quick-Select Drive Pills */}
-              {drives.length > 0 && (
-                <div className="flex flex-wrap items-center gap-1.5 pt-1">
-                  {drives.map((drive) => {
-                    const targetPath = resolveSafeDriveDownloadPath(drive.mount_point, defaultDownloadDir);
-                    const isSelected = Boolean(targetPath && defaultDownloadDir === targetPath); // agyis: no-mutant
-                    const isHome = drive.mount_point === "/home" || drive.label.toLowerCase().includes("home");
-                    return (
-                      <button
-                        key={drive.id || drive.mount_point}
-                        type="button"
-                        onClick={() => {
-                          if (targetPath) {
-                            setDefaultDownloadDir(targetPath); // agyis: no-mutant
-                          }
-                        }}
-                        className={cn(
-                          "inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[11px] font-medium border transition-colors cursor-pointer",
-                          isSelected
-                            ? "bg-primary/15 border-primary/40 text-primary font-semibold"
-                            : "bg-muted/50 hover:bg-muted border-border/60 text-muted-foreground hover:text-foreground"
-                        )}
-                        title={`${drive.label} (${targetPath || drive.mount_point})`} // agyis: no-mutant
-                      >
-                        {isHome ? (
-                          <Folder className="w-3 h-3 shrink-0" />
-                        ) : (
-                          <HardDrive className="w-3 h-3 shrink-0" />
-                        )}
-                        <span>{drive.label}</span>
-                        {drive.free_space > 0 && (
-                          <span className="text-[10px] opacity-75 font-normal">
-                            • {formatDriveSpace(drive.free_space)}
-                          </span>
-                        )}
-                      </button>
-                    );
-                  })}
-                </div>
-              )}
+              <DriveQuickPicker
+                drives={drives}
+                selectedPath={defaultDownloadDir}
+                fallbackDefaultDir={defaultDownloadDir}
+                onSelect={(targetPath) => void handleUpdateDir(targetPath)}
+              />
             </div>
+
+            {settingsError && (
+              <p className="text-xs text-red-500 flex items-center gap-1.5">
+                <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                {settingsError}
+              </p>
+            )}
 
             {/* Max Concurrent */}
             <div className="pt-2 border-t border-border/50 space-y-1.5">
@@ -302,7 +419,7 @@ export default function SettingsPage() {
               </div>
               <Slider
                 value={[maxConcurrentDownloads]}
-                onValueChange={(vals) => setMaxConcurrentDownloads(typeof vals === "number" ? vals : vals[0])}
+                onValueChange={(vals) => void handleUpdateMaxConcurrent(typeof vals === "number" ? vals : vals[0])}
                 max={16}
                 min={1}
                 step={1}
@@ -324,7 +441,7 @@ export default function SettingsPage() {
               </div>
               <Slider
                 value={[splitConnections]}
-                onValueChange={(vals) => setSplitConnections(typeof vals === "number" ? vals : vals[0])}
+                onValueChange={(vals) => void handleUpdateSplitConnections(typeof vals === "number" ? vals : vals[0])}
                 max={32}
                 min={1}
                 step={1}
@@ -495,6 +612,126 @@ export default function SettingsPage() {
           </div>
         </section>
 
+        {/* Section 4b: Browser Extension Bridge Pairing */}
+        <section className="bg-card/70 border border-border rounded-xl p-3.5 space-y-3">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2 text-indigo-500 dark:text-indigo-400">
+              <KeyRound className="h-4 w-4" />
+              <h2 className="text-xs font-semibold uppercase tracking-wider text-foreground">
+                Browser Extension Bridge
+              </h2>
+            </div>
+            {bridgeConfig?.portRange && bridgeConfig.portRange[0] > 0 && (
+              <span className="text-[10px] font-mono text-muted-foreground">
+                Ports {bridgeConfig.portRange[0]}–{bridgeConfig.portRange[1]}
+              </span>
+            )}
+          </div>
+
+          <div className="space-y-2.5">
+            <div className="space-y-1">
+              <Label htmlFor="bridge-pairing-token" className="text-xs font-medium text-foreground">
+                Pairing Token
+              </Label>
+              <p className="text-[11px] text-muted-foreground">
+                Paste this token into your browser extension options to authenticate local bridge requests.
+              </p>
+              <div className="flex gap-2">
+                <Input
+                  id="bridge-pairing-token"
+                  type={revealToken ? "text" : "password"}
+                  readOnly
+                  value={bridgeConfig?.token || ""}
+                  placeholder={isTauri() ? "Loading token..." : "Available in desktop app"}
+                  className="bg-background border-border text-foreground text-xs h-8 font-mono"
+                />
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={() => setRevealToken((v) => !v)}
+                  disabled={!bridgeConfig?.token}
+                  aria-label={revealToken ? "Hide pairing token" : "Reveal pairing token"}
+                  className="h-8 shrink-0 text-xs gap-1"
+                >
+                  {revealToken ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                  {revealToken ? "Hide" : "Reveal"}
+                </Button>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={() => void handleCopyBridgeToken()}
+                  disabled={!bridgeConfig?.token}
+                  className="h-8 shrink-0 text-xs gap-1"
+                >
+                  <Copy className="w-3.5 h-3.5" />
+                  {tokenCopied ? "Copied" : "Copy"}
+                </Button>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={() => void handleRegenerateBridgeToken()}
+                  disabled={!isTauri() || isRegeneratingToken}
+                  className="h-8 shrink-0 text-xs gap-1"
+                >
+                  <RefreshCw className={cn("w-3.5 h-3.5", isRegeneratingToken && "animate-spin")} />
+                  Regenerate
+                </Button>
+              </div>
+            </div>
+
+            <div className="pt-2 border-t border-border/50 space-y-1.5">
+              <Label htmlFor="bridge-extension-ids" className="text-xs font-medium text-foreground">
+                Allowed Extension IDs
+              </Label>
+              <p className="text-[11px] text-muted-foreground">
+                Comma- or newline-separated browser extension IDs permitted to connect to the local bridge.
+              </p>
+              <textarea
+                id="bridge-extension-ids"
+                rows={3}
+                value={extensionIdsInput}
+                onChange={(e) => {
+                  setExtensionIdsInput(e.target.value);
+                  if (bridgeStatus === "saved" || bridgeStatus === "error") {
+                    setBridgeStatus("idle");
+                  }
+                }}
+                disabled={!isTauri()}
+                placeholder="e.g. abcdefghijklmnopqrstuvwxyz123456"
+                className="w-full rounded-md bg-background border border-border px-3 py-2 text-xs font-mono text-foreground placeholder:text-muted-foreground/60 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-primary disabled:opacity-50"
+              />
+              <div className="flex items-center justify-between gap-2">
+                <div className="min-h-4">
+                  {bridgeStatus === "error" && bridgeMessage && (
+                    <p className="text-xs text-red-500 flex items-center gap-1.5">
+                      <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                      {bridgeMessage}
+                    </p>
+                  )}
+                  {bridgeStatus === "saved" && bridgeMessage && (
+                    <p className="text-xs text-emerald-600 dark:text-emerald-400 flex items-center gap-1.5">
+                      <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                      {bridgeMessage}
+                    </p>
+                  )}
+                </div>
+                <Button
+                  type="button"
+                  size="sm"
+                  onClick={() => void handleSaveExtensionIds()}
+                  disabled={!isTauri() || bridgeStatus === "saving"}
+                  className="h-8 text-xs shrink-0"
+                >
+                  {bridgeStatus === "saving" ? "Saving..." : "Save IDs"}
+                </Button>
+              </div>
+            </div>
+          </div>
+        </section>
+
         {/* Section 5: Security & Antivirus */}
         <section className="bg-card/70 border border-border rounded-xl p-3.5 space-y-3">
           <div className="flex items-center gap-2 text-rose-500 dark:text-rose-400">
@@ -518,14 +755,14 @@ export default function SettingsPage() {
                 type="password"
                 value={tempApiKey}
                 onChange={(e) => {
-                  setTempApiKey(e.target.value);
+                  setDraftApiKey(e.target.value);
                   setApiKeyStatus("idle");
                 }}
                 placeholder="AIzaSyB..."
                 className="bg-background border-border text-foreground text-xs h-8 font-mono"
               />
               <Button
-                onClick={handleValidateApiKey}
+                onClick={() => void handleValidateApiKey()}
                 disabled={apiKeyStatus === "validating"}
                 size="sm"
                 className="h-8 shrink-0 text-xs"
@@ -547,7 +784,7 @@ export default function SettingsPage() {
             {apiKeyStatus === "success" && (
               <p className="text-xs text-emerald-600 dark:text-emerald-400 flex items-center gap-1.5 mt-1">
                 <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
-                {tempApiKey ? "API Key successfully validated and saved!" : "Security scanning disabled."}
+                {tempApiKey.trim() ? "API Key successfully validated and saved!" : "Security scanning disabled."}
               </p>
             )}
           </div>

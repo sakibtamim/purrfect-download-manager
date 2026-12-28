@@ -5,13 +5,6 @@ import { useState, useEffect, useRef } from "react";
 import { aria2Client } from "@/lib/aria2Client";
 import {
   X,
-  FileBox,
-  FileArchive,
-  FileImage,
-  FileAudio,
-  FileVideo,
-  FileText,
-  FileCode,
   FolderOpen,
   Trash2,
   Play,
@@ -34,6 +27,8 @@ import {
   getDownloadByteMetrics,
   getDownloadFileName,
   getDownloadFilePath,
+  getFileIcon,
+  getStatusText,
   openDownloadFile,
   revealDownloadInFolder,
 } from "@/lib/downloadUiHelpers";
@@ -92,6 +87,7 @@ function DownloadDetailsPanelContent({ selectedDownloadId }: { selectedDownloadI
   const [copiedPath, setCopiedPath] = useState(false);
   const [copiedUrl, setCopiedUrl] = useState(false);
   const [isRedownloading, setIsRedownloading] = useState(false);
+  const [actionError, setActionError] = useState<string | null>(null);
 
   const isRedownloadingRef = useRef(false);
   const copiedPathTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -146,16 +142,19 @@ function DownloadDetailsPanelContent({ selectedDownloadId }: { selectedDownloadI
   const ext = fileName?.split('.').pop()?.toLowerCase();
 
   const handleDelete = async (shouldDeleteLocal: boolean) => {
-    setSelectedDownload(null);
     await deleteDownload(download.gid, shouldDeleteLocal);
+    setSelectedDownload(null);
   };
 
   const handleRedownload = async () => {
     if (isRedownloadingRef.current) return;
     isRedownloadingRef.current = true;
+    setActionError(null);
     setIsRedownloading(true);
     try {
       await redownload(download.gid);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : "Failed to restart download.");
     } finally {
       isRedownloadingRef.current = false;
       setIsRedownloading(false);
@@ -163,8 +162,8 @@ function DownloadDetailsPanelContent({ selectedDownloadId }: { selectedDownloadI
   };
 
   const handleCopyPath = () => {
-    if (!filePath) return;
-    void copyTextToClipboard(filePath).then((ok) => {
+    if (!rawFilePath) return;
+    void copyTextToClipboard(rawFilePath).then((ok) => {
       if (!ok) return;
       if (copiedPathTimerRef.current) clearTimeout(copiedPathTimerRef.current);
       setCopiedPath(true);
@@ -188,50 +187,15 @@ function DownloadDetailsPanelContent({ selectedDownloadId }: { selectedDownloadI
     });
   };
 
-  const getFileIcon = (className = "h-5 w-5") => {
-    switch(ext) {
-      case 'zip': case 'rar': case '7z': case 'tar': case 'gz': return <FileArchive className={`${className} text-amber-500`} />;
-      case 'png': case 'jpg': case 'jpeg': case 'gif': case 'webp': case 'svg': return <FileImage className={`${className} text-emerald-500`} />;
-      case 'mp3': case 'wav': case 'ogg': case 'flac': case 'm4a': return <FileAudio className={`${className} text-purple-500`} />;
-      case 'mp4': case 'mkv': case 'avi': case 'webm': case 'mov': return <FileVideo className={`${className} text-blue-500`} />;
-      case 'pdf': case 'txt': case 'doc': case 'docx': case 'md': return <FileText className={`${className} text-slate-500`} />;
-      case 'js': case 'ts': case 'json': case 'html': case 'css': case 'rs': return <FileCode className={`${className} text-yellow-500`} />;
-      default: return <FileBox className={`${className} text-primary`} />;
-    }
-  };
-
   const { totalLength, completedLength } = getDownloadByteMetrics(download);
 
-  const getStatusText = (status: string) => {
-    if (download?.fileMissing) {
-      return isPlayfulMode ? "Missing 🐾" : "File Missing";
-    }
-    if (isPlayfulMode) {
-      switch (status) {
-        case "active": return "Hunting 🐾";
-        case "paused": return "Sleeping 💤";
-        case "complete": return "Caught it! 😻";
-        case "error": return "Slipped away 😿";
-        case "removed": return "Lost interest 🐈";
-        case "waiting": return "Waiting 🐈‍⬛";
-        case "muxing": return "Merging 🎬";
-        default: return "Observing...";
-      }
-    } else {
-      switch (status) {
-        case "active": return "Downloading";
-        case "paused": return "Paused";
-        case "complete": return "Completed";
-        case "error": return "Failed";
-        case "removed": return "Cancelled";
-        case "waiting": return "Waiting";
-        case "muxing": return "Merging";
-        default: return "Unknown";
-      }
-    }
-  };
+  const statusText = getStatusText(download.status, {
+    fileMissing: download.fileMissing,
+    isPlayfulMode,
+    variant: "panel",
+  });
 
-  const isMuxing = (download.status as string) === 'muxing';
+  const isMuxing = download.status === 'muxing';
   const speed = parseInt(download.downloadSpeed, 10) || 0;
   const connectionsCount = parseInt(download.connections || "0", 10) || 0;
   const activeTransferDisplay = resolveActiveTransferDisplay(
@@ -263,7 +227,7 @@ function DownloadDetailsPanelContent({ selectedDownloadId }: { selectedDownloadI
         <div className="flex items-center gap-2.5 min-w-0 flex-1">
           {/* Clean File Icon */}
           <div className="w-7 h-7 rounded-lg bg-blue-500/10 border border-blue-500/20 flex items-center justify-center text-blue-500 shrink-0">
-            {getFileIcon("w-4 h-4")}
+            {getFileIcon(fileName, "w-4 h-4")}
           </div>
 
           {/* Filename */}
@@ -286,7 +250,7 @@ function DownloadDetailsPanelContent({ selectedDownloadId }: { selectedDownloadI
                 download.status === 'active' || isMuxing ? 'text-blue-400' :
                 download.status === 'error' ? 'text-red-500' : 'text-amber-500'
               }>
-                {getStatusText(download.status)}
+                {statusText}
               </span>
             </span>
 
@@ -431,6 +395,11 @@ function DownloadDetailsPanelContent({ selectedDownloadId }: { selectedDownloadI
         aria-labelledby={`details-tab-${currentTab}`}
         className="p-4 overflow-y-auto space-y-3.5 flex-1 text-xs min-h-0"
       >
+        {actionError && (
+          <p role="alert" className="text-xs text-destructive bg-destructive/10 border border-destructive/20 rounded-md p-2.5">
+            {actionError}
+          </p>
+        )}
         {currentTab === 'overview' && (
           <OverviewTab
             download={download}
@@ -470,15 +439,16 @@ function DownloadDetailsPanelContent({ selectedDownloadId }: { selectedDownloadI
       <div className="px-4 py-2 border-t border-border bg-background flex items-center justify-between text-[11px] text-muted-foreground shrink-0">
         <div className="flex items-center gap-1.5">
           <span className={`w-2 h-2 rounded-full ${
-            download.status === 'complete'
-              ? 'bg-emerald-500'
-              : download.status === 'active'
-              ? 'bg-blue-500 animate-pulse'
-              : 'bg-amber-500'
+            download.fileMissing ? 'bg-amber-500' :
+            download.status === 'complete' ? 'bg-emerald-500' :
+            download.status === 'active' || isMuxing ? 'bg-blue-500 animate-pulse' :
+            download.status === 'error' || download.status === 'removed' ? 'bg-red-500' :
+            'bg-amber-500'
           }`} />
           <span>
             Added at {formatAddedAt(download.addedAt)}
-            {download.status === 'complete' && ' • Completed'}
+            {download.status === 'complete' && !download.fileMissing && ' • Completed'}
+            {download.fileMissing && ' • Missing'}
           </span>
         </div>
         <div className="font-mono text-[10px] opacity-80">
