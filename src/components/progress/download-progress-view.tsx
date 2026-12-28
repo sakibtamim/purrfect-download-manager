@@ -74,6 +74,8 @@ export function DownloadProgressView({ gid }: DownloadProgressViewProps) {
   const [limiterKbps, setLimiterKbps] = useState(512);
   const [limiterLoaded, setLimiterLoaded] = useState(false);
   const [completionDialogAllowed, setCompletionDialogAllowed] = useState<boolean | null>(null);
+  const [isRetrying, setIsRetrying] = useState(false);
+  const [retryNotice, setRetryNotice] = useState<string | null>(null);
 
   const copiedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -285,6 +287,24 @@ export function DownloadProgressView({ gid }: DownloadProgressViewProps) {
     }
   }, [gid]);
 
+  const handleRetry = useCallback(async () => {
+    setIsRetrying(true);
+    setRetryNotice(null);
+    try {
+      if (isTauri()) {
+        const { emit } = await import("@tauri-apps/api/event");
+        await emit("progress-retry-download", { gid });
+        setRetryNotice("Retry requested in main window.");
+      } else {
+        setError("Retry requires the desktop main window.");
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to request retry.");
+    } finally {
+      setIsRetrying(false);
+    }
+  }, [gid]);
+
   const handleCloseWindow = useCallback(() => {
     if (isTauri()) {
       import("@tauri-apps/api/window")
@@ -423,6 +443,11 @@ export function DownloadProgressView({ gid }: DownloadProgressViewProps) {
             <span className="truncate">{error}</span>
           </div>
         )}
+        {retryNotice && !error && (
+          <div className="rounded-md border border-primary/30 bg-primary/10 px-2.5 py-1.5 text-xs text-primary">
+            {retryNotice}
+          </div>
+        )}
 
         {activeTab === "status" && (
           <DownloadStatusTab
@@ -448,6 +473,8 @@ export function DownloadProgressView({ gid }: DownloadProgressViewProps) {
             isTerminal={Boolean(isTerminal)}
             onTogglePause={() => void handleTogglePause()}
             onCancel={() => void handleCancel()}
+            onRetry={() => void handleRetry()}
+            isRetrying={isRetrying}
             onCloseWindow={handleCloseWindow}
           />
         )}

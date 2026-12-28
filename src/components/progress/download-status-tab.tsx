@@ -10,6 +10,7 @@ import {
   ChevronUp,
   FolderOpen,
   ExternalLink,
+  RefreshCw,
 } from "lucide-react";
 import type { Aria2Download } from "@/lib/aria2Client";
 import { formatBytes, openDownloadFile, revealDownloadInFolder } from "@/lib/downloadUiHelpers";
@@ -41,6 +42,8 @@ export interface DownloadStatusTabProps {
   isTerminal: boolean;
   onTogglePause: () => void;
   onCancel: () => void;
+  onRetry: () => void;
+  isRetrying?: boolean;
   onCloseWindow: () => void;
 }
 
@@ -67,6 +70,8 @@ export function DownloadStatusTab({
   isTerminal,
   onTogglePause,
   onCancel,
+  onRetry,
+  isRetrying = false,
   onCloseWindow,
 }: DownloadStatusTabProps) {
   const resumeLabel = resumeCap === "yes" ? "Yes" : resumeCap === "no" ? "No" : "Unknown";
@@ -97,19 +102,29 @@ export function DownloadStatusTab({
         </div>
 
         <span className="text-muted-foreground">Status:</span>
-        <span
-          className={`font-medium ${
-            download?.status === "complete"
-              ? "text-emerald-600 dark:text-emerald-400"
-              : download?.status === "error" || download?.status === "removed"
-                ? "text-destructive"
-                : download?.status === "paused"
-                  ? "text-amber-600 dark:text-amber-400"
-                  : "text-primary"
-          }`}
-        >
-          {statusLabel}
-        </span>
+        <div className="min-w-0">
+          <span
+            className={`font-medium ${
+              download?.status === "complete"
+                ? "text-emerald-600 dark:text-emerald-400"
+                : download?.status === "error" || download?.status === "removed"
+                  ? "text-destructive"
+                  : download?.status === "paused"
+                    ? "text-amber-600 dark:text-amber-400"
+                    : "text-primary"
+            }`}
+          >
+            {statusLabel}
+          </span>
+          {download?.status === "error" && download.errorMessage && (
+            <p
+              className="text-[11px] text-destructive/90 leading-snug truncate mt-0.5"
+              title={download.errorMessage}
+            >
+              {download.errorMessage}
+            </p>
+          )}
+        </div>
 
         <span className="text-muted-foreground">File size:</span>
         <span className="font-mono">{totalLength > 0 ? formatBytes(totalLength) : "Unknown"}</span>
@@ -216,6 +231,18 @@ export function DownloadStatusTab({
                       Pause
                     </>
                   )}
+                </Button>
+              )}
+              {download?.status === "error" && (
+                <Button
+                  type="button"
+                  size="sm"
+                  disabled={isRetrying}
+                  onClick={onRetry}
+                  className="h-7 px-2.5 text-xs gap-1"
+                >
+                  <RefreshCw className={`w-3 h-3 ${isRetrying ? "animate-spin" : ""}`} />
+                  {isRetrying ? "Retrying..." : "Retry"}
                 </Button>
               )}
               <Button

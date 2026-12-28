@@ -304,6 +304,13 @@ export function AppInitializer() {
         }
       };
 
+      const handleProgressRetry = (rawPayload: unknown) => {
+        const payload = rawPayload as Record<string, unknown> | null;
+        const gid = typeof payload?.gid === "string" ? payload.gid.trim() : "";
+        if (!gid) return;
+        void useAppStore.getState().redownload(gid);
+      };
+
       import("@tauri-apps/api/event")
         .then(async ({ listen }) => {
           if (!isRunning) return;
@@ -311,6 +318,7 @@ export function AppInitializer() {
             listen("browser-download", (event) => handleBrowserDownload(event.payload)),
             listen("browser-download-batch", (event) => handleBrowserDownloadBatch(event.payload)),
             listen("browser-grab-media", (event) => handleBrowserGrabMedia(event.payload)),
+            listen("progress-retry-download", (event) => handleProgressRetry(event.payload)),
           ]);
           if (!isRunning) {
             regs.forEach((f) => f());
