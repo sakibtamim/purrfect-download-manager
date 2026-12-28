@@ -53,6 +53,8 @@ export interface RawFormat {
   acodec?: string;
   vcodec?: string;
   abr?: number;
+  vbr?: number;
+  tbr?: number;
   format_id?: string;
   resolution?: string;
   format_note?: string;
@@ -84,13 +86,33 @@ const isExplicitOriginalOrDefault = (f: RawFormat): boolean => {
   return note.includes('original') || note.includes('default') || id.includes('original') || id.includes('default');
 };
 
-const getRawFormatSize = (f: RawFormat): number => f.filesize || f.filesize_approx || 0;
+const isPositiveFinite = (value: unknown): value is number =>
+  typeof value === 'number' && Number.isFinite(value) && value > 0;
+
+const getRawFormatBitrate = (f: RawFormat): number => {
+  if (isPositiveFinite(f.tbr)) return f.tbr;
+  const vbr = isPositiveFinite(f.vbr) ? f.vbr : 0;
+  const abr = isPositiveFinite(f.abr) ? f.abr : 0;
+  return vbr + abr;
+};
+
+const getRawFormatSize = (f: RawFormat, durationSec?: number): number => {
+  if (isPositiveFinite(f.filesize)) return f.filesize;
+  if (isPositiveFinite(f.filesize_approx)) return f.filesize_approx;
+  if (isPositiveFinite(durationSec)) {
+    const bitrateKbps = getRawFormatBitrate(f);
+    if (bitrateKbps > 0) {
+      return Math.round((bitrateKbps * 1000 * durationSec) / 8);
+    }
+  }
+  return 0;
+};
 
 /**
  * Discovers audio-only direct HTTP streams, selects the best candidate per normalized language,
  * and orders tracks with the primary/original track at index 0 (`isDefault: true`).
  */
-export function groupAudioTracksByLanguage(formats: RawFormat[]): YtDlpAudioTrack[] {
+export function groupAudioTracksByLanguage(formats: RawFormat[], durationSec?: number): YtDlpAudioTrack[] {
   const audioCandidates = formats.filter(
     (f) => f.acodec !== 'none' && f.vcodec === 'none' && Boolean(f.url) && isDirectHttp(f)
   );
@@ -130,7 +152,7 @@ export function groupAudioTracksByLanguage(formats: RawFormat[]): YtDlpAudioTrac
       const abrDiff = (b.abr || 0) - (a.abr || 0);
       if (abrDiff !== 0) return abrDiff;
 
-      return getRawFormatSize(b) - getRawFormatSize(a);
+      return getRawFormatSize(b, durationSec) - getRawFormatSize(a, durationSec);
     });
     winners.push(candidates[0]);
   }
@@ -168,7 +190,7 @@ export function groupAudioTracksByLanguage(formats: RawFormat[]): YtDlpAudioTrac
       ext,
       ...(f.acodec ? { acodec: f.acodec } : {}),
       ...(f.abr !== undefined ? { abr: f.abr } : {}),
-      fileSize: getRawFormatSize(f),
+      fileSize: getRawFormatSize(f, durationSec),
       language,
       iso639_2,
       label,
@@ -198,6 +220,14 @@ function formatResolutionFromDimensions(f: RawFormat): string {
   }
   if (typeof f.height === 'number' && f.height > 0) {
     return `${f.height}p`;
+  }
+  const formatId = f.format_id?.trim() || '';
+  if (/^sd(?:$|[_\-.])/i.test(formatId)) {
+    return 'SD';
+  }
+  const hdMatch = formatId.match(/^(hd|fhd|uhd)(?:$|[_\-.])/i);
+  if (hdMatch) {
+    return hdMatch[1].toUpperCase();
   }
   return 'Unknown';
 }
@@ -327,13 +357,14 @@ export const ytdlpClient = {
 
       const data = JSON.parse(stdout);
 
+      const durationSec = isPositiveFinite(data.duration) ? data.duration : 0;
       let availableFormats: YtDlpFormat[] = [];
       if (data.formats && Array.isArray(data.formats)) {
-        const groupedAudioTracks = groupAudioTracksByLanguage(data.formats as RawFormat[]);
+        const groupedAudioTracks = groupAudioTracksByLanguage(data.formats as RawFormat[], durationSec);
         const primaryAudioTrack = groupedAudioTracks[0];
         const totalAudioFileSize = groupedAudioTracks.reduce((sum, t) => sum + (t.fileSize || 0), 0);
 
-        availableFormats = data.formats
+        const formatCandidates: Array<{ format: YtDlpFormat; tbr: number }> = data.formats
           .filter((f: RawFormat) => f.vcodec !== 'none' && f.url && isDirectHttp(f))
           .map((f: RawFormat) => {
             const hasAudio = f.acodec !== 'none';
@@ -348,10 +379,10 @@ export const ytdlpClient = {
               sanitizedHeaders && Object.keys(sanitizedHeaders).length > 0
                 ? sanitizedHeaders
                 : undefined;
-            const videoFileSize = getRawFormatSize(f);
+            const videoFileSize = getRawFormatSize(f, durationSec);
             const combinedFileSize = videoFileSize + (!hasAudio ? totalAudioFileSize : 0);
 
-            return {
+            const format: YtDlpFormat = {
               format_id: f.format_id || 'unknown',
               ext: finalExt,
               resolution: formatResolutionFromDimensions(f),
@@ -364,17 +395,22 @@ export const ytdlpClient = {
               ...(!hasAudio && groupedAudioTracks.length > 0 ? { audioTracks: groupedAudioTracks } : {}),
               ...(httpHeaders ? { httpHeaders } : {}),
             };
+            return { format, tbr: getRawFormatBitrate(f) };
           });
-          
-        // Deduplicate formats with the same resolution (keep the highest filesize)
-        const uniqueFormats = new Map<string, YtDlpFormat>();
-        for (const f of availableFormats) {
-          const existing = uniqueFormats.get(f.resolution);
-          if (!existing || f.fileSize > existing.fileSize) {
-            uniqueFormats.set(f.resolution, f);
+
+        // Deduplicate formats with the same resolution (keep highest fileSize, then highest tbr)
+        const uniqueFormats = new Map<string, { format: YtDlpFormat; tbr: number }>();
+        for (const candidate of formatCandidates) {
+          const existing = uniqueFormats.get(candidate.format.resolution);
+          if (
+            !existing ||
+            candidate.format.fileSize > existing.format.fileSize ||
+            (candidate.format.fileSize === existing.format.fileSize && candidate.tbr > existing.tbr)
+          ) {
+            uniqueFormats.set(candidate.format.resolution, candidate);
           }
         }
-        availableFormats = Array.from(uniqueFormats.values());
+        availableFormats = Array.from(uniqueFormats.values(), (entry) => entry.format);
 
         // Sort by resolution descending
         availableFormats.sort((a, b) => {
@@ -387,7 +423,7 @@ export const ytdlpClient = {
       // Determine the best direct URL.
       // yt-dlp JSON has 'url' or 'requested_downloads' array depending on format requested.
       let directUrl = (data.url && isDirectHttp({ url: data.url, protocol: data.protocol })) ? data.url : undefined;
-      let fileSize = data.filesize || data.filesize_approx || 0;
+      let fileSize = getRawFormatSize(data as RawFormat, durationSec);
       let ext = data.ext || 'mp4';
 
       if (!directUrl && data.requested_downloads && data.requested_downloads.length > 0) {
@@ -396,12 +432,15 @@ export const ytdlpClient = {
           const firstDirect = reqDownload.requested_formats.find((f: RawFormat) => isDirectHttp(f));
           if (firstDirect) {
             directUrl = firstDirect.url;
-            fileSize = reqDownload.requested_formats.reduce((acc: number, f: RawFormat) => acc + (f.filesize || f.filesize_approx || 0), 0);
+            fileSize = reqDownload.requested_formats.reduce(
+              (acc: number, f: RawFormat) => acc + getRawFormatSize(f, durationSec),
+              0
+            );
             ext = reqDownload.ext || ext;
           }
         } else if (isDirectHttp(reqDownload)) {
           directUrl = reqDownload.url;
-          fileSize = reqDownload.filesize || reqDownload.filesize_approx || fileSize;
+          fileSize = getRawFormatSize(reqDownload as RawFormat, durationSec) || fileSize;
           ext = reqDownload.ext || ext;
         }
       }
@@ -411,6 +450,10 @@ export const ytdlpClient = {
         directUrl = availableFormats[0].url;
         fileSize = availableFormats[0].fileSize || fileSize;
         ext = availableFormats[0].ext || ext;
+      }
+
+      if (!fileSize && availableFormats.length > 0) {
+        fileSize = availableFormats.find((f) => f.url === directUrl)?.fileSize || availableFormats[0].fileSize || 0;
       }
 
       if (!directUrl) {
