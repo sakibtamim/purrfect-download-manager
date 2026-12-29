@@ -15,17 +15,20 @@ const SIDECAR_VERSIONS = {
   aria2: '1.36.0_2021.08.22',
 };
 
-// TODO(verify-upstream-sha256): Populate verified upstream SHA-256 digests from
-// official release metadata (e.g. yt-dlp SHA2-256SUMS, archive release hashes).
+// Sidecar SHA-256 digests:
+// - yt-dlp (2026.11.23): verified against official SHA2-256SUMS and GitHub release asset digests.
+// - ffmpeg-static (b4.4) and Aria2-Pro-Core (1.36.0_2021.08.22): pinned TOFU digests computed
+//   over HTTPS from the exact tagged release assets (neither release publishes checksum files
+//   or GitHub asset digests).
 // Downloads fail closed unless a valid digest matches OR --allow-unverified is passed.
 // Users may also supply overrides via env vars named PDM_SHA256_<UPPER_SNAKE_NAME>.
 const SIDECAR_SHA256 = {
-  'pdm-yt-dlp-x86_64-unknown-linux-gnu': null,
-  'pdm-yt-dlp-aarch64-unknown-linux-gnu': null,
-  'pdm-ffmpeg-x86_64-unknown-linux-gnu': null,
-  'pdm-ffmpeg-aarch64-unknown-linux-gnu': null,
-  'pdm-aria2c-x86_64-unknown-linux-gnu': null,
-  'pdm-aria2c-aarch64-unknown-linux-gnu': null,
+  'pdm-yt-dlp-x86_64-unknown-linux-gnu': '249ddb058234276bc449b9cd9492aad9f133bda5923c61a9e39983ae114ef17d',
+  'pdm-yt-dlp-aarch64-unknown-linux-gnu': 'fb847a2e4a9ddc8cf5fcfb4bb7f42ba8969ecf72068def0278074f9d300bd13c',
+  'pdm-ffmpeg-x86_64-unknown-linux-gnu': 'f406a5eb9cd03ed776fb215096dc52a1a401798b75ab72627ae82f367c9e714e',
+  'pdm-ffmpeg-aarch64-unknown-linux-gnu': '1d339661c6c5b8a4a728f731a66203211832fd7f49bcd4768ea2dd54ad4499f6',
+  'pdm-aria2c-x86_64-unknown-linux-gnu': 'be6219d91863c4ba1665af5a7cef0485e99faf0ee4c0168beab9e8c0bf894968',
+  'pdm-aria2c-aarch64-unknown-linux-gnu': 'bf33c10b378fddbcf12b01c876449a172ea4368213476ae5b424473402bf9dab',
 };
 
 // Map of sidecar binaries for Linux (EndeavourOS / Arch Linux focus)
