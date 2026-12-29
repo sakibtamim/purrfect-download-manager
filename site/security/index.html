@@ -1,0 +1,228 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark light">
+  <script>try{const t=localStorage.getItem("pdm-site-theme");if(t==="light"||t==="dark"){document.documentElement.dataset.theme=t;document.querySelector('meta[name="color-scheme"]').content=t;}}catch{}</script>
+  <title>Security — Purrfect Download Manager (PDM)</title>
+  <meta name="description" content="PDM security architecture, Native Messaging isolation, DNS-resolving SSRF checks, path traversal defenses, supported versions, and responsible disclosure SLA.">
+  <link rel="icon" type="image/png" sizes="32x32" href="../assets/brand/favicon-32.png">
+  <link rel="apple-touch-icon" sizes="128x128" href="../assets/brand/apple-touch-icon.png">
+  <link rel="stylesheet" href="../assets/styles.css">
+  <script type="module" src="../assets/app.js"></script>
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to main content</a>
+
+  <header class="site-header">
+    <nav class="container nav-inner" aria-label="Primary">
+      <a class="brand-link" href="../">
+        <img src="../assets/brand/pdm.png" alt="PDM mascot badge" width="32" height="32">
+        <span>PDM</span>
+        <span class="brand-sub">v0.1.2</span>
+      </a>
+      <ul class="nav-links">
+        <li><a href="../">Home</a></li>
+        <li><a href="../features/">Features</a></li>
+        <li><a href="../extension/">Extension</a></li>
+        <li><a href="../security/" aria-current="page">Security</a></li>
+        <li><a href="../roadmap/">Roadmap</a></li>
+        <li><a href="../brand/">Brand</a></li>
+        <li><a href="../downloads/">Downloads</a></li>
+        <li><a href="../docs/">Docs</a></li>
+        <li><a href="https://github.com/sakibtamim/purrfect-download-manager" target="_blank" rel="noopener noreferrer">GitHub <span aria-hidden="true">&#8599;</span></a></li>
+      </ul>
+      <div class="nav-actions">
+        <button type="button" class="theme-toggle" data-theme-toggle aria-label="Toggle color theme" aria-pressed="false">
+          <svg class="icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
+          <svg class="icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
+          <span class="theme-label">Light</span>
+        </button>
+        <button type="button" class="menu-toggle" data-menu-toggle aria-label="Open navigation menu" aria-expanded="false" aria-controls="mobile-drawer">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16"/></svg>
+        </button>
+      </div>
+    </nav>
+  </header>
+
+  <div id="mobile-drawer" class="mobile-drawer" data-mobile-drawer hidden>
+    <div class="mobile-drawer-panel">
+      <ul class="mobile-nav-list">
+        <li><a href="../">Home</a></li>
+        <li><a href="../features/">Features</a></li>
+        <li><a href="../extension/">Extension</a></li>
+        <li><a href="../security/" aria-current="page">Security</a></li>
+        <li><a href="../roadmap/">Roadmap</a></li>
+        <li><a href="../brand/">Brand</a></li>
+        <li><a href="../downloads/">Downloads</a></li>
+        <li><a href="../docs/">Docs</a></li>
+        <li><a href="https://github.com/sakibtamim/purrfect-download-manager" target="_blank" rel="noopener noreferrer">GitHub &#8599;</a></li>
+      </ul>
+    </div>
+  </div>
+
+  <main id="main">
+    <section class="page-hero">
+      <div class="container page-hero-inner">
+        <span class="eyebrow"><span class="dot" aria-hidden="true"></span> Security Policy</span>
+        <h1 class="page-title">Defense-in-depth for local IPC, sidecars, and disk writes.</h1>
+        <p class="lead">PDM treats every external URL, browser message, filename, and spawned binary as untrusted input. Here are our enforced invariants and how to report vulnerabilities responsibly.</p>
+        <div class="btn-row">
+          <a class="btn btn--primary" href="https://github.com/sakibtamim/purrfect-download-manager/security/advisories/new" target="_blank" rel="noopener noreferrer">Private Vulnerability Report &#8599;</a>
+          <a class="btn btn--secondary" href="https://github.com/sakibtamim/purrfect-download-manager/blob/develop/.github/SECURITY.md" target="_blank" rel="noopener noreferrer">Read SECURITY.md &#8599;</a>
+        </div>
+      </div>
+    </section>
+
+    <section class="section">
+      <div class="container">
+        <div class="section-header reveal">
+          <span class="eyebrow"><span class="dot" aria-hidden="true"></span> Defensive Invariants</span>
+          <h2 class="section-title">How every boundary is isolated.</h2>
+        </div>
+
+        <div class="grid grid--2 reveal">
+          <article class="card">
+            <div class="card-icon card-icon--ok"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg></div>
+            <h3>Native Messaging Only Extension Bridge</h3>
+            <p>The companion extension communicates exclusively via Native Messaging (<code>com.purrfectsoftwareltd.pdm</code>) into an owner-only (<code>0600</code>) Unix domain socket constrained by browser <code>allowed_origins</code> / <code>allowed_extensions</code> manifests. Zero localhost extension TCP port and zero pairing token copy-paste.</p>
+          </article>
+
+          <article class="card">
+            <div class="card-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg></div>
+            <h3>Single-Instance Advisory Locking</h3>
+            <p>Desktop processes acquire an advisory <code>flock</code> on a private per-user Unix domain socket under <code>$XDG_RUNTIME_DIR</code> to prevent local IPC hijacking or socket race conditions.</p>
+          </article>
+
+          <article class="card">
+            <div class="card-icon card-icon--violet"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4"/></svg></div>
+            <h3>Dynamic Aria2 Ports &amp; Ephemeral Tokens</h3>
+            <p><code>aria2c</code> JSON-RPC probes and binds free local loopback ports (<code>127.0.0.1:6800&ndash;6820</code>) behind a high-entropy, per-session <code>--rpc-secret</code> with zero wildcard CORS. Webview traffic routes through native Rust sockets via <code>@tauri-apps/plugin-http</code>.</p>
+          </article>
+
+          <article class="card">
+            <div class="card-icon card-icon--warn"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="4.93" y1="4.93" x2="19.07" y2="19.07"/></svg></div>
+            <h3>DNS-Resolving SSRF Defense</h3>
+            <p>Outbound proxy and fetch paths resolve target hostnames via DNS and reject loopback, private, and link-local IPv4/IPv6 ranges before opening connections.</p>
+          </article>
+
+          <article class="card">
+            <div class="card-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg></div>
+            <h3>Path Traversal &amp; Scoped Deletion</h3>
+            <p>Filename sanitization decodes multi-pass percent encodings, strips directory traversal sequences (<code>../</code>, <code>..\</code>), and removes trailing slashes. Deletion requests are strictly validated against configured download roots.</p>
+          </article>
+
+          <article class="card">
+            <div class="card-icon card-icon--ok"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg></div>
+            <h3>Strict Sidecar Argument Handling &amp; CSP</h3>
+            <p>Sidecars (<code>aria2c</code>, <code>yt-dlp</code>, <code>ffmpeg</code>) are invoked with hermetic argument arrays and verified SHA-256 digests during CI setup. Tauri enforces a strict CSP (<code>object-src 'none'; base-uri 'none'; frame-ancestors 'none'</code>).</p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section class="section section--tinted">
+      <div class="container grid grid--2">
+        <div class="reveal" style="display:grid;gap:1rem;align-content:start;">
+          <span class="eyebrow" style="justify-self:start;"><span class="dot" aria-hidden="true"></span> Supported Versions</span>
+          <h2 class="section-title">Active patch coverage</h2>
+          <div class="table-scroll">
+            <table class="data-table" style="min-width:20rem;">
+              <thead>
+                <tr>
+                  <th>Version</th>
+                  <th>Supported</th>
+                  <th>Notes</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td><code>0.1.x</code></td>
+                  <td><span class="badge badge--ok">Yes</span></td>
+                  <td>Active prerelease candidate series</td>
+                </tr>
+                <tr>
+                  <td><code>develop</code></td>
+                  <td><span class="badge badge--ok">Yes</span></td>
+                  <td>Active integration branch</td>
+                </tr>
+                <tr>
+                  <td><code>&lt; 0.1.0</code></td>
+                  <td><span class="badge badge--danger">No</span></td>
+                  <td>Legacy prototype builds</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="reveal" style="display:grid;gap:1rem;align-content:start;">
+          <span class="eyebrow" style="justify-self:start;"><span class="dot" aria-hidden="true"></span> Response SLA</span>
+          <h2 class="section-title">Coordinated disclosure</h2>
+          <div class="card">
+            <ul class="card-list">
+              <li><strong>Initial Acknowledgement:</strong> Within 48 hours of report receipt.</li>
+              <li><strong>Triage Assessment:</strong> Within 7 business days.</li>
+              <li><strong>Remediation &amp; Disclosure:</strong> Once validated and built across supported targets, a patch is released with credited advisory attribution.</li>
+            </ul>
+            <p style="margin-top:0.4rem;">Prefer GitHub Private Vulnerability Reporting. If unavailable, email <code>sakib.tamim@gmail.com</code> with subject <code>[PDM Security] Vulnerability Report: &lt;Brief Description&gt;</code>.</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="section">
+      <div class="container">
+        <div class="callout reveal">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4M12 8h.01"/></svg>
+          <div>
+            <strong>What to include in a report:</strong> Affected component (<code>src-tauri</code> backend, Next.js frontend, Native Messaging host/relay, or browser extension), vulnerability class, minimal reproduction steps or PoC, and impact notes if known.
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container">
+      <div class="footer-grid">
+        <div class="footer-brand">
+          <img class="footer-brand-logo" src="../assets/brand/pdm_logo.png" alt="Purrfect Download Manager wordmark" width="1024" height="288">
+          <p>Fast, reliable, local-first desktop download manager built with Tauri v2, Next.js 16, aria2, yt-dlp, and ffmpeg.</p>
+        </div>
+        <div class="footer-col">
+          <h2>Product</h2>
+          <ul>
+            <li><a href="../features/">Features</a></li>
+            <li><a href="../extension/">Extension</a></li>
+            <li><a href="../downloads/">Downloads</a></li>
+            <li><a href="../roadmap/">Roadmap</a></li>
+          </ul>
+        </div>
+        <div class="footer-col">
+          <h2>Trust &amp; Docs</h2>
+          <ul>
+            <li><a href="../docs/">Documentation</a></li>
+            <li><a href="../security/">Security Policy</a></li>
+            <li><a href="../brand/">Brand Kit</a></li>
+          </ul>
+        </div>
+        <div class="footer-col">
+          <h2>Project</h2>
+          <ul>
+            <li><a href="https://github.com/sakibtamim/purrfect-download-manager" target="_blank" rel="noopener noreferrer">GitHub Repository &#8599;</a></li>
+            <li><a href="https://github.com/sakibtamim/purrfect-download-manager/releases" target="_blank" rel="noopener noreferrer">Releases &#8599;</a></li>
+            <li><a href="https://github.com/sakibtamim/purrfect-download-manager/security/advisories/new" target="_blank" rel="noopener noreferrer">Report a Vulnerability &#8599;</a></li>
+            <li><a href="https://github.com/sakibtamim/purrfect-download-manager/blob/develop/LICENSE" target="_blank" rel="noopener noreferrer">Apache-2.0 License &#8599;</a></li>
+          </ul>
+        </div>
+      </div>
+      <div class="footer-bottom">
+        <span>&copy; 2026 Purrfect Software Limited &middot; Apache License 2.0</span>
+        <span>Current series: <code>v0.1.2-rc2</code></span>
+      </div>
+    </div>
+  </footer>
+</body>
+</html>

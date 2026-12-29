@@ -1,0 +1,201 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark light">
+  <script>try{const t=localStorage.getItem("pdm-site-theme");if(t==="light"||t==="dark"){document.documentElement.dataset.theme=t;document.querySelector('meta[name="color-scheme"]').content=t;}}catch{}</script>
+  <title>Roadmap — Purrfect Download Manager (PDM)</title>
+  <meta name="description" content="Strategic milestones for Purrfect Download Manager from core sidecar architecture through Native Messaging, bandwidth scheduling, BitTorrent, and multi-device sync.">
+  <link rel="icon" type="image/png" sizes="32x32" href="../assets/brand/favicon-32.png">
+  <link rel="apple-touch-icon" sizes="128x128" href="../assets/brand/apple-touch-icon.png">
+  <link rel="stylesheet" href="../assets/styles.css">
+  <script type="module" src="../assets/app.js"></script>
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to main content</a>
+
+  <header class="site-header">
+    <nav class="container nav-inner" aria-label="Primary">
+      <a class="brand-link" href="../">
+        <img src="../assets/brand/pdm.png" alt="PDM mascot badge" width="32" height="32">
+        <span>PDM</span>
+        <span class="brand-sub">v0.1.2</span>
+      </a>
+      <ul class="nav-links">
+        <li><a href="../">Home</a></li>
+        <li><a href="../features/">Features</a></li>
+        <li><a href="../extension/">Extension</a></li>
+        <li><a href="../security/">Security</a></li>
+        <li><a href="../roadmap/" aria-current="page">Roadmap</a></li>
+        <li><a href="../brand/">Brand</a></li>
+        <li><a href="../downloads/">Downloads</a></li>
+        <li><a href="../docs/">Docs</a></li>
+        <li><a href="https://github.com/sakibtamim/purrfect-download-manager" target="_blank" rel="noopener noreferrer">GitHub <span aria-hidden="true">&#8599;</span></a></li>
+      </ul>
+      <div class="nav-actions">
+        <button type="button" class="theme-toggle" data-theme-toggle aria-label="Toggle color theme" aria-pressed="false">
+          <svg class="icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
+          <svg class="icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
+          <span class="theme-label">Light</span>
+        </button>
+        <button type="button" class="menu-toggle" data-menu-toggle aria-label="Open navigation menu" aria-expanded="false" aria-controls="mobile-drawer">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16"/></svg>
+        </button>
+      </div>
+    </nav>
+  </header>
+
+  <div id="mobile-drawer" class="mobile-drawer" data-mobile-drawer hidden>
+    <div class="mobile-drawer-panel">
+      <ul class="mobile-nav-list">
+        <li><a href="../">Home</a></li>
+        <li><a href="../features/">Features</a></li>
+        <li><a href="../extension/">Extension</a></li>
+        <li><a href="../security/">Security</a></li>
+        <li><a href="../roadmap/" aria-current="page">Roadmap</a></li>
+        <li><a href="../brand/">Brand</a></li>
+        <li><a href="../downloads/">Downloads</a></li>
+        <li><a href="../docs/">Docs</a></li>
+        <li><a href="https://github.com/sakibtamim/purrfect-download-manager" target="_blank" rel="noopener noreferrer">GitHub &#8599;</a></li>
+      </ul>
+    </div>
+  </div>
+
+  <main id="main">
+    <section class="page-hero">
+      <div class="container page-hero-inner">
+        <span class="eyebrow"><span class="dot" aria-hidden="true"></span> Delivery Horizons</span>
+        <h1 class="page-title">Where PDM has shipped &mdash; and where it&rsquo;s heading.</h1>
+        <p class="lead">Mirrored from <code>ROADMAP.md</code> and recent integration milestones on <code>develop</code>, from core sidecar foundations through scheduling, BitTorrent, and remote mesh control.</p>
+      </div>
+    </section>
+
+    <section class="section">
+      <div class="container timeline">
+        <article class="milestone-card reveal">
+          <div class="milestone-meta">
+            <span class="milestone-index">MILESTONE 1</span>
+            <span class="badge badge--ok">Completed</span>
+          </div>
+          <div class="milestone-body">
+            <h2>Core Architecture &amp; Native Sidecars</h2>
+            <p>Established the foundational Tauri v2 + Next.js App Router core, decoupled sidecar lifecycle, and end-to-end download workflows.</p>
+            <ul class="card-list">
+              <li>Hybrid desktop foundation running React 19 and Rust.</li>
+              <li>Decoupled <code>pdm-aria2c</code>, <code>pdm-yt-dlp</code>, and <code>pdm-ffmpeg</code> sidecar orchestration.</li>
+              <li>JSON-backed atomic queue persistence every 10 seconds.</li>
+              <li>Collision-safe renaming, deep deletion, site grabber, Safe Browsing evaluation, tray lifecycle, and autostart.</li>
+            </ul>
+          </div>
+        </article>
+
+        <article class="milestone-card reveal">
+          <div class="milestone-meta">
+            <span class="milestone-index">MILESTONE 2</span>
+            <span class="badge badge--ok">Completed</span>
+          </div>
+          <div class="milestone-body">
+            <h2>Compact Responsive UI, Security Hardening &amp; Native Grabber</h2>
+            <p>Delivered compact desktop density, dual-engine browser support, Wayland reliability, and migrated the extension bridge to Native Messaging.</p>
+            <ul class="card-list">
+              <li><code>700&times;450</code> minimum viewport (<code>920&times;560</code> default) with zero horizontal scroll and Table/Card views.</li>
+              <li>Slide-over inspector drawer and standalone per-GID progress window (<code>/progress?gid=...</code>) with unified PDM chrome.</li>
+              <li>Dual-engine MV3 extension (Chromium &amp; Firefox Gecko 109+) with floating &ldquo;Download with PDM&rdquo; media grabber.</li>
+              <li>Upgraded to Native Messaging (<code>com.purrfectsoftwareltd.pdm</code>) over an owner-only (<code>0600</code>) Unix socket with <code>flock</code> &mdash; replacing local extension TCP ports and pairing tokens.</li>
+              <li>DNS-resolving SSRF checks, live taskbar/tray stats, View Transitions theme switching, and Wayland resize grip recovery.</li>
+              <li>Quality baseline: 252+ Vitest unit tests and 63+ Rust backend tests.</li>
+            </ul>
+          </div>
+        </article>
+
+        <article class="milestone-card reveal">
+          <div class="milestone-meta">
+            <span class="milestone-index">MILESTONE 3</span>
+            <span class="badge badge--warn">Planned</span>
+            <span class="mockup-caption">Medium resolution</span>
+          </div>
+          <div class="milestone-body">
+            <h2>Bandwidth Scheduling, Proxy Pools &amp; BitTorrent Expansion</h2>
+            <p>Enterprise-grade network controls, protocol expansions, and granular queue scheduling boundaries.</p>
+            <ul class="card-list">
+              <li><strong>Granular Bandwidth Scheduler:</strong> Time-of-day throttle rules (peak vs. off-peak) and priority queues with dynamic connection allocation.</li>
+              <li><strong>Proxy Pools &amp; Dynamic Routing:</strong> SOCKS5 / HTTP(S) configuration, per-domain routing, automatic failover, and keychain credentials.</li>
+              <li><strong>BitTorrent Protocol Expansion:</strong> Torrent &amp; magnet link ingestion via <code>aria2</code>, sequential piece previewing, seed ratios, peer blocklists, and tracker dashboard.</li>
+              <li><strong>Batch Metadata Extraction:</strong> Multi-URL clipboard parser with filetype categorization and granular <code>yt-dlp</code> codec/subtitle selector modal.</li>
+            </ul>
+          </div>
+        </article>
+
+        <article class="milestone-card reveal">
+          <div class="milestone-meta">
+            <span class="milestone-index">MILESTONE 4</span>
+            <span class="badge badge--violet">Vision</span>
+            <span class="mockup-caption">Long-range</span>
+          </div>
+          <div class="milestone-body">
+            <h2>Multi-Device Sync &amp; Cross-Platform Mobile Companions</h2>
+            <p>Long-range exploration of distributed queue management, headless deployments, and mobile link dispatch.</p>
+            <ul class="card-list">
+              <li><strong>PDM Remote Mesh (Knot Integration):</strong> End-to-end encrypted remote queue control and headless daemon mode for NAS, home server, and Raspberry Pi hosts.</li>
+              <li><strong>Mobile Companion Apps:</strong> Lightweight Android and iOS companions for sending links to desktop queues and monitoring transfer progress.</li>
+              <li><strong>Cloud Storage Relay:</strong> Optional post-download push pipelines to private S3, WebDAV, or Nextcloud storage targets.</li>
+            </ul>
+          </div>
+        </article>
+      </div>
+    </section>
+
+    <section class="section section--tinted section--tight">
+      <div class="container" style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:1rem;">
+        <p class="lead">Want to follow active PRs or propose an issue?</p>
+        <div class="btn-row">
+          <a class="btn btn--secondary" href="https://github.com/sakibtamim/purrfect-download-manager/issues" target="_blank" rel="noopener noreferrer">Browse Issues &#8599;</a>
+          <a class="btn btn--primary" href="https://github.com/sakibtamim/purrfect-download-manager/blob/develop/ROADMAP.md" target="_blank" rel="noopener noreferrer">View ROADMAP.md &#8599;</a>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container">
+      <div class="footer-grid">
+        <div class="footer-brand">
+          <img class="footer-brand-logo" src="../assets/brand/pdm_logo.png" alt="Purrfect Download Manager wordmark" width="1024" height="288">
+          <p>Fast, reliable, local-first desktop download manager built with Tauri v2, Next.js 16, aria2, yt-dlp, and ffmpeg.</p>
+        </div>
+        <div class="footer-col">
+          <h2>Product</h2>
+          <ul>
+            <li><a href="../features/">Features</a></li>
+            <li><a href="../extension/">Extension</a></li>
+            <li><a href="../downloads/">Downloads</a></li>
+            <li><a href="../roadmap/">Roadmap</a></li>
+          </ul>
+        </div>
+        <div class="footer-col">
+          <h2>Trust &amp; Docs</h2>
+          <ul>
+            <li><a href="../docs/">Documentation</a></li>
+            <li><a href="../security/">Security Policy</a></li>
+            <li><a href="../brand/">Brand Kit</a></li>
+          </ul>
+        </div>
+        <div class="footer-col">
+          <h2>Project</h2>
+          <ul>
+            <li><a href="https://github.com/sakibtamim/purrfect-download-manager" target="_blank" rel="noopener noreferrer">GitHub Repository &#8599;</a></li>
+            <li><a href="https://github.com/sakibtamim/purrfect-download-manager/releases" target="_blank" rel="noopener noreferrer">Releases &#8599;</a></li>
+            <li><a href="https://github.com/sakibtamim/purrfect-download-manager/security/advisories/new" target="_blank" rel="noopener noreferrer">Report a Vulnerability &#8599;</a></li>
+            <li><a href="https://github.com/sakibtamim/purrfect-download-manager/blob/develop/LICENSE" target="_blank" rel="noopener noreferrer">Apache-2.0 License &#8599;</a></li>
+          </ul>
+        </div>
+      </div>
+      <div class="footer-bottom">
+        <span>&copy; 2026 Purrfect Software Limited &middot; Apache License 2.0</span>
+        <span>Current series: <code>v0.1.2-rc2</code></span>
+      </div>
+    </div>
+  </footer>
+</body>
+</html>
