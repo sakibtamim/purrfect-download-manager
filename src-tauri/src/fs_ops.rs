@@ -602,6 +602,15 @@ pub fn delete_downloaded_file(
     )
 }
 
+/// Builds an `xdg-open` command without `--`, which `xdg-open` rejects as an unexpected option.
+/// Callers pass validated absolute canonical paths, so arguments always start with `/` on Unix.
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+fn build_xdg_open_command(target: &std::path::Path) -> std::process::Command {
+    let mut cmd = std::process::Command::new("xdg-open");
+    cmd.arg(target);
+    cmd
+}
+
 #[tauri::command]
 pub fn open_file(app: tauri::AppHandle, path: String) -> Result<(), String> {
     let allowed_roots = resolve_allowed_download_roots(&app);
@@ -653,9 +662,7 @@ pub fn open_file(app: tauri::AppHandle, path: String) -> Result<(), String> {
 
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
-        std::process::Command::new("xdg-open")
-            .arg("--")
-            .arg(&canonical)
+        build_xdg_open_command(&canonical)
             .spawn()
             .map_err(|e| format!("Failed to open file via xdg-open: {}", e))?;
     }
@@ -693,9 +700,7 @@ pub fn reveal_in_folder(app: tauri::AppHandle, path: String) -> Result<(), Strin
         } else {
             canonical.parent().unwrap_or(canonical.as_path())
         };
-        std::process::Command::new("xdg-open")
-            .arg("--")
-            .arg(parent)
+        build_xdg_open_command(parent)
             .spawn()
             .map_err(|e| format!("Failed to open folder via xdg-open: {}", e))?;
     }
@@ -1207,5 +1212,15 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(temp_dir);
+    }
+
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    #[test]
+    fn test_build_xdg_open_command_omits_double_dash() {
+        let target = std::path::Path::new("/tmp/Downloads/example file.mp4");
+        let cmd = build_xdg_open_command(target);
+        assert_eq!(cmd.get_program(), "xdg-open");
+        let args: Vec<&std::ffi::OsStr> = cmd.get_args().collect();
+        assert_eq!(args, vec![target.as_os_str()]);
     }
 }
