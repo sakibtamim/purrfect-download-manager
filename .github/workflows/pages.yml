@@ -7,6 +7,8 @@ on:
     paths:
       - 'site/**'
       - '.github/workflows/pages.yml'
+  release:
+    types: [published]
   workflow_dispatch:
 
 permissions:
@@ -34,11 +36,62 @@ jobs:
       - name: Setup Pages
         uses: actions/configure-pages@v5
 
+      - name: Stage site with latest published release tag
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          EVENT_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          set -euo pipefail
+          rm -rf _site_build
+          cp -a site _site_build
+          if [ "${GITHUB_EVENT_NAME}" = "release" ] && [ -n "${EVENT_TAG}" ]; then
+            LATEST_TAG="${EVENT_TAG}"
+          else
+            LATEST_TAG="$(gh release list --repo "${REPO}" --limit 1 --json tagName --jq '.[0].tagName // ""')"
+          fi
+          if [ -n "${LATEST_TAG}" ]; then
+            if ! [[ "${LATEST_TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+              echo "Invalid release tag format: ${LATEST_TAG}" >&2
+              exit 1
+            fi
+            BASE_VERSION="${LATEST_TAG%%-*}"
+            LATEST_TAG="${LATEST_TAG}" BASE_VERSION="${BASE_VERSION}" node -e '
+              const fs = require("fs");
+              const path = require("path");
+              const tag = process.env.LATEST_TAG;
+              const base = process.env.BASE_VERSION;
+              const root = "_site_build";
+              let updated = 0;
+              function walk(dir) {
+                for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+                  const full = path.join(dir, entry.name);
+                  if (entry.isDirectory()) {
+                    walk(full);
+                  } else if (entry.isFile() && entry.name.endsWith(".html")) {
+                    const before = fs.readFileSync(full, "utf8");
+                    const after = before
+                      .replaceAll("v0.1.2-rc2", tag)
+                      .replaceAll("<span class=\"brand-sub\">v0.1.2</span>", `<span class="brand-sub">${base}</span>`);
+                    if (after !== before) {
+                      fs.writeFileSync(full, after, "utf8");
+                      updated++;
+                    }
+                  }
+                }
+              }
+              walk(root);
+              console.log(`Updated ${updated} HTML file(s) with release tag ${tag} (base ${base}).`);
+            '
+          else
+            echo "No published release tag found; keeping site defaults."
+          fi
+
       # TODO(pin-sha): pin actions/upload-pages-artifact@v3 to full 40-char commit SHA
       - name: Upload static site artifact
         uses: actions/upload-pages-artifact@v3
         with:
-          path: site
+          path: _site_build
 
       # TODO(pin-sha): pin actions/deploy-pages@v4 to full 40-char commit SHA
       - name: Deploy to GitHub Pages
