@@ -43,6 +43,22 @@ export function hasTauriIpc(): boolean {
 }
 
 /**
+ * Returns true when running inside Tauri's `"main"` window (or when window
+ * metadata is absent in legacy test mocks). Returns false outside Tauri or
+ * inside secondary windows such as `"progress-*"` that lack main-window
+ * capabilities like `autostart:default`.
+ */
+export function isMainTauriWindow(): boolean {
+  if (!isTauri()) return false;
+  const label = (
+    window as unknown as {
+      __TAURI_INTERNALS__?: { metadata?: { currentWindow?: { label?: string } } };
+    }
+  ).__TAURI_INTERNALS__?.metadata?.currentWindow?.label;
+  return label === undefined || label === 'main';
+}
+
+/**
  * Returns true on Windows user agents / platforms.
  */
 export function isWindows(): boolean {

@@ -101,6 +101,22 @@ describe('settingsSlice - autostart sync', () => {
     });
   });
 
+  it('skips autostart check and tray sync on initSettings in non-main windows', async () => {
+    (globalThis as unknown as { window: unknown }).window = {
+      __TAURI_INTERNALS__: {
+        metadata: { currentWindow: { label: 'progress-805ad8f455e06daf' } },
+      },
+    };
+
+    const useTestStore = create<SettingsSlice>()((set, get, api) =>
+      createSettingsSlice(set, get as () => DownloadState, api as unknown as StoreApi<DownloadState>)
+    );
+
+    await useTestStore.getState().initSettings();
+    expect(autostartPlugin.isEnabled).not.toHaveBeenCalled();
+    expect(coreApi.invoke).not.toHaveBeenCalledWith('sync_tray_autostart', expect.anything());
+  });
+
   it('updates aria2 default download dir when setDefaultDownloadDir is called', async () => {
     const { aria2Client } = await import('@/lib/aria2Client');
     const useTestStore = create<SettingsSlice>()((set, get, api) =>

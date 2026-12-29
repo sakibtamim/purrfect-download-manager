@@ -1,7 +1,7 @@
 import type { StateCreator } from 'zustand';
 import { enable as enableAutostart, disable as disableAutostart, isEnabled as isAutostartEnabled } from '@tauri-apps/plugin-autostart';
 import { aria2Client } from '@/lib/aria2Client';
-import { isTauri } from '@/lib/platform';
+import { isMainTauriWindow, isTauri } from '@/lib/platform';
 import { getSettingsStore, _resetSettingsStoreForTesting } from '@/lib/settingsStore';
 import type { SpeedUnit } from '@/lib/utils';
 import type { DownloadState } from '../types';
@@ -90,11 +90,15 @@ export const createSettingsSlice: StateCreator<DownloadState, [], [], SettingsSl
       const showCompletionDialog =
         storedShowCompletionDialog !== null && storedShowCompletionDialog !== undefined ? storedShowCompletionDialog : true;
 
-      let autoStartEnabled = false;
-      try {
-        autoStartEnabled = await isAutostartEnabled();
-      } catch (err) {
-        console.warn('Failed to check autostart status:', err);
+      const shouldSyncAutostart = isMainTauriWindow();
+      let autoStartEnabled = get().autoStart;
+      if (shouldSyncAutostart) {
+        autoStartEnabled = false;
+        try {
+          autoStartEnabled = await isAutostartEnabled();
+        } catch (err) {
+          console.warn('Failed to check autostart status:', err);
+        }
       }
 
       set({
@@ -112,7 +116,7 @@ export const createSettingsSlice: StateCreator<DownloadState, [], [], SettingsSl
         showCompletionDialog,
       });
 
-      if (isTauri()) {
+      if (shouldSyncAutostart) {
         import('@tauri-apps/api/core').then(({ invoke }) => {
           invoke('sync_tray_autostart', { enabled: autoStartEnabled }).catch(console.warn);
         }).catch(console.warn);
