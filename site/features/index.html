@@ -1,0 +1,290 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark light">
+  <script>try{const t=localStorage.getItem("pdm-site-theme");if(t==="light"||t==="dark"){document.documentElement.dataset.theme=t;document.querySelector('meta[name="color-scheme"]').content=t;}}catch{}</script>
+  <title>Features — Purrfect Download Manager (PDM)</title>
+  <meta name="description" content="Explore PDM's multi-connection aria2 transfer engine, multi-drive discovery, yt-dlp + ffmpeg media muxing, standalone progress window, and OS integration.">
+  <link rel="icon" type="image/png" sizes="32x32" href="../assets/brand/favicon-32.png">
+  <link rel="apple-touch-icon" sizes="128x128" href="../assets/brand/apple-touch-icon.png">
+  <link rel="stylesheet" href="../assets/styles.css">
+  <script type="module" src="../assets/app.js"></script>
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to main content</a>
+
+  <header class="site-header">
+    <nav class="container nav-inner" aria-label="Primary">
+      <a class="brand-link" href="../">
+        <img src="../assets/brand/pdm.png" alt="PDM mascot badge" width="32" height="32">
+        <span>PDM</span>
+        <span class="brand-sub">v0.1.2</span>
+      </a>
+      <ul class="nav-links">
+        <li><a href="../">Home</a></li>
+        <li><a href="../features/" aria-current="page">Features</a></li>
+        <li><a href="../extension/">Extension</a></li>
+        <li><a href="../security/">Security</a></li>
+        <li><a href="../roadmap/">Roadmap</a></li>
+        <li><a href="../brand/">Brand</a></li>
+        <li><a href="../downloads/">Downloads</a></li>
+        <li><a href="../docs/">Docs</a></li>
+        <li><a href="https://github.com/sakibtamim/purrfect-download-manager" target="_blank" rel="noopener noreferrer">GitHub <span aria-hidden="true">&#8599;</span></a></li>
+      </ul>
+      <div class="nav-actions">
+        <button type="button" class="theme-toggle" data-theme-toggle aria-label="Toggle color theme" aria-pressed="false">
+          <svg class="icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
+          <svg class="icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
+          <span class="theme-label">Light</span>
+        </button>
+        <button type="button" class="menu-toggle" data-menu-toggle aria-label="Open navigation menu" aria-expanded="false" aria-controls="mobile-drawer">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16"/></svg>
+        </button>
+      </div>
+    </nav>
+  </header>
+
+  <div id="mobile-drawer" class="mobile-drawer" data-mobile-drawer hidden>
+    <div class="mobile-drawer-panel">
+      <ul class="mobile-nav-list">
+        <li><a href="../">Home</a></li>
+        <li><a href="../features/" aria-current="page">Features</a></li>
+        <li><a href="../extension/">Extension</a></li>
+        <li><a href="../security/">Security</a></li>
+        <li><a href="../roadmap/">Roadmap</a></li>
+        <li><a href="../brand/">Brand</a></li>
+        <li><a href="../downloads/">Downloads</a></li>
+        <li><a href="../docs/">Docs</a></li>
+        <li><a href="https://github.com/sakibtamim/purrfect-download-manager" target="_blank" rel="noopener noreferrer">GitHub &#8599;</a></li>
+      </ul>
+    </div>
+  </div>
+
+  <main id="main">
+    <section class="page-hero">
+      <div class="container page-hero-inner">
+        <span class="eyebrow"><span class="dot" aria-hidden="true"></span> Capabilities</span>
+        <h1 class="page-title">Engineered for throughput, control, and compact desktops.</h1>
+        <p class="lead">Every capability in PDM maps directly to real desktop needs: segmented transfers, reliable persistence, drive-aware storage, media extraction, and clean native OS integration.</p>
+      </div>
+    </section>
+
+    <!-- Core Transfer Engine -->
+    <section class="section" id="engine">
+      <div class="container">
+        <div class="section-header reveal">
+          <span class="eyebrow"><span class="dot" aria-hidden="true"></span> Core Transfer Engine</span>
+          <h2 class="section-title">Parallel speed without brittle state.</h2>
+        </div>
+        <div class="grid grid--2 reveal">
+          <article class="card">
+            <div class="card-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M13 2 3 14h9l-1 8 10-12h-9l1-8z"/></svg></div>
+            <h3>Multi-Connection Acceleration</h3>
+            <p>PDM delegates file transfers to <code>aria2c</code>, dynamically splitting payloads across multiple parallel connections per server to saturate available bandwidth.</p>
+          </article>
+          <article class="card">
+            <div class="card-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg></div>
+            <h3>Global &amp; Per-Download Speed Limiter</h3>
+            <p>Throttle bandwidth directly from the dashboard header or inside each task&rsquo;s standalone progress window (<code>KiB/s</code> or <code>MiB/s</code>) without interrupting active transfers.</p>
+          </article>
+          <article class="card">
+            <div class="card-icon card-icon--ok"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><polyline points="17 21 17 13 7 13 7 21"/></svg></div>
+            <h3>Persistent Session State</h3>
+            <p>Active queues and metadata atomically persist to disk every 10 seconds so downloads pause, recover, and resume seamlessly across application restarts.</p>
+          </article>
+          <article class="card">
+            <div class="card-icon card-icon--warn"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6M14 11v6"/></svg></div>
+            <h3>Collision-Safe Renaming &amp; Safe Deep Delete</h3>
+            <p>Prevents silent overwrites via <code>(1)</code>, <code>(2)</code> numbering. Optional physical deletion cleanly removes primary files, companion streams, <code>.aria2</code> control files, and isolated directories strictly inside allowed roots.</p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- Multi-Drive & Storage -->
+    <section class="section section--tinted" id="storage">
+      <div class="container">
+        <div class="section-header reveal">
+          <span class="eyebrow"><span class="dot" aria-hidden="true"></span> Multi-Drive &amp; Storage</span>
+          <h2 class="section-title">Save straight to the right volume on the first click.</h2>
+        </div>
+        <div class="grid grid--2 reveal">
+          <article class="card">
+            <h3>Dynamic Drive Discovery</h3>
+            <ul class="card-list">
+              <li>Probes mounted physical volumes on Linux (<code>/mnt/*</code>, <code>/run/media/*</code>, <code>$HOME</code>, <code>/</code>).</li>
+              <li>Supports Windows drive letters (<code>C:\</code>, <code>D:\</code>) and macOS volumes (<code>/Volumes/*</code>).</li>
+              <li>Unescapes real filesystem labels from <code>/dev/disk/by-label/*</code>.</li>
+            </ul>
+          </article>
+          <article class="card">
+            <h3>Live Metrics &amp; Portal Breakout</h3>
+            <ul class="card-list">
+              <li>Queries live free and total space via OS filesystem stats (<code>statvfs</code>).</li>
+              <li>Interactive quick-select drive pills inside the download confirmation modal and settings.</li>
+              <li>Seeds folder dialogs with <code>defaultPath</code> to avoid getting trapped in <code>$HOME</code> on desktop portals.</li>
+            </ul>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- Media Extraction -->
+    <section class="section" id="media">
+      <div class="container">
+        <div class="section-header reveal">
+          <span class="eyebrow"><span class="dot" aria-hidden="true"></span> Media Extraction &amp; Web Tools</span>
+          <h2 class="section-title">From page link to muxed MP4.</h2>
+        </div>
+        <div class="grid grid--3 reveal">
+          <article class="card">
+            <div class="card-icon card-icon--violet"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polygon points="5 3 19 12 5 21 5 3"/></svg></div>
+            <h3>Stream Extraction</h3>
+            <p>Paste media links into Web Tools; PDM invokes <code>yt-dlp</code> to resolve direct streams and safely skips failed webpage responses instead of staging bogus files.</p>
+          </article>
+          <article class="card">
+            <div class="card-icon card-icon--violet"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h10"/></svg></div>
+            <h3>Adaptive Stream Muxing</h3>
+            <p>Detects split high-definition video and audio tracks, pulls both concurrently via <code>aria2</code>, and multiplexes them into clean <code>.mp4</code> containers using <code>ffmpeg</code>.</p>
+          </article>
+          <article class="card">
+            <div class="card-icon card-icon--violet"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg></div>
+            <h3>Site Asset Grabber</h3>
+            <p>Crawls web pages over native desktop HTTP channels to discover downloadable media, archives, and documents ready for batch queuing.</p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- Desktop & OS Integration -->
+    <section class="section section--tinted" id="desktop">
+      <div class="container">
+        <div class="section-header reveal">
+          <span class="eyebrow"><span class="dot" aria-hidden="true"></span> Desktop &amp; OS Integration</span>
+          <h2 class="section-title">Feels native on Linux, macOS, and Windows.</h2>
+        </div>
+
+        <div class="table-scroll reveal">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Integration</th>
+                <th>Behavior</th>
+                <th>Details</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>Standalone Progress Window</strong></td>
+                <td>Per-GID window at <code>/progress?gid=&lt;hex&gt;</code> with 3 tabs: Download status, Speed Limiter, and Options on completion.</td>
+                <td>Unified PDM chrome, fit-to-content height, Retry action with <code>aria2</code> error message surfacing.</td>
+              </tr>
+              <tr>
+                <td><strong>Slide-Over Inspector</strong></td>
+                <td>Full-height drawer displaying chunk progress, headers, transfer metrics, and connection status.</td>
+                <td>One-click file reveal via Explorer, Finder, or <code>xdg-open</code>.</td>
+              </tr>
+              <tr>
+                <td><strong>System Tray &amp; Taskbar</strong></td>
+                <td>Live taskbar/dock progress bar, pause/error states, and dynamic tray menu with transfer rates and quick controls.</td>
+                <td>Closing the main window cleanly minimizes to tray; bidirectional autostart sync.</td>
+              </tr>
+              <tr>
+                <td><strong>Dual Layout Modes</strong></td>
+                <td>Switch seamlessly between high-density tabular view and rich card grid view.</td>
+                <td>Zero horizontal scroll down to <code>700&times;450</code> (<code>920&times;560</code> default).</td>
+              </tr>
+              <tr>
+                <td><strong>Theme Engine</strong></td>
+                <td>Instant light, dark, and system switching using the native View Transitions API.</td>
+                <td>Honors <code>prefers-reduced-motion</code> automatically.</td>
+              </tr>
+              <tr>
+                <td><strong>Google Safe Browsing</strong></td>
+                <td>Optional automated URL threat inspection before download staging.</td>
+                <td>Paired with native desktop notifications for completion and failures.</td>
+              </tr>
+              <tr>
+                <td><strong>Wayland Resize Recovery</strong></td>
+                <td>Programmatically cycles resizability state after visibility restores.</td>
+                <td>Prevents Wayland window decoration resize grip hitbox drops.</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- Stack Table -->
+    <section class="section">
+      <div class="container">
+        <div class="section-header reveal">
+          <span class="eyebrow"><span class="dot" aria-hidden="true"></span> Tech Stack</span>
+          <h2 class="section-title">Modern frontend, dependable native core.</h2>
+        </div>
+        <div class="table-scroll reveal">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Layer</th>
+                <th>Technology</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr><td><strong>Desktop Framework</strong></td><td>Tauri v2 (Rust)</td></tr>
+              <tr><td><strong>Frontend Framework</strong></td><td>Next.js 16 (App Router, Turbopack, React 19)</td></tr>
+              <tr><td><strong>Styling &amp; UI</strong></td><td>Tailwind CSS v4, shadcn/ui, Lucide Icons</td></tr>
+              <tr><td><strong>State Management</strong></td><td>Zustand</td></tr>
+              <tr><td><strong>Core Engines</strong></td><td><code>aria2</code>, <code>yt-dlp</code>, <code>ffmpeg</code> (bundled sidecars or system fallback on Linux)</td></tr>
+              <tr><td><strong>Testing &amp; Packaging</strong></td><td>Vitest, Cargo Test, pnpm, GitHub Actions</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container">
+      <div class="footer-grid">
+        <div class="footer-brand">
+          <img class="footer-brand-logo" src="../assets/brand/pdm_logo.png" alt="Purrfect Download Manager wordmark" width="1024" height="288">
+          <p>Fast, reliable, local-first desktop download manager built with Tauri v2, Next.js 16, aria2, yt-dlp, and ffmpeg.</p>
+        </div>
+        <div class="footer-col">
+          <h2>Product</h2>
+          <ul>
+            <li><a href="../features/">Features</a></li>
+            <li><a href="../extension/">Extension</a></li>
+            <li><a href="../downloads/">Downloads</a></li>
+            <li><a href="../roadmap/">Roadmap</a></li>
+          </ul>
+        </div>
+        <div class="footer-col">
+          <h2>Trust &amp; Docs</h2>
+          <ul>
+            <li><a href="../docs/">Documentation</a></li>
+            <li><a href="../security/">Security Policy</a></li>
+            <li><a href="../brand/">Brand Kit</a></li>
+          </ul>
+        </div>
+        <div class="footer-col">
+          <h2>Project</h2>
+          <ul>
+            <li><a href="https://github.com/sakibtamim/purrfect-download-manager" target="_blank" rel="noopener noreferrer">GitHub Repository &#8599;</a></li>
+            <li><a href="https://github.com/sakibtamim/purrfect-download-manager/releases" target="_blank" rel="noopener noreferrer">Releases &#8599;</a></li>
+            <li><a href="https://github.com/sakibtamim/purrfect-download-manager/security/advisories/new" target="_blank" rel="noopener noreferrer">Report a Vulnerability &#8599;</a></li>
+            <li><a href="https://github.com/sakibtamim/purrfect-download-manager/blob/develop/LICENSE" target="_blank" rel="noopener noreferrer">Apache-2.0 License &#8599;</a></li>
+          </ul>
+        </div>
+      </div>
+      <div class="footer-bottom">
+        <span>&copy; 2026 Purrfect Software Limited &middot; Apache License 2.0</span>
+        <span>Current series: <code>v0.1.2-rc2</code></span>
+      </div>
+    </div>
+  </footer>
+</body>
+</html>

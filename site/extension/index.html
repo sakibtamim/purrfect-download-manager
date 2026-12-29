@@ -1,0 +1,217 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark light">
+  <script>try{const t=localStorage.getItem("pdm-site-theme");if(t==="light"||t==="dark"){document.documentElement.dataset.theme=t;document.querySelector('meta[name="color-scheme"]').content=t;}}catch{}</script>
+  <title>Browser Extension — Purrfect Download Manager (PDM)</title>
+  <meta name="description" content="Connect Chrome, Brave, Edge, Chromium, and Firefox directly to PDM over Native Messaging with zero localhost TCP port and floating media grabber controls.">
+  <link rel="icon" type="image/png" sizes="32x32" href="../assets/brand/favicon-32.png">
+  <link rel="apple-touch-icon" sizes="128x128" href="../assets/brand/apple-touch-icon.png">
+  <link rel="stylesheet" href="../assets/styles.css">
+  <script type="module" src="../assets/app.js"></script>
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to main content</a>
+
+  <header class="site-header">
+    <nav class="container nav-inner" aria-label="Primary">
+      <a class="brand-link" href="../">
+        <img src="../assets/brand/pdm.png" alt="PDM mascot badge" width="32" height="32">
+        <span>PDM</span>
+        <span class="brand-sub">v0.1.2</span>
+      </a>
+      <ul class="nav-links">
+        <li><a href="../">Home</a></li>
+        <li><a href="../features/">Features</a></li>
+        <li><a href="../extension/" aria-current="page">Extension</a></li>
+        <li><a href="../security/">Security</a></li>
+        <li><a href="../roadmap/">Roadmap</a></li>
+        <li><a href="../brand/">Brand</a></li>
+        <li><a href="../downloads/">Downloads</a></li>
+        <li><a href="../docs/">Docs</a></li>
+        <li><a href="https://github.com/sakibtamim/purrfect-download-manager" target="_blank" rel="noopener noreferrer">GitHub <span aria-hidden="true">&#8599;</span></a></li>
+      </ul>
+      <div class="nav-actions">
+        <button type="button" class="theme-toggle" data-theme-toggle aria-label="Toggle color theme" aria-pressed="false">
+          <svg class="icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
+          <svg class="icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
+          <span class="theme-label">Light</span>
+        </button>
+        <button type="button" class="menu-toggle" data-menu-toggle aria-label="Open navigation menu" aria-expanded="false" aria-controls="mobile-drawer">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16"/></svg>
+        </button>
+      </div>
+    </nav>
+  </header>
+
+  <div id="mobile-drawer" class="mobile-drawer" data-mobile-drawer hidden>
+    <div class="mobile-drawer-panel">
+      <ul class="mobile-nav-list">
+        <li><a href="../">Home</a></li>
+        <li><a href="../features/">Features</a></li>
+        <li><a href="../extension/" aria-current="page">Extension</a></li>
+        <li><a href="../security/">Security</a></li>
+        <li><a href="../roadmap/">Roadmap</a></li>
+        <li><a href="../brand/">Brand</a></li>
+        <li><a href="../downloads/">Downloads</a></li>
+        <li><a href="../docs/">Docs</a></li>
+        <li><a href="https://github.com/sakibtamim/purrfect-download-manager" target="_blank" rel="noopener noreferrer">GitHub &#8599;</a></li>
+      </ul>
+    </div>
+  </div>
+
+  <main id="main">
+    <section class="page-hero">
+      <div class="container page-hero-inner">
+        <span class="eyebrow"><span class="dot" aria-hidden="true"></span> Manifest V3 Companion</span>
+        <h1 class="page-title">Zero localhost port. Zero pairing token copy-paste.</h1>
+        <p class="lead">The PDM companion extension talks directly to the desktop app through browser Native Messaging (<code>com.purrfectsoftwareltd.pdm</code>) over a single-instance owner-only (<code>0600</code>) Unix domain socket.</p>
+        <div class="btn-row">
+          <a class="btn btn--primary" href="https://github.com/sakibtamim/purrfect-download-manager/releases" target="_blank" rel="noopener noreferrer">Get Extension ZIPs &#8599;</a>
+          <a class="btn btn--secondary" href="#install">Setup Guide</a>
+        </div>
+      </div>
+    </section>
+
+    <section class="section">
+      <div class="container grid grid--2" style="align-items:center;gap:2rem;">
+        <div class="reveal" style="display:grid;gap:1rem;">
+          <span class="eyebrow" style="justify-self:start;"><span class="dot" aria-hidden="true"></span> Floating Grabber &amp; Interception</span>
+          <h2 class="section-title">Catch downloads and media right on the page.</h2>
+          <p class="lead">PDM automatically intercepts browser download requests with URL, suggested filename, referrer, and cookies &mdash; and adds a floating &ldquo;Download with PDM&rdquo; bar over playable media.</p>
+          <ul class="card-list">
+            <li><strong>Chromium interception</strong> via <code>downloads.onDeterminingFilename</code>.</li>
+            <li><strong>Firefox Gecko interception</strong> via <code>downloads.onCreated</code> with immediate cancel-and-handoff (Gecko 109+).</li>
+            <li><strong>Context menu actions</strong> to queue links, images, or media straight into PDM.</li>
+            <li><strong>Page link &amp; media grabber</strong> with popup inspection and checksum caching.</li>
+          </ul>
+        </div>
+
+        <div class="real-shot-frame reveal">
+          <img src="../assets/screenshots/pdm-app-settings-extension.png" alt="Real PDM Settings showing Browser Companion Extension setup for Firefox and Chrome/Brave/Edge alongside Taskbar Download Progress toggle" width="1024" height="640">
+          <div class="real-shot-caption">
+            <span>Real PDM Settings &mdash; Browser Companion Extension setup</span>
+            <span style="color:var(--ok);">&#9679; System ready</span>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="section section--tinted" id="install">
+      <div class="container">
+        <div class="section-header reveal">
+          <span class="eyebrow"><span class="dot" aria-hidden="true"></span> Installation</span>
+          <h2 class="section-title">Load in Chrome, Chromium, Brave, Edge, or Firefox.</h2>
+          <p class="lead">Store-ready ZIP bundles are shipped on every GitHub Release, or you can load directly from the repository&rsquo;s <code>extension/</code> folder during development.</p>
+        </div>
+
+        <div class="grid grid--2 reveal">
+          <article class="card">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:0.5rem;">
+              <h3>Chromium Browsers</h3>
+              <span class="badge badge--brand">Chrome &middot; Edge &middot; Brave</span>
+            </div>
+            <ol style="padding-left:1.25rem;display:grid;gap:0.55rem;color:var(--ink-secondary);font-size:0.93rem;">
+              <li>Download <code>pdm-extension-chrome-v*.zip</code> from GitHub Releases and extract it (or use <code>extension/</code> from a clone).</li>
+              <li>Open <code>chrome://extensions/</code> and enable <strong>Developer mode</strong>.</li>
+              <li>Click <strong>Load unpacked</strong> and select the extracted folder.</li>
+              <li>The packaged extension ID <code>jhkmpggcjoeiamjmefgeimckfjbiahdk</code> is registered automatically when PDM launches.</li>
+            </ol>
+          </article>
+
+          <article class="card">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:0.5rem;">
+              <h3>Mozilla Firefox</h3>
+              <span class="badge badge--violet">Gecko 109+</span>
+            </div>
+            <ol style="padding-left:1.25rem;display:grid;gap:0.55rem;color:var(--ink-secondary);font-size:0.93rem;">
+              <li>Download <code>pdm-extension-firefox-v*.zip</code> from GitHub Releases (or use <code>extension/</code>).</li>
+              <li>Navigate to <code>about:debugging#/runtime/this-firefox</code>.</li>
+              <li>Click <strong>Load Temporary Add-on&hellip;</strong> and select <code>manifest.json</code>.</li>
+              <li>Extension ID <code>pdm-extension@purrfecthq.com</code> is whitelisted automatically in the Native Messaging manifest.</li>
+            </ol>
+          </article>
+        </div>
+
+        <div class="callout callout--ok reveal" style="margin-top:1.5rem;">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4M12 8h.01"/></svg>
+          <div>
+            <strong>Using a custom unpacked Chromium ID?</strong> Open PDM&rsquo;s <strong>Settings &rarr; Browser Extension (Native Messaging)</strong>, add your <code>chrome-extension://&hellip;</code> origin, and click <strong>Save Origins</strong>. Start PDM once so it registers <code>com.purrfectsoftwareltd.pdm</code> automatically.
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="section">
+      <div class="container">
+        <div class="section-header reveal">
+          <span class="eyebrow"><span class="dot" aria-hidden="true"></span> Technical Identity</span>
+          <h2 class="section-title">Manifest &amp; Native Messaging contract.</h2>
+        </div>
+        <div class="table-scroll reveal">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Field</th>
+                <th>Value</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr><td><strong>Native Host Name</strong></td><td><code>com.purrfectsoftwareltd.pdm</code></td></tr>
+              <tr><td><strong>Extension Version</strong></td><td><code>0.1.2</code> (Manifest V3)</td></tr>
+              <tr><td><strong>Packaged Chromium ID</strong></td><td><code>jhkmpggcjoeiamjmefgeimckfjbiahdk</code></td></tr>
+              <tr><td><strong>Firefox Gecko ID</strong></td><td><code>pdm-extension@purrfecthq.com</code> (<code>strict_min_version: 109.0</code>)</td></tr>
+              <tr><td><strong>Relay Transport</strong></td><td>Single-instance owner-only (<code>0600</code>) Unix domain socket with advisory <code>flock</code></td></tr>
+              <tr><td><strong>Error Codes</strong></td><td><code>INVALID_FRAME</code>, <code>FRAME_TOO_LARGE</code>, <code>INVALID_SCHEMA</code>, <code>UNSUPPORTED_SCHEME</code>, <code>RELAY_UNAVAILABLE</code>, <code>RATE_LIMITED</code>, <code>INTERNAL_ERROR</code></td></tr>
+              <tr><td><strong>Build Script</strong></td><td><code>pnpm run package:extension</code> &rarr; outputs ZIPs under <code>dist/</code></td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container">
+      <div class="footer-grid">
+        <div class="footer-brand">
+          <img class="footer-brand-logo" src="../assets/brand/pdm_logo.png" alt="Purrfect Download Manager wordmark" width="1024" height="288">
+          <p>Fast, reliable, local-first desktop download manager built with Tauri v2, Next.js 16, aria2, yt-dlp, and ffmpeg.</p>
+        </div>
+        <div class="footer-col">
+          <h2>Product</h2>
+          <ul>
+            <li><a href="../features/">Features</a></li>
+            <li><a href="../extension/">Extension</a></li>
+            <li><a href="../downloads/">Downloads</a></li>
+            <li><a href="../roadmap/">Roadmap</a></li>
+          </ul>
+        </div>
+        <div class="footer-col">
+          <h2>Trust &amp; Docs</h2>
+          <ul>
+            <li><a href="../docs/">Documentation</a></li>
+            <li><a href="../security/">Security Policy</a></li>
+            <li><a href="../brand/">Brand Kit</a></li>
+          </ul>
+        </div>
+        <div class="footer-col">
+          <h2>Project</h2>
+          <ul>
+            <li><a href="https://github.com/sakibtamim/purrfect-download-manager" target="_blank" rel="noopener noreferrer">GitHub Repository &#8599;</a></li>
+            <li><a href="https://github.com/sakibtamim/purrfect-download-manager/releases" target="_blank" rel="noopener noreferrer">Releases &#8599;</a></li>
+            <li><a href="https://github.com/sakibtamim/purrfect-download-manager/security/advisories/new" target="_blank" rel="noopener noreferrer">Report a Vulnerability &#8599;</a></li>
+            <li><a href="https://github.com/sakibtamim/purrfect-download-manager/blob/develop/LICENSE" target="_blank" rel="noopener noreferrer">Apache-2.0 License &#8599;</a></li>
+          </ul>
+        </div>
+      </div>
+      <div class="footer-bottom">
+        <span>&copy; 2026 Purrfect Software Limited &middot; Apache License 2.0</span>
+        <span>Current series: <code>v0.1.2-rc2</code></span>
+      </div>
+    </div>
+  </footer>
+</body>
+</html>

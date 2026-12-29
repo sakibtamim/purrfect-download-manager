@@ -1,0 +1,271 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark light">
+  <script>try{const t=localStorage.getItem("pdm-site-theme");if(t==="light"||t==="dark"){document.documentElement.dataset.theme=t;document.querySelector('meta[name="color-scheme"]').content=t;}}catch{}</script>
+  <title>Documentation — Purrfect Download Manager (PDM)</title>
+  <meta name="description" content="Complete developer and user documentation for Purrfect Download Manager: prerequisites, setup, sidecars, extension pairing, scripts, repo layout, and ADRs.">
+  <link rel="icon" type="image/png" sizes="32x32" href="../assets/brand/favicon-32.png">
+  <link rel="apple-touch-icon" sizes="128x128" href="../assets/brand/apple-touch-icon.png">
+  <link rel="stylesheet" href="../assets/styles.css">
+  <script type="module" src="../assets/app.js"></script>
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to main content</a>
+
+  <header class="site-header">
+    <nav class="container nav-inner" aria-label="Primary">
+      <a class="brand-link" href="../">
+        <img src="../assets/brand/pdm.png" alt="PDM mascot badge" width="32" height="32">
+        <span>PDM</span>
+        <span class="brand-sub">v0.1.2</span>
+      </a>
+      <ul class="nav-links">
+        <li><a href="../">Home</a></li>
+        <li><a href="../features/">Features</a></li>
+        <li><a href="../extension/">Extension</a></li>
+        <li><a href="../security/">Security</a></li>
+        <li><a href="../roadmap/">Roadmap</a></li>
+        <li><a href="../brand/">Brand</a></li>
+        <li><a href="../downloads/">Downloads</a></li>
+        <li><a href="../docs/" aria-current="page">Docs</a></li>
+        <li><a href="https://github.com/sakibtamim/purrfect-download-manager" target="_blank" rel="noopener noreferrer">GitHub <span aria-hidden="true">&#8599;</span></a></li>
+      </ul>
+      <div class="nav-actions">
+        <button type="button" class="theme-toggle" data-theme-toggle aria-label="Toggle color theme" aria-pressed="false">
+          <svg class="icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
+          <svg class="icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
+          <span class="theme-label">Light</span>
+        </button>
+        <button type="button" class="menu-toggle" data-menu-toggle aria-label="Open navigation menu" aria-expanded="false" aria-controls="mobile-drawer">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16"/></svg>
+        </button>
+      </div>
+    </nav>
+  </header>
+
+  <div id="mobile-drawer" class="mobile-drawer" data-mobile-drawer hidden>
+    <div class="mobile-drawer-panel">
+      <ul class="mobile-nav-list">
+        <li><a href="../">Home</a></li>
+        <li><a href="../features/">Features</a></li>
+        <li><a href="../extension/">Extension</a></li>
+        <li><a href="../security/">Security</a></li>
+        <li><a href="../roadmap/">Roadmap</a></li>
+        <li><a href="../brand/">Brand</a></li>
+        <li><a href="../downloads/">Downloads</a></li>
+        <li><a href="../docs/" aria-current="page">Docs</a></li>
+        <li><a href="https://github.com/sakibtamim/purrfect-download-manager" target="_blank" rel="noopener noreferrer">GitHub &#8599;</a></li>
+      </ul>
+    </div>
+  </div>
+
+  <main id="main">
+    <section class="page-hero">
+      <div class="container page-hero-inner">
+        <span class="eyebrow"><span class="dot" aria-hidden="true"></span> Documentation</span>
+        <h1 class="page-title">Build, configure, and ship with PDM.</h1>
+        <p class="lead">Reference documentation grounded directly in the repository&rsquo;s <code>README.md</code>, <code>package.json</code>, architecture decisions, and CI validation pipeline.</p>
+      </div>
+    </section>
+
+    <section class="section">
+      <div class="container docs-layout">
+        <aside class="docs-toc" aria-label="Documentation sections">
+          <label for="docs-filter" class="sr-only" style="position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);">Filter documentation sections</label>
+          <input id="docs-filter" class="docs-search" type="search" placeholder="Filter sections&hellip;" data-docs-filter>
+          <h2>On this page</h2>
+          <ul>
+            <li><a href="#prerequisites" class="is-active">Prerequisites</a></li>
+            <li><a href="#quickstart">Quickstart &amp; Setup</a></li>
+            <li><a href="#sidecars">Sidecars &amp; Fallbacks</a></li>
+            <li><a href="#extension-docs">Extension Connection</a></li>
+            <li><a href="#scripts">Repository Scripts</a></li>
+            <li><a href="#structure">Project Structure</a></li>
+            <li><a href="#adrs">Architecture Decisions</a></li>
+            <li><a href="#verification">Verification Commands</a></li>
+          </ul>
+        </aside>
+
+        <div class="docs-content">
+          <section class="docs-section" id="prerequisites">
+            <h2>Prerequisites</h2>
+            <ul>
+              <li><strong>Node.js:</strong> <code>&gt;=20.18.0</code> or <code>&gt;=22.12.0</code></li>
+              <li><strong>pnpm:</strong> <code>&gt;=10.0.0</code> (<code>corepack enable &amp;&amp; corepack prepare pnpm@10 --activate</code>)</li>
+              <li><strong>Rust Toolchain:</strong> Stable (<code>rustup default stable</code>)</li>
+              <li><strong>Linux system libraries:</strong>
+                <ul>
+                  <li>Debian / Ubuntu: <code>sudo apt install libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf</code></li>
+                  <li>Arch / EndeavourOS: <code>sudo pacman -S webkit2gtk-4.1 libayatana-appindicator</code></li>
+                  <li>Fedora: <code>sudo dnf install webkit2gtk4.1-devel libappindicator-gtk3-devel</code></li>
+                </ul>
+              </li>
+            </ul>
+          </section>
+
+          <section class="docs-section" id="quickstart">
+            <h2>Quickstart &amp; Local Setup</h2>
+            <p>Clone the repository, install workspace dependencies, fetch verified sidecars, and launch the desktop app in dev mode:</p>
+            <div class="code-block">
+              <div class="code-header">
+                <span>bash</span>
+                <button type="button" class="copy-btn" data-copy="docs-quickstart">Copy</button>
+              </div>
+              <pre><code id="docs-quickstart">git clone https://github.com/sakibtamim/purrfect-download-manager.git
+cd purrfect-download-manager
+pnpm install
+pnpm run setup
+pnpm run dev:app</code></pre>
+            </div>
+            <p><code>pnpm run dev:app</code> terminates lingering sidecar processes from earlier runs, compiles the Tauri Rust backend, and starts the Next.js development server on <code>http://localhost:3000</code>.</p>
+          </section>
+
+          <section class="docs-section" id="sidecars">
+            <h2>Sidecars &amp; System Fallbacks</h2>
+            <p>PDM orchestrates three external binaries under <code>src-tauri/bin/</code>:</p>
+            <ul>
+              <li><code>pdm-aria2c</code> &mdash; segmented multi-connection transfer engine (<code>127.0.0.1:6800&ndash;6820</code> with ephemeral <code>--rpc-secret</code>).</li>
+              <li><code>pdm-yt-dlp</code> &mdash; direct stream extraction and metadata resolver.</li>
+              <li><code>pdm-ffmpeg</code> &mdash; high-definition video + audio multiplexing into <code>.mp4</code> containers.</li>
+            </ul>
+            <p>PDM prefers bundled sidecars installed by <code>pnpm run setup</code> (which fails closed unless verified SHA-256 digests are configured or supplied via <code>PDM_SHA256_*</code> env vars). On Linux (e.g. Arch/EndeavourOS), it automatically falls back to system <code>aria2c</code>, <code>yt-dlp</code>, and <code>ffmpeg</code> packages if bundled sidecars are absent.</p>
+          </section>
+
+          <section class="docs-section" id="extension-docs">
+            <h2>Connecting the Browser Extension</h2>
+            <p>The companion MV3 extension lives in <code>extension/</code> and connects strictly over Native Messaging (<code>com.purrfectsoftwareltd.pdm</code>) backed by an owner-only (<code>0600</code>) Unix socket.</p>
+            <ul>
+              <li><strong>Firefox:</strong> Load <code>extension/manifest.json</code> via <code>about:debugging#/runtime/this-firefox</code>.</li>
+              <li><strong>Chromium / Chrome / Brave / Edge:</strong> Load unpacked from <code>chrome://extensions/</code> with Developer mode enabled.</li>
+              <li><strong>Custom unpacked IDs:</strong> Add your <code>chrome-extension://&hellip;</code> origin under <strong>Settings &rarr; Browser Extension (Native Messaging)</strong> and click <strong>Save Origins</strong>.</li>
+            </ul>
+            <p><a class="text-link" href="../extension/">View full Extension page &rarr;</a></p>
+          </section>
+
+          <section class="docs-section" id="scripts">
+            <h2>Repository Scripts</h2>
+            <div class="table-scroll">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Script</th>
+                    <th>Purpose</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr><td><code>pnpm run dev:app</code></td><td>Cleans lingering sidecars and starts Tauri desktop app in dev mode</td></tr>
+                  <tr><td><code>pnpm run setup</code></td><td>Downloads precompiled sidecar binaries for the current platform</td></tr>
+                  <tr><td><code>pnpm run package:extension</code></td><td>Builds Chrome and Firefox extension <code>.zip</code> bundles under <code>dist/</code></td></tr>
+                  <tr><td><code>pnpm run clean</code></td><td>Terminates zombie sidecar/application processes</td></tr>
+                  <tr><td><code>pnpm run build</code></td><td>Builds the Next.js production web bundle</td></tr>
+                  <tr><td><code>pnpm run lint</code></td><td>Runs ESLint across the TypeScript/JavaScript codebase</td></tr>
+                  <tr><td><code>pnpm run typecheck</code></td><td>Validates static types via <code>tsc --noEmit</code></td></tr>
+                  <tr><td><code>pnpm run test</code></td><td>Runs the Vitest automated test suite</td></tr>
+                  <tr><td><code>cargo test --manifest-path src-tauri/Cargo.toml</code></td><td>Executes the native Rust backend test suite</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </section>
+
+          <section class="docs-section" id="structure">
+            <h2>Project Structure</h2>
+            <div class="code-block">
+              <div class="code-header">
+                <span>Repository layout</span>
+                <button type="button" class="copy-btn" data-copy="docs-tree">Copy</button>
+              </div>
+              <pre><code id="docs-tree">purrfect-download-manager/
+├── extension/             # Manifest V3 companion browser extension
+├── packaging/             # Distribution packaging (Arch PKGBUILD, etc.)
+├── public/                # Brand assets reused by app &amp; site/
+├── scripts/               # Setup, sidecar verification, packaging helpers
+├── site/                  # Pure static marketing &amp; docs website (GitHub Pages)
+├── src/
+│   ├── app/               # Next.js App Router pages and layouts
+│   ├── components/        # UI components (tables, modals, progress, primitives)
+│   ├── lib/               # Client helpers (aria2, yt-dlp, formatters)
+│   └── store/             # Zustand state stores (downloads, settings, theme, mux)
+├── src-tauri/
+│   ├── capabilities/      # Tauri v2 security ACL permissions and HTTP scopes
+│   ├── icons/             # Multi-resolution application icons
+│   └── src/lib.rs         # Rust core backend, IPC commands, sidecar lifecycle
+└── package.json</code></pre>
+            </div>
+          </section>
+
+          <section class="docs-section" id="adrs">
+            <h2>Key Architecture Decisions</h2>
+            <ul>
+              <li><strong>ADR-2026-001 (Compact Viewport Density):</strong> Standardized minimum window size at <code>700&times;450</code> (<code>920&times;560</code> default) with zero horizontal scroll and Table/Card view toggles.</li>
+              <li><strong>ADR-2026-002 (Dual-Engine Browser Interception):</strong> Chromium intercepts via <code>downloads.onDeterminingFilename</code>; Firefox Gecko intercepts via <code>downloads.onCreated</code> with immediate cancel-and-handoff.</li>
+              <li><strong>ADR-2026-003 (Wayland Surface Hitbox Recovery):</strong> Cycles window resizability after visibility restore events to prevent Wayland resize grip hitbox drops.</li>
+            </ul>
+          </section>
+
+          <section class="docs-section" id="verification">
+            <h2>Verification Commands</h2>
+            <p>Matches the repository&rsquo;s <code>CI</code> workflow on Linux:</p>
+            <div class="code-block">
+              <div class="code-header">
+                <span>bash</span>
+                <button type="button" class="copy-btn" data-copy="docs-verify">Copy</button>
+              </div>
+              <pre><code id="docs-verify">pnpm lint
+pnpm typecheck
+pnpm test
+pnpm build
+cargo fmt --manifest-path src-tauri/Cargo.toml --check
+cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+cargo test --manifest-path src-tauri/Cargo.toml</code></pre>
+            </div>
+          </section>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container">
+      <div class="footer-grid">
+        <div class="footer-brand">
+          <img class="footer-brand-logo" src="../assets/brand/pdm_logo.png" alt="Purrfect Download Manager wordmark" width="1024" height="288">
+          <p>Fast, reliable, local-first desktop download manager built with Tauri v2, Next.js 16, aria2, yt-dlp, and ffmpeg.</p>
+        </div>
+        <div class="footer-col">
+          <h2>Product</h2>
+          <ul>
+            <li><a href="../features/">Features</a></li>
+            <li><a href="../extension/">Extension</a></li>
+            <li><a href="../downloads/">Downloads</a></li>
+            <li><a href="../roadmap/">Roadmap</a></li>
+          </ul>
+        </div>
+        <div class="footer-col">
+          <h2>Trust &amp; Docs</h2>
+          <ul>
+            <li><a href="../docs/">Documentation</a></li>
+            <li><a href="../security/">Security Policy</a></li>
+            <li><a href="../brand/">Brand Kit</a></li>
+          </ul>
+        </div>
+        <div class="footer-col">
+          <h2>Project</h2>
+          <ul>
+            <li><a href="https://github.com/sakibtamim/purrfect-download-manager" target="_blank" rel="noopener noreferrer">GitHub Repository &#8599;</a></li>
+            <li><a href="https://github.com/sakibtamim/purrfect-download-manager/releases" target="_blank" rel="noopener noreferrer">Releases &#8599;</a></li>
+            <li><a href="https://github.com/sakibtamim/purrfect-download-manager/security/advisories/new" target="_blank" rel="noopener noreferrer">Report a Vulnerability &#8599;</a></li>
+            <li><a href="https://github.com/sakibtamim/purrfect-download-manager/blob/develop/LICENSE" target="_blank" rel="noopener noreferrer">Apache-2.0 License &#8599;</a></li>
+          </ul>
+        </div>
+      </div>
+      <div class="footer-bottom">
+        <span>&copy; 2026 Purrfect Software Limited &middot; Apache License 2.0</span>
+        <span>Current series: <code>v0.1.2-rc2</code></span>
+      </div>
+    </div>
+  </footer>
+</body>
+</html>
