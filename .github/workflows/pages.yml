@@ -7,8 +7,11 @@ on:
     paths:
       - 'site/**'
       - '.github/workflows/pages.yml'
-  release:
-    types: [published]
+  workflow_run:
+    workflows:
+      - "Tauri Build"
+    types:
+      - completed
   workflow_dispatch:
 
 permissions:
@@ -23,6 +26,7 @@ concurrency:
 jobs:
   deploy:
     name: Deploy site/ to GitHub Pages
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
@@ -40,16 +44,11 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
-          EVENT_TAG: ${{ github.event.release.tag_name }}
         run: |
           set -euo pipefail
           rm -rf _site_build
           cp -a site _site_build
-          if [ "${GITHUB_EVENT_NAME}" = "release" ] && [ -n "${EVENT_TAG}" ]; then
-            LATEST_TAG="${EVENT_TAG}"
-          else
-            LATEST_TAG="$(gh release list --repo "${REPO}" --limit 1 --json tagName --jq '.[0].tagName // ""')"
-          fi
+          LATEST_TAG="$(gh release list --repo "${REPO}" --limit 1 --json tagName --jq '.[0].tagName // ""')"
           if [ -n "${LATEST_TAG}" ]; then
             if ! [[ "${LATEST_TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
               echo "Invalid release tag format: ${LATEST_TAG}" >&2
