@@ -1,7 +1,8 @@
 "use client";
 
-import { useEffect } from "react";
+import { useEffect, useState } from "react";
 import { usePathname } from "next/navigation";
+import { Loader2 } from "lucide-react";
 import { useAppStore } from "@/store";
 import { invoke } from "@tauri-apps/api/core";
 import { isTauri } from "@/lib/platform";
@@ -111,6 +112,9 @@ function buildHeaders(
  */
 export function formatMediaGrabErrorMessage(err: unknown): string {
   const raw = err instanceof Error ? err.message : typeof err === "string" ? err : "";
+  if (/timed out/i.test(raw)) {
+    return "Video extraction timed out. Open the video's direct page and try again.";
+  }
   if (/unsupported url/i.test(raw)) {
     return "Could not extract video from this page (unsupported URL). Open the video's post page and try again.";
   }
@@ -142,13 +146,19 @@ async function notifyGrabMediaError(body: string): Promise<void> {
   }
 }
 
+export interface HandleBrowserGrabMediaOptions {
+  inFlightUrls?: Set<string>;
+  onExtractionStateChange?: (extracting: boolean) => void;
+}
+
 /**
  * Handles a `browser-grab-media` payload from the extension bridge.
  * Refuses to fall back to staging an HTML media webpage when yt-dlp extraction fails.
  */
 export async function handleBrowserGrabMediaPayload(
   rawPayload: unknown,
-  stageDownload: (download: StagedDownload) => Promise<void> | void
+  stageDownload: (download: StagedDownload) => Promise<void> | void,
+  options?: HandleBrowserGrabMediaOptions
 ): Promise<void> {
   const payload = rawPayload as Record<string, unknown> | null;
   if (!payload) return;
@@ -175,41 +185,63 @@ export async function handleBrowserGrabMediaPayload(
 
   if (shouldExtract) {
     const targetUrl = urlIsMediaPage ? safeUrl : pageIsMediaHost ? safePageUrl! : safeUrl;
+    if (options?.inFlightUrls?.has(targetUrl)) {
+      return;
+    }
+    options?.inFlightUrls?.add(targetUrl);
+    options?.onExtractionStateChange?.(true);
     const extractHeaders = buildHeaders(payload, safeReferrer || safePageUrl, targetUrl, cookieOrigin);
+    let extractedInfo: Awaited<ReturnType<typeof ytdlpClient.extractVideoInfo>> | null = null;
+    let extractError: unknown = null;
     try {
-      const info = await ytdlpClient.extractVideoInfo(targetUrl, { headers: extractHeaders });
-      const topFormat = info.formats?.[0];
+      extractedInfo = await ytdlpClient.extractVideoInfo(targetUrl, { headers: extractHeaders });
+    } catch (err) {
+      extractError = err;
+    } finally {
+      options?.inFlightUrls?.delete(targetUrl);
+      options?.onExtractionStateChange?.(false);
+    }
+
+    if (extractedInfo) {
+      const topFormat = extractedInfo.formats?.[0];
       await stageDownload({
-        url: topFormat?.url || info.url || safeUrl,
+        url: topFormat?.url || extractedInfo.url || safeUrl,
         sourceUrl: targetUrl,
         headers: extractHeaders,
-        filename: info.title
-          ? sanitizeMediaFilename(info.title, topFormat?.ext, info.ext)
+        filename: extractedInfo.title
+          ? sanitizeMediaFilename(extractedInfo.title, topFormat?.ext, extractedInfo.ext)
           : explicitFilename,
-        fileSize: info.fileSize || topFormat?.fileSize || undefined,
-        mediaFormats: info.formats,
+        fileSize: extractedInfo.fileSize || topFormat?.fileSize || undefined,
+        mediaFormats: extractedInfo.formats,
       });
-    } catch (err) {
-      const hasDistinctDirectUrl =
-        Boolean(safeDirectUrl) &&
-        safeDirectUrl !== targetUrl &&
-        !isMediaPageUrl(safeDirectUrl!) &&
-        isDirectMediaUrl(safeDirectUrl!);
-      if (hasDistinctDirectUrl) {
-        console.warn("yt-dlp extraction failed for browser-grab-media, falling back to direct URL:", err);
-        const sameOriginFallback = getUrlOrigin(safeDirectUrl!) === getUrlOrigin(targetUrl);
-        const fallbackHeaders = sameOriginFallback ? extractHeaders : stripCookieHeaders(extractHeaders);
-        await stageDownload({
-          url: safeDirectUrl!,
-          sourceUrl: safePageUrl || safeReferrer || safeDirectUrl!,
-          headers: fallbackHeaders,
-          filename: explicitFilename,
-        });
-        return;
-      }
-      console.warn("yt-dlp extraction failed for browser-grab-media; refusing to stage webpage URL:", err);
-      await notifyGrabMediaError(formatMediaGrabErrorMessage(err));
+      return;
     }
+
+    const hasDistinctDirectUrl =
+      Boolean(safeDirectUrl) &&
+      safeDirectUrl !== targetUrl &&
+      !isMediaPageUrl(safeDirectUrl!) &&
+      isDirectMediaUrl(safeDirectUrl!);
+    if (hasDistinctDirectUrl) {
+      console.warn(
+        "yt-dlp extraction failed for browser-grab-media, falling back to direct URL:",
+        extractError
+      );
+      const sameOriginFallback = getUrlOrigin(safeDirectUrl!) === getUrlOrigin(targetUrl);
+      const fallbackHeaders = sameOriginFallback ? extractHeaders : stripCookieHeaders(extractHeaders);
+      await stageDownload({
+        url: safeDirectUrl!,
+        sourceUrl: safePageUrl || safeReferrer || safeDirectUrl!,
+        headers: fallbackHeaders,
+        filename: explicitFilename,
+      });
+      return;
+    }
+    console.warn(
+      "yt-dlp extraction failed for browser-grab-media; refusing to stage webpage URL:",
+      extractError
+    );
+    await notifyGrabMediaError(formatMediaGrabErrorMessage(extractError));
     return;
   }
 
@@ -225,6 +257,7 @@ export async function handleBrowserGrabMediaPayload(
 export function AppInitializer() {
   const pathname = usePathname();
   const setSelectedDownload = useAppStore((state) => state.setSelectedDownload);
+  const [extractingMediaCount, setExtractingMediaCount] = useState(0);
 
   useEffect(() => {
     setSelectedDownload(null);
@@ -398,8 +431,16 @@ export function AppInitializer() {
         });
       };
 
+      const inFlightMediaExtractions = new Set<string>();
+
       const handleBrowserGrabMedia = (rawPayload: unknown) => {
-        void handleBrowserGrabMediaPayload(rawPayload, stageDownload);
+        void handleBrowserGrabMediaPayload(rawPayload, stageDownload, {
+          inFlightUrls: inFlightMediaExtractions,
+          onExtractionStateChange: (extracting) => {
+            if (!isRunning) return;
+            setExtractingMediaCount((count) => Math.max(0, count + (extracting ? 1 : -1)));
+          },
+        });
       };
 
       const dispatchQueuedEvent = (entry: { event: string; payload: unknown }) => {
@@ -510,5 +551,23 @@ export function AppInitializer() {
     };
   }, []);
 
-  return <AddDownloadModal />;
+  return (
+    <>
+      <AddDownloadModal />
+      {extractingMediaCount > 0 && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="fixed bottom-4 right-4 z-50 flex items-center gap-2 rounded-full border border-border bg-card/95 px-3.5 py-2 text-xs font-medium text-foreground shadow-lg backdrop-blur"
+        >
+          <Loader2 className="h-3.5 w-3.5 animate-spin text-primary" />
+          <span>
+            {extractingMediaCount > 1
+              ? `Extracting media info (${extractingMediaCount})...`
+              : "Extracting media info..."}
+          </span>
+        </div>
+      )}
+    </>
+  );
 }
