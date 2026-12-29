@@ -70,7 +70,7 @@ export function DownloadCompleteView({
       : "Download finished";
 
   return (
-    <div className="h-screen flex flex-col justify-between bg-background text-foreground px-4 py-3.5 select-none overflow-hidden">
+    <div className="flex flex-col gap-3.5 bg-background text-foreground px-4 py-3.5 select-none">
       <div className="space-y-3 min-w-0">
         {/* Heading */}
         <div className="flex items-center gap-3">

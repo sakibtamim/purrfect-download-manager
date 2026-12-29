@@ -357,11 +357,11 @@ pub fn open_progress_window(app: tauri::AppHandle, gid: String) -> Result<(), St
     let url = tauri::WebviewUrl::App(format!("progress?gid={}", gid_lower).into());
     tauri::WebviewWindowBuilder::new(&app, &label, url)
         .title("Download Progress")
-        .inner_size(560.0, 360.0)
-        .min_inner_size(480.0, 260.0)
+        .inner_size(560.0, 320.0)
+        .min_inner_size(460.0, 220.0)
         .position(pos_x, pos_y)
         .resizable(true)
-        .decorations(true)
+        .decorations(false)
         .build()
         .map_err(|e| format!("Failed to open progress window: {}", e))?;
 

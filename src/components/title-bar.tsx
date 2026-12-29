@@ -5,7 +5,17 @@ import Image from "next/image";
 import { Minus, Plus, Copy, X } from "lucide-react";
 import { isTauri } from "@/lib/platform";
 
-export function TitleBar() {
+export interface TitleBarProps {
+  title?: string;
+  showLogo?: boolean;
+  compact?: boolean;
+}
+
+export function TitleBar({
+  title = "Purrfect Download Manager",
+  showLogo = true,
+  compact = false,
+}: TitleBarProps) {
   const [isMaximized, setIsMaximized] = useState(false);
   const isTogglingRef = useRef(false);
   const toggleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -93,26 +103,31 @@ export function TitleBar() {
   return (
     <header
       data-tauri-drag-region
-      className="h-9.5 shrink-0 flex items-center justify-between px-3 bg-sidebar/95 glass border-b border-border/70 select-none z-50 text-foreground transition-colors"
+      className={`${compact ? "h-8" : "h-9.5"} shrink-0 flex items-center justify-between px-3 bg-sidebar/95 glass border-b border-border/70 select-none z-50 text-foreground transition-colors`}
     >
-      {/* Left: PDM Stylized Brand Logo */}
-      <div className="flex items-center gap-2 shrink-0 pointer-events-none" data-tauri-drag-region>
-        <Image
-          src="/pdm_logo.png"
-          alt="PDM - Purrfect Download Manager"
-          width={130}
-          height={36}
-          priority
-          className="h-7 w-auto object-contain transition-all hover:brightness-110 drop-shadow-[0_1px_2px_rgba(0,0,0,0.5)]"
-        />
-      </div>
+      {/* Left: PDM Stylized Brand Logo (or spacer to keep compact window titles centered) */}
+      {showLogo ? (
+        <div className="flex items-center gap-2 shrink-0 pointer-events-none" data-tauri-drag-region>
+          <Image
+            src="/pdm_logo.png"
+            alt="PDM - Purrfect Download Manager"
+            width={130}
+            height={36}
+            priority
+            className="h-7 w-auto object-contain transition-all hover:brightness-110 drop-shadow-[0_1px_2px_rgba(0,0,0,0.5)]"
+          />
+        </div>
+      ) : (
+        <div className="w-[62px] shrink-0 pointer-events-none" aria-hidden="true" data-tauri-drag-region />
+      )}
 
       {/* Center: Window Title (Draggable region) */}
       <div
         className="flex-1 text-center text-xs font-medium tracking-wide text-muted-foreground/80 hover:text-foreground/90 transition-colors cursor-default truncate px-4"
         data-tauri-drag-region
+        title={title}
       >
-        Purrfect Download Manager
+        {title}
       </div>
 
       {/* Right: Modern Cyber-Jewels Window Controls */}

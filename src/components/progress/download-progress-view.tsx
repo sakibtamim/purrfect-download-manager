@@ -33,6 +33,7 @@ import {
 import { CompletionOptionsTab, SpeedLimiterTab } from "./download-progress-tabs";
 import { DownloadStatusTab } from "./download-status-tab";
 import { DownloadCompleteView } from "./download-complete-view";
+import { TitleBar } from "@/components/title-bar";
 
 const PROGRESS_STATUS_KEYS = [
   "gid",
@@ -78,6 +79,10 @@ export function DownloadProgressView({ gid }: DownloadProgressViewProps) {
   const [retryNotice, setRetryNotice] = useState<string | null>(null);
 
   const copiedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const titleBarWrapperRef = useRef<HTMLDivElement | null>(null);
+  const tabBarRef = useRef<HTMLDivElement | null>(null);
+  const contentRef = useRef<HTMLDivElement | null>(null);
+  const lastSizeRef = useRef<{ width: number; height: number } | null>(null);
 
   useEffect(() => {
     return () => {
@@ -210,38 +215,83 @@ export function DownloadProgressView({ gid }: DownloadProgressViewProps) {
 
   const isComplete = download?.status === "complete";
   const effectiveShowCompleteDialog = completionDialogAllowed ?? showCompletionDialog;
+  const windowTitle = download
+    ? isComplete
+      ? "Download complete"
+      : formatProgressTitle(progress, fileName)
+    : "Download Progress";
 
   // Mirror percentage + filename (or "Download complete") to OS window title
   useEffect(() => {
     if (!download) return;
-    const title = isComplete ? "Download complete" : formatProgressTitle(progress, fileName);
-    document.title = title;
+    document.title = windowTitle;
     if (isTauri()) {
       import("@tauri-apps/api/window")
-        .then(({ getCurrentWindow }) => getCurrentWindow().setTitle(title))
+        .then(({ getCurrentWindow }) => getCurrentWindow().setTitle(windowTitle))
         .catch(() => {});
     }
-  }, [download, isComplete, progress, fileName]);
+  }, [download, windowTitle]);
 
-  // Auto-resize standalone Tauri window to fit active state with zero clipping
+  // Auto-resize standalone Tauri window tightly to measured content with zero dead space
   useEffect(() => {
     if (!isTauri()) return;
+    if (isComplete && completionDialogAllowed === false) return;
+
+    let active = true;
+    const minHeight = 220;
+    const maxHeight = 620;
     const width = isComplete ? 540 : 560;
-    const height = isComplete ? 280 : activeTab === "status" && showDetails ? 496 : 345;
-    import("@tauri-apps/api/window")
-      .then(({ getCurrentWindow, LogicalSize }) => {
-        try {
-          getCurrentWindow()
-            .setSize(new LogicalSize(width, height))
-            .catch((err) => {
-              console.debug("Progress window resize failed:", err);
-            });
-        } catch (err) {
+
+    const syncSize = () => {
+      if (!active) return;
+      const contentEl = contentRef.current;
+      if (!contentEl) return;
+
+      const titleBarHeight = titleBarWrapperRef.current?.getBoundingClientRect().height ?? 32;
+      const tabBarHeight = !isComplete ? (tabBarRef.current?.getBoundingClientRect().height ?? 0) : 0;
+      const contentHeight = contentEl.getBoundingClientRect().height;
+      const measuredHeight = Math.ceil(titleBarHeight + tabBarHeight + contentHeight);
+      if (!Number.isFinite(measuredHeight) || measuredHeight <= 0) return;
+
+      const nextHeight = Math.max(minHeight, Math.min(maxHeight, measuredHeight));
+      const prev = lastSizeRef.current;
+      if (prev && prev.width === width && Math.abs(prev.height - nextHeight) < 2) {
+        return;
+      }
+
+      import("@tauri-apps/api/window")
+        .then(async ({ getCurrentWindow, LogicalSize }) => {
+          if (!active) return;
+          const appWindow = getCurrentWindow();
+          if (typeof appWindow.isMaximized === "function") {
+            const maximized = await appWindow.isMaximized().catch(() => false);
+            if (maximized || !active) return;
+          }
+          lastSizeRef.current = { width, height: nextHeight };
+          await appWindow.setSize(new LogicalSize(width, nextHeight));
+        })
+        .catch((err) => {
           console.debug("Progress window resize failed:", err);
-        }
-      })
-      .catch(() => {});
-  }, [isComplete, activeTab, showDetails]);
+        });
+    };
+
+    const rafId = requestAnimationFrame(syncSize);
+    let observer: ResizeObserver | undefined;
+    if (typeof ResizeObserver !== "undefined" && contentRef.current) {
+      observer = new ResizeObserver(() => {
+        syncSize();
+      });
+      observer.observe(contentRef.current);
+      if (titleBarWrapperRef.current) observer.observe(titleBarWrapperRef.current);
+      if (tabBarRef.current) observer.observe(tabBarRef.current);
+    }
+
+    return () => {
+      active = false;
+      cancelAnimationFrame(rafId);
+      observer?.disconnect();
+    };
+  }, [isComplete, completionDialogAllowed, activeTab, showDetails, error, retryNotice]);
 
   const rawUri = download?.files?.[0]?.uris?.[0]?.uri;
   const safeRawUri = rawUri && !isLoopbackProxyUri(rawUri) ? rawUri : undefined;
@@ -389,8 +439,13 @@ export function DownloadProgressView({ gid }: DownloadProgressViewProps) {
 
   if (!gid) {
     return (
-      <div className="flex-1 flex items-center justify-center p-4 text-xs text-muted-foreground">
-        No download GID specified.
+      <div className="h-screen flex flex-col bg-background text-foreground overflow-hidden select-none">
+        <div ref={titleBarWrapperRef} className="shrink-0">
+          <TitleBar title="Download Progress" showLogo={false} compact />
+        </div>
+        <div className="flex-1 flex items-center justify-center p-4 text-xs text-muted-foreground">
+          No download GID specified.
+        </div>
       </div>
     );
   }
@@ -400,29 +455,44 @@ export function DownloadProgressView({ gid }: DownloadProgressViewProps) {
       return null;
     }
     return (
-      <DownloadCompleteView
-        address={displayUrl}
-        savedPath={filePath || ""}
-        dir={download.dir || ""}
-        totalBytes={totalLength || completedLength}
-        dontShowAgain={!effectiveShowCompleteDialog}
-        onToggleDontShowAgain={(checked) => {
-          const next = !checked;
-          setCompletionDialogAllowed(next);
-          void setShowCompletionDialog(next);
-        }}
-        onClose={handleCloseWindow}
-      />
+      <div className="h-screen flex flex-col bg-background text-foreground overflow-hidden select-none">
+        <div ref={titleBarWrapperRef} className="shrink-0">
+          <TitleBar title={windowTitle} showLogo={false} compact />
+        </div>
+        <div className="flex-1 overflow-y-auto min-h-0">
+          <div ref={contentRef}>
+            <DownloadCompleteView
+              address={displayUrl}
+              savedPath={filePath || ""}
+              dir={download.dir || ""}
+              totalBytes={totalLength || completedLength}
+              dontShowAgain={!effectiveShowCompleteDialog}
+              onToggleDontShowAgain={(checked) => {
+                const next = !checked;
+                setCompletionDialogAllowed(next);
+                void setShowCompletionDialog(next);
+              }}
+              onClose={handleCloseWindow}
+            />
+          </div>
+        </div>
+      </div>
     );
   }
 
   return (
     <div className="h-screen flex flex-col bg-background text-foreground overflow-hidden select-none">
+      {/* Custom PDM Title Bar */}
+      <div ref={titleBarWrapperRef} className="shrink-0">
+        <TitleBar title={windowTitle} showLogo={false} compact />
+      </div>
+
       {/* Tab Bar */}
       <div
+        ref={tabBarRef}
         role="tablist"
         aria-label="Download progress tabs"
-        className="flex items-center gap-1 px-3 pt-2.5 pb-1.5 border-b border-border bg-card/50 shrink-0"
+        className="flex items-center gap-1 px-3 pt-2 pb-1.5 border-b border-border bg-card/50 shrink-0"
       >
         {(
           [
@@ -449,65 +519,67 @@ export function DownloadProgressView({ gid }: DownloadProgressViewProps) {
       </div>
 
       {/* Main Content */}
-      <div className="flex-1 overflow-y-auto px-3.5 py-3 space-y-2.5 min-h-0">
-        {error && (
-          <div role="alert" className="rounded-md border border-destructive/30 bg-destructive/10 px-2.5 py-2 text-xs text-destructive flex items-center gap-2">
-            <AlertCircle className="w-3.5 h-3.5 shrink-0" />
-            <span className="truncate">{error}</span>
-          </div>
-        )}
-        {retryNotice && !error && (
-          <div className="rounded-md border border-primary/30 bg-primary/10 px-2.5 py-1.5 text-xs text-primary">
-            {retryNotice}
-          </div>
-        )}
+      <div className="flex-1 overflow-y-auto min-h-0">
+        <div ref={contentRef} className="px-3.5 py-3 space-y-2.5">
+          {error && (
+            <div role="alert" className="rounded-md border border-destructive/30 bg-destructive/10 px-2.5 py-2 text-xs text-destructive flex items-center gap-2">
+              <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+              <span className="truncate">{error}</span>
+            </div>
+          )}
+          {retryNotice && !error && (
+            <div className="rounded-md border border-primary/30 bg-primary/10 px-2.5 py-1.5 text-xs text-primary">
+              {retryNotice}
+            </div>
+          )}
 
-        {activeTab === "status" && (
-          <DownloadStatusTab
-            download={download}
-            fileName={fileName}
-            filePath={filePath}
-            displayUrl={displayUrl}
-            copiedUrl={copiedUrl}
-            onCopyUrl={handleCopyUrl}
-            statusLabel={statusLabel}
-            totalLength={totalLength}
-            completedLength={completedLength}
-            progress={progress}
-            speed={speed}
-            speedUnit={speedUnit}
-            eta={eta}
-            resumeCap={resumeCap}
-            showDetails={showDetails}
-            onToggleDetails={() => setShowDetails((prev) => !prev)}
-            segmentBuckets={segmentBuckets}
-            serverRows={serverRows}
-            upstreamLabel={upstreamLabel}
-            isTerminal={Boolean(isTerminal)}
-            onTogglePause={() => void handleTogglePause()}
-            onCancel={() => void handleCancel()}
-            onRetry={() => void handleRetry()}
-            isRetrying={isRetrying}
-            onCloseWindow={handleCloseWindow}
-          />
-        )}
+          {activeTab === "status" && (
+            <DownloadStatusTab
+              download={download}
+              fileName={fileName}
+              filePath={filePath}
+              displayUrl={displayUrl}
+              copiedUrl={copiedUrl}
+              onCopyUrl={handleCopyUrl}
+              statusLabel={statusLabel}
+              totalLength={totalLength}
+              completedLength={completedLength}
+              progress={progress}
+              speed={speed}
+              speedUnit={speedUnit}
+              eta={eta}
+              resumeCap={resumeCap}
+              showDetails={showDetails}
+              onToggleDetails={() => setShowDetails((prev) => !prev)}
+              segmentBuckets={segmentBuckets}
+              serverRows={serverRows}
+              upstreamLabel={upstreamLabel}
+              isTerminal={Boolean(isTerminal)}
+              onTogglePause={() => void handleTogglePause()}
+              onCancel={() => void handleCancel()}
+              onRetry={() => void handleRetry()}
+              isRetrying={isRetrying}
+              onCloseWindow={handleCloseWindow}
+            />
+          )}
 
-        {activeTab === "limiter" && (
-          <SpeedLimiterTab
-            key={`limiter-${limiterLoaded}-${limiterEnabled}-${limiterKbps}`}
-            initialEnabled={limiterEnabled}
-            initialKbps={limiterKbps}
-            disabled={isTerminal}
-            onApply={handleApplySpeedLimit}
-          />
-        )}
+          {activeTab === "limiter" && (
+            <SpeedLimiterTab
+              key={`limiter-${limiterLoaded}-${limiterEnabled}-${limiterKbps}`}
+              initialEnabled={limiterEnabled}
+              initialKbps={limiterKbps}
+              disabled={isTerminal}
+              onApply={handleApplySpeedLimit}
+            />
+          )}
 
-        {activeTab === "completion" && (
-          <CompletionOptionsTab
-            options={completionOptions}
-            onChange={handleSaveCompletionOptions}
-          />
-        )}
+          {activeTab === "completion" && (
+            <CompletionOptionsTab
+              options={completionOptions}
+              onChange={handleSaveCompletionOptions}
+            />
+          )}
+        </div>
       </div>
     </div>
   );
