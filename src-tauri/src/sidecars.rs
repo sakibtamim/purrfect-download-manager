@@ -471,6 +471,31 @@ impl Drop for TempCookieFile {
     }
 }
 
+pub(crate) fn prune_orphaned_cookie_files_in_dir(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let is_cookie_file = entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| name.starts_with("pdm-ytdlp-cookies-") && name.ends_with(".txt"));
+        if !is_cookie_file {
+            continue;
+        }
+        if fs::symlink_metadata(&path).is_ok_and(|meta| meta.file_type().is_file()) {
+            let _ = fs::remove_file(&path);
+        }
+    }
+}
+
+pub(crate) fn prune_orphaned_cookie_files(app: &tauri::AppHandle) {
+    if let Ok(base) = app.path().app_local_data_dir() {
+        prune_orphaned_cookie_files_in_dir(&base.join("cookies"));
+    }
+}
+
 fn normalize_cookie_host(raw_host: &str) -> Result<String, String> {
     let cleaned = raw_host
         .trim()
@@ -649,6 +674,7 @@ pub(crate) fn build_ytdlp_extract_args_with_options(
         "-f".to_string(),
         "bestvideo+bestaudio/best".to_string(),
         "-J".to_string(),
+        "--no-playlist".to_string(),
         "--no-warnings".to_string(),
         "--extractor-args".to_string(),
         "youtube:player_client=default".to_string(),
@@ -701,6 +727,7 @@ pub(crate) fn build_ytdlp_download_args_with_node(
     let mut args = vec![
         "-N".to_string(),
         "16".to_string(),
+        "--no-playlist".to_string(),
         "--no-warnings".to_string(),
         "--extractor-args".to_string(),
         "youtube:player_client=default".to_string(),
@@ -947,8 +974,11 @@ fn format_system_only_ytdlp_error(system_res: &Result<SidecarExecOutput, String>
 
 fn should_fallback_to_system_ytdlp(sidecar_res: &Result<SidecarExecOutput, String>) -> bool {
     // Only fall back to system yt-dlp when the bundled sidecar fails to spawn / is missing,
-    // not on normal non-zero exits (e.g. HTTP 404 or video unavailable).
-    sidecar_res.is_err()
+    // not on normal non-zero exits (e.g. HTTP 404 or video unavailable), timeouts, or overflows.
+    match sidecar_res {
+        Ok(_) => false,
+        Err(err) => !err.contains("timed out") && !err.contains("exceeded maximum allowed size"),
+    }
 }
 
 fn format_ytdlp_failure_message(
@@ -1141,6 +1171,79 @@ async fn run_command_streaming_once(
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn parse_proc_children_pids(raw: &str, self_pid: u32) -> Vec<u32> {
+    raw.split_whitespace()
+        .filter_map(|tok| tok.parse::<u32>().ok())
+        .filter(|&pid| pid > 1 && pid != self_pid)
+        .collect()
+}
+
+#[cfg(target_os = "linux")]
+fn collect_linux_descendant_pids(root_pid: u32) -> Vec<u32> {
+    use std::collections::{HashSet, VecDeque};
+
+    const MAX_DESCENDANTS: usize = 128;
+    let self_pid = std::process::id();
+    let mut descendants = Vec::new();
+    let mut visited = HashSet::new();
+    let mut queue = VecDeque::new();
+    visited.insert(root_pid);
+    queue.push_back(root_pid);
+
+    while let Some(pid) = queue.pop_front() {
+        if descendants.len() >= MAX_DESCENDANTS {
+            break;
+        }
+        let task_dir = PathBuf::from(format!("/proc/{}/task", pid));
+        let Ok(tasks) = fs::read_dir(&task_dir) else {
+            continue;
+        };
+        for task_entry in tasks.flatten() {
+            let children_path = task_entry.path().join("children");
+            let Ok(contents) = fs::read_to_string(&children_path) else {
+                continue;
+            };
+            for child_pid in parse_proc_children_pids(&contents, self_pid) {
+                if visited.insert(child_pid) {
+                    descendants.push(child_pid);
+                    if descendants.len() >= MAX_DESCENDANTS {
+                        break;
+                    }
+                    queue.push_back(child_pid);
+                }
+            }
+        }
+    }
+
+    descendants
+}
+
+fn kill_child_process_tree(child: tauri_plugin_shell::process::CommandChild) {
+    #[cfg(target_os = "linux")]
+    let descendants = collect_linux_descendant_pids(child.pid());
+
+    let _ = child.kill();
+
+    #[cfg(target_os = "linux")]
+    for desc_pid in descendants.into_iter().rev() {
+        if let Ok(raw_pid) = libc::pid_t::try_from(desc_pid) {
+            if raw_pid > 1 {
+                // SAFETY: sending SIGKILL to a validated descendant PID (> 1, != self).
+                unsafe {
+                    libc::kill(raw_pid, libc::SIGKILL);
+                }
+            }
+        }
+    }
+}
+
+enum BufferedEvent {
+    Shell(CommandEvent),
+    Eof,
+    Timeout,
+}
+
 async fn run_command_buffered_once(
     cmd_res: Result<tauri_plugin_shell::process::Command, tauri_plugin_shell::Error>,
     label: &str,
@@ -1153,6 +1256,17 @@ async fn run_command_buffered_once(
         .spawn()
         .map_err(|e| format!("Failed to spawn {}: {}", label, e))?;
 
+    let (event_tx, mut event_rx) = tauri::async_runtime::channel::<BufferedEvent>(64);
+    let forwarder_tx = event_tx.clone();
+    let forwarder = tauri::async_runtime::spawn(async move {
+        while let Some(ev) = rx.recv().await {
+            if forwarder_tx.send(BufferedEvent::Shell(ev)).await.is_err() {
+                break;
+            }
+        }
+        let _ = forwarder_tx.send(BufferedEvent::Eof).await;
+    });
+
     let child_slot = Arc::new(Mutex::new(Some(child)));
     let timed_out = Arc::new(AtomicBool::new(false));
     let watchdog_signal = Arc::new((Mutex::new(false), Condvar::new()));
@@ -1160,6 +1274,7 @@ async fn run_command_buffered_once(
     let watchdog_child = Arc::clone(&child_slot);
     let watchdog_timed_out = Arc::clone(&timed_out);
     let watchdog_sig = Arc::clone(&watchdog_signal);
+    let watchdog_tx = event_tx;
     let _ = std::thread::Builder::new()
         .name("pdm-sidecar-watchdog".to_string())
         .spawn(move || {
@@ -1176,9 +1291,10 @@ async fn run_command_buffered_once(
                 watchdog_timed_out.store(true, Ordering::Release);
                 if let Ok(mut slot) = watchdog_child.lock() {
                     if let Some(c) = slot.take() {
-                        let _ = c.kill();
+                        kill_child_process_tree(c);
                     }
                 }
+                let _ = watchdog_tx.blocking_send(BufferedEvent::Timeout);
             }
         });
 
@@ -1188,16 +1304,19 @@ async fn run_command_buffered_once(
     let mut proc_error: Option<String> = None;
     let mut stdout_overflow = false;
 
-    while let Some(event) = rx.recv().await {
+    while let Some(event) = event_rx.recv().await {
         match event {
-            CommandEvent::Stdout(bytes) => {
+            BufferedEvent::Timeout | BufferedEvent::Eof => {
+                break;
+            }
+            BufferedEvent::Shell(CommandEvent::Stdout(bytes)) => {
                 if stdout.len().saturating_add(bytes.len()).saturating_add(1)
                     > MAX_BUFFERED_STDOUT_BYTES
                 {
                     stdout_overflow = true;
                     if let Ok(mut slot) = child_slot.lock() {
                         if let Some(c) = slot.take() {
-                            let _ = c.kill();
+                            kill_child_process_tree(c);
                         }
                     }
                     break;
@@ -1207,20 +1326,23 @@ async fn run_command_buffered_once(
                 }
                 stdout.extend_from_slice(&bytes);
             }
-            CommandEvent::Stderr(bytes) => {
+            BufferedEvent::Shell(CommandEvent::Stderr(bytes)) => {
                 let line = String::from_utf8_lossy(&bytes);
                 append_bounded_line_with_limit(&mut stderr, &line, MAX_BUFFERED_STDERR_BYTES);
             }
-            CommandEvent::Terminated(payload) => {
+            BufferedEvent::Shell(CommandEvent::Terminated(payload)) => {
                 terminated_code = Some(payload.code.unwrap_or(1));
             }
-            CommandEvent::Error(err) => {
+            BufferedEvent::Shell(CommandEvent::Error(err)) => {
                 append_bounded_line_with_limit(&mut stderr, &err, MAX_BUFFERED_STDERR_BYTES);
                 proc_error = Some(err);
             }
-            _ => {}
+            BufferedEvent::Shell(_) => {}
         }
     }
+
+    drop(event_rx);
+    forwarder.abort();
 
     // Signal watchdog to exit immediately if still waiting.
     {
@@ -1715,6 +1837,14 @@ mod tests {
             sys_ok
         );
 
+        // Timeouts and stdout overflows do NOT trigger a duplicate fallback run
+        let sidecar_timeout: Result<SidecarExecOutput, String> =
+            Err("pdm-yt-dlp timed out after 60s".to_string());
+        assert!(!should_fallback_to_system_ytdlp(&sidecar_timeout));
+        let sidecar_overflow: Result<SidecarExecOutput, String> =
+            Err("pdm-yt-dlp stdout exceeded maximum allowed size (16 MiB)".to_string());
+        assert!(!should_fallback_to_system_ytdlp(&sidecar_overflow));
+
         // When both fail, informative combined error is returned
         let sys_nonzero = Ok(SidecarExecOutput {
             code: 2,
@@ -1734,13 +1864,23 @@ mod tests {
         assert!(err_sys_missing.contains("Signature extraction failed"));
         assert!(err_sys_missing.contains("NotFound"));
 
-        // Node runtime arg inclusion
-        let with_node =
-            build_ytdlp_extract_args_with_node("https://www.youtube.com/watch?v=1", true);
+        // Node runtime arg inclusion and --no-playlist enforcement
+        let with_node = build_ytdlp_extract_args_with_node(
+            "https://www.youtube.com/watch?v=1&list=RD1&start_radio=1",
+            true,
+        );
         assert!(with_node.windows(2).any(|w| w == ["--js-runtimes", "node"]));
+        let extract_dash = with_node.iter().position(|a| a == "--").unwrap();
+        let extract_no_pl = with_node
+            .iter()
+            .position(|a| a == "--no-playlist")
+            .expect("extract args must include --no-playlist");
+        assert!(extract_no_pl < extract_dash);
+
         let without_node =
             build_ytdlp_extract_args_with_node("https://www.youtube.com/watch?v=1", false);
         assert!(!without_node.iter().any(|a| a == "--js-runtimes"));
+        assert!(without_node.iter().any(|a| a == "--no-playlist"));
 
         let dl_with_node = build_ytdlp_download_args_with_node(
             "https://example.com/v.mp4",
@@ -1752,6 +1892,37 @@ mod tests {
         assert!(dl_with_node
             .windows(2)
             .any(|w| w == ["--js-runtimes", "node"]));
+        let dl_dash = dl_with_node.iter().position(|a| a == "--").unwrap();
+        let dl_no_pl = dl_with_node
+            .iter()
+            .position(|a| a == "--no-playlist")
+            .expect("download args must include --no-playlist");
+        assert!(dl_no_pl < dl_dash);
+    }
+
+    #[test]
+    fn test_parse_proc_children_pids_filters_invalid_and_self() {
+        let parsed = parse_proc_children_pids("0 1 42 1000 abc -5 2048", 1000);
+        assert_eq!(parsed, vec![42, 2048]);
+    }
+
+    #[test]
+    fn test_prune_orphaned_cookie_files_removes_only_pdm_jars() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("pdm_test_cookie_prune_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp_dir);
+        fs::create_dir_all(&temp_dir).unwrap();
+
+        let orphan = temp_dir.join("pdm-ytdlp-cookies-deadbeef.txt");
+        let keep = temp_dir.join("unrelated-file.txt");
+        fs::write(&orphan, b"stale").unwrap();
+        fs::write(&keep, b"keep").unwrap();
+
+        prune_orphaned_cookie_files_in_dir(&temp_dir);
+        assert!(!orphan.exists());
+        assert!(keep.exists());
+
+        let _ = fs::remove_dir_all(&temp_dir);
     }
 
     #[test]

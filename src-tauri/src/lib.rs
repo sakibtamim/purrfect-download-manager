@@ -114,6 +114,8 @@ pub fn run() {
                 desktop::ensure_linux_desktop_window_rules(enable_kwin_focus_rule);
             }
 
+            sidecars::prune_orphaned_cookie_files(app.handle());
+
             if let Err(err) =
                 native_messaging::register_native_messaging_manifests(app.handle(), None)
             {
