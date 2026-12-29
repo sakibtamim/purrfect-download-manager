@@ -2,23 +2,26 @@
   "manifest_version": 3,
   "name": "Purrfect Download Manager",
   "version": "0.1.2",
-  "description": "Intercepts downloads and sends them to PDM.",
+  "description": "Connects your browser to Purrfect Download Manager via Native Messaging with download interception, floating Download with PDM bar, media hover grabber, and page link grabbing.",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAsWFIU9s6zaAG4A0UDVIon8FgL/jFnUk9qTgY91V9u9MR6M9uupl40cQbt/4k/9c6J+praSbcwXRM3QIT9Rn/T8/7uQonl08cLaSCvscJal5Wk6eenH2QvH4RI2ebE/yehDzLA4RGA41Od8aSmM0fXfLQuhlkvBiBgJkBSNwseH2HWWlyOzazyBeJgf/TqGt3ti4nSda3XFlBFRw1XeCb8suWp7+GF+INq6QU1DU1HqVHHRfQh98FBpFMtv6zz/cN3nTyzp7V6IRQ85jVsjCo9rKt6f1W94E/kKfj1Ma+2qC44vWwQz1+Hod4ShoGDgr46Zr8QfLEjSf3Evop3DMbxQIDAQAB",
   "icons": {
     "16": "icons/icon16.png",
     "48": "icons/icon48.png",
     "128": "icons/icon128.png"
   },
   "permissions": [
+    "nativeMessaging",
+    "activeTab",
     "downloads",
     "cookies",
     "storage",
     "contextMenus",
-    "notifications"
+    "notifications",
+    "webRequest",
+    "scripting"
   ],
   "host_permissions": [
-    "<all_urls>",
-    "http://127.0.0.1/*",
-    "http://localhost/*"
+    "<all_urls>"
   ],
   "browser_specific_settings": {
     "gecko": {
@@ -28,6 +31,9 @@
   },
   "background": {
     "scripts": [
+      "bg-hash-cache.js",
+      "bg-transport.js",
+      "bg-media-sniffer.js",
       "background.js"
     ],
     "service_worker": "background.js"
@@ -38,9 +44,14 @@
         "<all_urls>"
       ],
       "js": [
+        "content-checksums.js",
+        "content-grabber.js",
+        "content-overlay.js",
         "content.js"
       ],
-      "run_at": "document_idle"
+      "run_at": "document_end",
+      "all_frames": true,
+      "match_about_blank": true
     }
   ],
   "action": {

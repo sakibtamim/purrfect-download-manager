@@ -30,12 +30,22 @@ function DeleteDownloadDialogBody({
   checkboxId,
 }: DeleteDownloadDialogBodyProps) {
   const [deleteLocalFile, setDeleteLocalFile] = useState(false);
+  const [isDeleting, setIsDeleting] = useState(false);
+  const [errorMessage, setErrorMessage] = useState("");
 
   const handleConfirm = async () => {
-    const shouldDelete = deleteLocalFile;
-    setDeleteLocalFile(false);
-    onClose();
-    await onConfirm(shouldDelete);
+    if (isDeleting) return;
+    setIsDeleting(true);
+    setErrorMessage("");
+    try {
+      await onConfirm(deleteLocalFile);
+      setDeleteLocalFile(false);
+      onClose();
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : "Failed to remove download.");
+    } finally {
+      setIsDeleting(false);
+    }
   };
 
   return (
@@ -52,6 +62,7 @@ function DeleteDownloadDialogBody({
           id={checkboxId}
           checked={deleteLocalFile}
           onChange={(e) => setDeleteLocalFile(e.target.checked)}
+          disabled={isDeleting}
           className="h-4 w-4 rounded border-border text-primary focus:ring-primary cursor-pointer"
         />
         <label
@@ -61,12 +72,17 @@ function DeleteDownloadDialogBody({
           Also remove the downloaded file from local disk
         </label>
       </div>
+      {errorMessage && (
+        <p role="alert" className="text-xs text-destructive bg-destructive/10 border border-destructive/20 rounded-md p-2.5 mb-2">
+          {errorMessage}
+        </p>
+      )}
       <DialogFooter>
-        <Button variant="outline" onClick={onClose}>
+        <Button variant="outline" onClick={onClose} disabled={isDeleting}>
           Cancel
         </Button>
-        <Button variant="destructive" onClick={handleConfirm}>
-          Remove
+        <Button variant="destructive" onClick={() => void handleConfirm()} disabled={isDeleting}>
+          {isDeleting ? "Removing..." : "Remove"}
         </Button>
       </DialogFooter>
     </DialogContent>

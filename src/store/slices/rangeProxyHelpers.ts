@@ -1,6 +1,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import type { Store } from '@tauri-apps/plugin-store';
 import { aria2Client, type Aria2Download } from '@/lib/aria2Client';
+import { isTauri } from '@/lib/platform';
 import { sanitizeHeaderLines } from '@/lib/utils';
 import type { CachedMeta } from './muxRunner';
 
@@ -66,7 +67,7 @@ export function isGooglevideoUrl(rawUrl: string): boolean {
  * Registers googlevideo.com URLs with the Rust range proxy and returns the local loopback stream URI.
  */
 export async function resolveAria2DownloadUrl(rawUrl: string, headers: string[]): Promise<string> {
-  if (typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window && isGooglevideoUrl(rawUrl)) {
+  if (isTauri() && isGooglevideoUrl(rawUrl)) {
     try {
       const proxied = await invoke<string>('register_range_proxy_target', {
         url: rawUrl,
@@ -92,7 +93,7 @@ export async function rebindStaleProxyUri(
   dl?: Aria2Download,
   cachedOverride?: CachedMeta | null
 ): Promise<boolean> {
-  if (typeof window === 'undefined' || !('__TAURI_INTERNALS__' in window)) return true;
+  if (!isTauri()) return true;
   if (reboundProxyGids.has(gid)) return true;
 
   try {

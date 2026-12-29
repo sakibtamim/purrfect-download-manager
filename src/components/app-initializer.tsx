@@ -4,12 +4,228 @@ import { useEffect } from "react";
 import { usePathname } from "next/navigation";
 import { useAppStore } from "@/store";
 import { invoke } from "@tauri-apps/api/core";
-import { formatSpeed, isSafeHttpUrl, sanitizeHeaderLines, type DetectedChecksum } from "@/lib/utils";
+import { isTauri } from "@/lib/platform";
+import {
+  formatSpeed,
+  isDirectMediaUrl,
+  isMediaPageUrl,
+  isPublicHttpUrl,
+  isSafeHttpUrl,
+  sanitizeHeaderLines,
+  validateChecksum,
+  type ChecksumAlgorithm,
+  type DetectedChecksum,
+} from "@/lib/utils";
+import { ytdlpClient } from "@/lib/ytdlpClient";
+import type { BatchDownloadItem, StagedDownload } from "@/store/types";
+import { AddDownloadModal } from "@/components/add-download-modal";
+
+const KNOWN_CHECKSUM_ALGOS = new Set<ChecksumAlgorithm>([
+  "md5",
+  "sha1",
+  "sha224",
+  "sha256",
+  "sha384",
+  "sha512",
+]);
+
+function parsePayloadChecksum(raw: unknown): DetectedChecksum | undefined {
+  if (!raw || typeof raw !== "object") return undefined;
+  const obj = raw as Record<string, unknown>;
+  if (typeof obj.algorithm !== "string" || typeof obj.digest !== "string") return undefined;
+  const algo = obj.algorithm.toLowerCase().replace("-", "") as ChecksumAlgorithm;
+  if (!KNOWN_CHECKSUM_ALGOS.has(algo)) return undefined;
+  const source =
+    obj.source === "labeled" ||
+    obj.source === "raw-length" ||
+    obj.source === "manual" ||
+    obj.source === "checksum-file"
+      ? obj.source
+      : "labeled";
+  const candidate: DetectedChecksum = {
+    algorithm: algo,
+    digest: obj.digest.trim(),
+    source,
+  };
+  return validateChecksum(candidate) ? candidate : undefined;
+}
+
+const SAFE_EXT_RE = /^[a-z0-9]{1,10}$/i;
+
+function getUrlOrigin(rawUrl?: string): string | undefined {
+  if (!rawUrl || !isSafeHttpUrl(rawUrl)) return undefined;
+  try {
+    return new URL(rawUrl.trim()).origin;
+  } catch {
+    return undefined;
+  }
+}
+
+function stripCookieHeaders(headers: string[]): string[] {
+  return headers.filter((line) => line.split(":")[0]?.trim().toLowerCase() !== "cookie");
+}
+
+function sanitizeMediaFilename(rawTitle: string, primaryExt?: string, secondaryExt?: string): string {
+  const cleanTitle = rawTitle
+    .replace(/[\x00-\x1f\x7f/\\]/g, "")
+    .replace(/[.\s]+$/, "")
+    .trim()
+    .slice(0, 200)
+    .replace(/[.\s]+$/, "");
+  const titleBase = cleanTitle || "video";
+  let safeExt = "mp4";
+  for (const candidate of [primaryExt, secondaryExt]) {
+    if (typeof candidate !== "string") continue;
+    const cleaned = candidate.trim().replace(/^\.+/, "").toLowerCase();
+    if (SAFE_EXT_RE.test(cleaned)) {
+      safeExt = cleaned;
+      break;
+    }
+  }
+  return `${titleBase}.${safeExt}`;
+}
+
+function buildHeaders(
+  payload: Record<string, unknown>,
+  safeReferrer?: string,
+  destinationUrl?: string,
+  cookieOrigin?: string
+): string[] {
+  const rawHeaders: string[] = [];
+  if (typeof payload.cookies === "string") {
+    const destOrigin = destinationUrl ? getUrlOrigin(destinationUrl) : undefined;
+    const allowCookies =
+      destinationUrl === undefined ||
+      (Boolean(cookieOrigin) && Boolean(destOrigin) && destOrigin === cookieOrigin);
+    if (allowCookies) {
+      rawHeaders.push(`Cookie: ${payload.cookies}`);
+    }
+  }
+  if (safeReferrer) rawHeaders.push(`Referer: ${safeReferrer}`);
+  if (typeof payload.userAgent === "string") rawHeaders.push(`User-Agent: ${payload.userAgent}`);
+  return sanitizeHeaderLines(rawHeaders);
+}
+
+/**
+ * Formats a concise, user-facing error message when yt-dlp cannot extract media from a page.
+ */
+export function formatMediaGrabErrorMessage(err: unknown): string {
+  const raw = err instanceof Error ? err.message : typeof err === "string" ? err : "";
+  if (/unsupported url/i.test(raw)) {
+    return "Could not extract video from this page (unsupported URL). Open the video's post page and try again.";
+  }
+  if (/could not find a direct stream url/i.test(raw)) {
+    return "Could not extract a downloadable video stream from this page. Open the video's post page and try again.";
+  }
+  return "Could not extract video from this page. Open the video's post page and try again.";
+}
+
+async function notifyGrabMediaError(body: string): Promise<void> {
+  if (!isTauri()) return;
+  try {
+    const { isPermissionGranted, requestPermission, sendNotification } = await import(
+      "@tauri-apps/plugin-notification"
+    );
+    let permissionGranted = await isPermissionGranted();
+    if (!permissionGranted) {
+      const permission = await requestPermission();
+      permissionGranted = permission === "granted";
+    }
+    if (permissionGranted) {
+      sendNotification({
+        title: "Video Extraction Failed",
+        body,
+      });
+    }
+  } catch (e) {
+    console.warn("Notification failed", e);
+  }
+}
+
+/**
+ * Handles a `browser-grab-media` payload from the extension bridge.
+ * Refuses to fall back to staging an HTML media webpage when yt-dlp extraction fails.
+ */
+export async function handleBrowserGrabMediaPayload(
+  rawPayload: unknown,
+  stageDownload: (download: StagedDownload) => Promise<void> | void
+): Promise<void> {
+  const payload = rawPayload as Record<string, unknown> | null;
+  if (!payload) return;
+  const rawUrl = typeof payload.url === "string" ? payload.url.trim() : "";
+  const rawPageUrl = typeof payload.pageUrl === "string" ? payload.pageUrl.trim() : "";
+  const safePageUrl = rawPageUrl && isPublicHttpUrl(rawPageUrl) ? rawPageUrl : undefined;
+  const safeDirectUrl = rawUrl && isPublicHttpUrl(rawUrl) ? rawUrl : undefined;
+  const safeUrl = safeDirectUrl || safePageUrl;
+  if (!safeUrl) {
+    return;
+  }
+  const safeReferrer =
+    typeof payload.referrer === "string" && isSafeHttpUrl(payload.referrer)
+      ? payload.referrer.trim()
+      : undefined;
+  const cookieOrigin = safePageUrl ? getUrlOrigin(safePageUrl) : getUrlOrigin(safeDirectUrl);
+  const explicitFilename = typeof payload.filename === "string" ? payload.filename : undefined;
+  const urlIsMediaPage = isMediaPageUrl(safeUrl);
+  const pageIsMediaHost = Boolean(safePageUrl && isMediaPageUrl(safePageUrl));
+  const urlIsDirectMedia = isDirectMediaUrl(safeUrl);
+  // browser-grab-media only fires from the floating media bar/sniffer (regular file downloads
+  // use browser-download), so any non-direct URL should try yt-dlp across all supported sites.
+  const shouldExtract = urlIsMediaPage || pageIsMediaHost || !urlIsDirectMedia;
+
+  if (shouldExtract) {
+    const targetUrl = urlIsMediaPage ? safeUrl : pageIsMediaHost ? safePageUrl! : safeUrl;
+    const extractHeaders = buildHeaders(payload, safeReferrer || safePageUrl, targetUrl, cookieOrigin);
+    try {
+      const info = await ytdlpClient.extractVideoInfo(targetUrl, { headers: extractHeaders });
+      const topFormat = info.formats?.[0];
+      await stageDownload({
+        url: topFormat?.url || info.url || safeUrl,
+        sourceUrl: targetUrl,
+        headers: extractHeaders,
+        filename: info.title
+          ? sanitizeMediaFilename(info.title, topFormat?.ext, info.ext)
+          : explicitFilename,
+        fileSize: info.fileSize || topFormat?.fileSize || undefined,
+        mediaFormats: info.formats,
+      });
+    } catch (err) {
+      const hasDistinctDirectUrl =
+        Boolean(safeDirectUrl) &&
+        safeDirectUrl !== targetUrl &&
+        !isMediaPageUrl(safeDirectUrl!) &&
+        isDirectMediaUrl(safeDirectUrl!);
+      if (hasDistinctDirectUrl) {
+        console.warn("yt-dlp extraction failed for browser-grab-media, falling back to direct URL:", err);
+        const sameOriginFallback = getUrlOrigin(safeDirectUrl!) === getUrlOrigin(targetUrl);
+        const fallbackHeaders = sameOriginFallback ? extractHeaders : stripCookieHeaders(extractHeaders);
+        await stageDownload({
+          url: safeDirectUrl!,
+          sourceUrl: safePageUrl || safeReferrer || safeDirectUrl!,
+          headers: fallbackHeaders,
+          filename: explicitFilename,
+        });
+        return;
+      }
+      console.warn("yt-dlp extraction failed for browser-grab-media; refusing to stage webpage URL:", err);
+      await notifyGrabMediaError(formatMediaGrabErrorMessage(err));
+    }
+    return;
+  }
+
+  const directHeaders = buildHeaders(payload, safeReferrer || safePageUrl, safeUrl, cookieOrigin);
+  await stageDownload({
+    url: safeUrl,
+    sourceUrl: safePageUrl || safeReferrer || safeUrl,
+    headers: directHeaders,
+    filename: explicitFilename,
+  });
+}
 
 export function AppInitializer() {
   const pathname = usePathname();
   const setSelectedDownload = useAppStore((state) => state.setSelectedDownload);
-  
+
   useEffect(() => {
     setSelectedDownload(null);
   }, [pathname, setSelectedDownload]);
@@ -20,84 +236,96 @@ export function AppInitializer() {
   const showTaskbarProgress = useAppStore((state) => state.showTaskbarProgress);
 
   useEffect(() => {
-    if (typeof window === 'undefined' || !('__TAURI_INTERNALS__' in window)) {
+    if (!isTauri()) {
       return;
     }
 
-    if (showTaskbarProgress) {
-      if (active.length > 0) {
-        let total = 0;
-        let completed = 0;
-        for (const d of active) {
-          total += Number(d.totalLength) || 0;
-          completed += Number(d.completedLength) || 0;
-        }
-        const pct = total > 0 ? Math.min(100, Math.round((completed / total) * 100)) : 0;
-        invoke('set_taskbar_progress', { progress: pct, status: 'normal' }).catch(console.warn);
-      } else {
-        invoke('set_taskbar_progress', { progress: null, status: 'none' }).catch(console.warn);
+    if (showTaskbarProgress && active.length > 0) {
+      let total = 0;
+      let completed = 0;
+      for (const d of active) {
+        total += Number(d.totalLength) || 0;
+        completed += Number(d.completedLength) || 0;
       }
+      const pct = total > 0 ? Math.min(100, Math.round((completed / total) * 100)) : 0;
+      invoke("set_taskbar_progress", { progress: pct, status: "normal" }).catch(console.warn);
     } else {
-      invoke('set_taskbar_progress', { progress: null, status: 'none' }).catch(console.warn);
+      invoke("set_taskbar_progress", { progress: null, status: "none" }).catch(console.warn);
     }
 
-    const tooltip = active.length > 0
-      ? `Purrfect DL: ${active.length} active (${formatSpeed(globalSpeed, speedUnit)})`
-      : 'Purrfect DL — Ready';
-    invoke('update_tray_tooltip', { tooltip }).catch(console.warn);
+    const tooltip =
+      active.length > 0
+        ? `Purrfect DL: ${active.length} active (${formatSpeed(globalSpeed, speedUnit)})`
+        : "Purrfect DL — Ready";
+    invoke("update_tray_tooltip", { tooltip }).catch(console.warn);
   }, [active, globalSpeed, speedUnit, showTaskbarProgress]);
 
   const fetchDownloads = useAppStore((state) => state.fetchDownloads);
   const stageDownload = useAppStore((state) => state.stageDownload);
-  const initSettings = useAppStore((state) => state.initSettings);
-  const pauseAllDownloads = useAppStore((state) => state.pauseAllDownloads);
-  const resumeAllDownloads = useAppStore((state) => state.resumeAllDownloads);
 
   useEffect(() => {
-    let active = true;
+    let isMounted = true;
     const unlistens: (() => void)[] = [];
-    if (typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window) {
-      import('@tauri-apps/api/core').then(({ invoke }) => {
-        if (!active) return;
-        invoke<string | null>('get_aria2_error').then(err => {
-          if (err && active) {
-            useAppStore.getState().setEngineStatus('error', err);
-          }
-        }).catch(() => {});
-      }).catch(console.warn);
 
-      import('@tauri-apps/api/event').then(({ listen }) => {
-        if (!active) return;
-        listen('tray-pause-all', () => pauseAllDownloads()).then(f => {
-          if (active) unlistens.push(f); else f();
-        }).catch(console.warn);
-        listen('tray-resume-all', () => resumeAllDownloads()).then(f => {
-          if (active) unlistens.push(f); else f();
-        }).catch(console.warn);
-        listen<boolean>('tray-autostart-changed', (event) => {
-          useAppStore.setState({ autoStart: event.payload });
-        }).then(f => {
-          if (active) unlistens.push(f); else f();
-        }).catch(console.warn);
-        listen<string>('aria2-error', (event) => {
-          useAppStore.getState().setEngineStatus('error', event.payload);
-        }).then(f => {
-          if (active) unlistens.push(f); else f();
-        }).catch(console.warn);
-      }).catch(console.warn);
+    if (isTauri()) {
+      invoke<string | null>("get_aria2_error")
+        .then((err) => {
+          if (err && isMounted) {
+            useAppStore.getState().setEngineStatus("error", err);
+          }
+        })
+        .catch((err) => {
+          console.debug("get_aria2_error unavailable:", err);
+        });
+
+      import("@tauri-apps/api/event")
+        .then(({ listen }) => {
+          if (!isMounted) return;
+          listen("tray-pause-all", () => {
+            void useAppStore.getState().pauseAllDownloads();
+          })
+            .then((f) => {
+              if (isMounted) unlistens.push(f);
+              else f();
+            })
+            .catch(console.warn);
+          listen("tray-resume-all", () => {
+            void useAppStore.getState().resumeAllDownloads();
+          })
+            .then((f) => {
+              if (isMounted) unlistens.push(f);
+              else f();
+            })
+            .catch(console.warn);
+          listen<boolean>("tray-autostart-changed", (event) => {
+            useAppStore.setState({ autoStart: event.payload });
+          })
+            .then((f) => {
+              if (isMounted) unlistens.push(f);
+              else f();
+            })
+            .catch(console.warn);
+          listen<string>("aria2-error", (event) => {
+            useAppStore.getState().setEngineStatus("error", event.payload);
+          })
+            .then((f) => {
+              if (isMounted) unlistens.push(f);
+              else f();
+            })
+            .catch(console.warn);
+        })
+        .catch(console.warn);
     }
+
     return () => {
-      active = false;
-      unlistens.forEach(f => f());
+      isMounted = false;
+      unlistens.forEach((f) => f());
     };
-  }, [pauseAllDownloads, resumeAllDownloads]);
+  }, []);
 
   useEffect(() => {
-    // Initialize Settings
-    initSettings();
-
     // Adaptive polling: 1s when downloads are active, 3s when idle to conserve system resources
-    let timer: NodeJS.Timeout;
+    let timer: ReturnType<typeof setTimeout>;
     let isRunning = true;
     const poll = async () => {
       if (!isRunning) return;
@@ -106,49 +334,125 @@ export function AppInitializer() {
       const hasActive = useAppStore.getState().active.length > 0;
       timer = setTimeout(poll, hasActive ? 1000 : 3000);
     };
-    poll();
-    
-    // Listen for browser integration events
-    let unlisten: (() => void) | undefined;
-    if (typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window) {
-      import('@tauri-apps/api/event')
-        .then(({ listen }) => {
-          if (!isRunning) return;
-          return listen('browser-download', (event) => {
-            const payload = event.payload as Record<string, unknown>;
-            if (!payload || typeof payload.url !== 'string' || !isSafeHttpUrl(payload.url)) {
-              return;
-            }
-            const safeUrl = payload.url.trim();
-            const safeReferrer =
-              typeof payload.referrer === 'string' && isSafeHttpUrl(payload.referrer)
-                ? payload.referrer.trim()
-                : undefined;
+    void poll();
 
-            const rawHeaders: string[] = [];
-            if (typeof payload.cookies === 'string') rawHeaders.push(`Cookie: ${payload.cookies}`);
-            if (safeReferrer) rawHeaders.push(`Referer: ${safeReferrer}`);
-            if (typeof payload.userAgent === 'string') rawHeaders.push(`User-Agent: ${payload.userAgent}`);
-            const headers = sanitizeHeaderLines(rawHeaders);
+    // Listen for browser integration events & drain cold-launch queue
+    const browserUnlistens: (() => void)[] = [];
+    if (isTauri()) {
+      const handleBrowserDownload = (rawPayload: unknown) => {
+        const payload = rawPayload as Record<string, unknown> | null;
+        if (!payload || typeof payload.url !== "string" || !isSafeHttpUrl(payload.url)) {
+          return;
+        }
+        const safeUrl = payload.url.trim();
+        const safeReferrer =
+          typeof payload.referrer === "string" && isSafeHttpUrl(payload.referrer)
+            ? payload.referrer.trim()
+            : undefined;
 
-            stageDownload({
-              url: safeUrl,
-              sourceUrl: safeReferrer || safeUrl,
-              headers,
-              filename: typeof payload.filename === 'string' ? payload.filename : undefined,
-              fileSize: typeof payload.fileSize === 'number' ? payload.fileSize : undefined,
-              checksum:
-                typeof payload.checksum === 'object' && payload.checksum !== null
-                  ? (payload.checksum as DetectedChecksum)
-                  : undefined,
-            });
-          }).then((f) => {
-            if (isRunning) {
-              unlisten = f;
-            } else {
-              f();
+        const headers = buildHeaders(payload, safeReferrer);
+        const validFileSize =
+          typeof payload.fileSize === "number" &&
+          Number.isFinite(payload.fileSize) &&
+          payload.fileSize >= 0
+            ? payload.fileSize
+            : undefined;
+
+        void stageDownload({
+          url: safeUrl,
+          sourceUrl: safeReferrer || safeUrl,
+          headers,
+          filename: typeof payload.filename === "string" ? payload.filename : undefined,
+          fileSize: validFileSize,
+          checksum: parsePayloadChecksum(payload.checksum),
+        });
+      };
+
+      const handleBrowserDownloadBatch = (rawPayload: unknown) => {
+        const payload = rawPayload as Record<string, unknown> | null;
+        if (!payload || !Array.isArray(payload.urls)) return;
+        const urls: BatchDownloadItem[] = [];
+        for (const item of payload.urls) {
+          if (typeof item === "string") {
+            if (isSafeHttpUrl(item)) {
+              urls.push({ url: item.trim() });
             }
+            continue;
+          }
+          if (!item || typeof item !== "object") continue;
+          const rec = item as Record<string, unknown>;
+          if (typeof rec.url !== "string" || !isSafeHttpUrl(rec.url)) continue;
+          urls.push({
+            url: rec.url.trim(),
+            filename: typeof rec.filename === "string" ? rec.filename : undefined,
+            cookies: typeof rec.cookies === "string" ? rec.cookies : undefined,
           });
+        }
+        if (urls.length === 0) return;
+        useAppStore.getState().stageBatch({
+          urls,
+          referrer: typeof payload.referrer === "string" ? payload.referrer : undefined,
+          cookies: typeof payload.cookies === "string" ? payload.cookies : undefined,
+          userAgent: typeof payload.userAgent === "string" ? payload.userAgent : undefined,
+          pageUrl: typeof payload.pageUrl === "string" ? payload.pageUrl : undefined,
+        });
+      };
+
+      const handleBrowserGrabMedia = (rawPayload: unknown) => {
+        void handleBrowserGrabMediaPayload(rawPayload, stageDownload);
+      };
+
+      const dispatchQueuedEvent = (entry: { event: string; payload: unknown }) => {
+        if (!entry || typeof entry.event !== "string") return;
+        switch (entry.event) {
+          case "browser-download":
+            handleBrowserDownload(entry.payload);
+            break;
+          case "browser-download-batch":
+            handleBrowserDownloadBatch(entry.payload);
+            break;
+          case "browser-grab-media":
+            handleBrowserGrabMedia(entry.payload);
+            break;
+          default:
+            break;
+        }
+      };
+
+      const handleProgressRetry = (rawPayload: unknown) => {
+        const payload = rawPayload as Record<string, unknown> | null;
+        const gid = typeof payload?.gid === "string" ? payload.gid.trim() : "";
+        if (!gid) return;
+        void useAppStore.getState().redownload(gid);
+      };
+
+      import("@tauri-apps/api/event")
+        .then(async ({ listen }) => {
+          if (!isRunning) return;
+          const regs = await Promise.all([
+            listen("browser-download", (event) => handleBrowserDownload(event.payload)),
+            listen("browser-download-batch", (event) => handleBrowserDownloadBatch(event.payload)),
+            listen("browser-grab-media", (event) => handleBrowserGrabMedia(event.payload)),
+            listen("progress-retry-download", (event) => handleProgressRetry(event.payload)),
+          ]);
+          if (!isRunning) {
+            regs.forEach((f) => f());
+            return;
+          }
+          browserUnlistens.push(...regs);
+
+          try {
+            const pending = await invoke<Array<{ event: string; payload: unknown }>>(
+              "take_pending_extension_events"
+            );
+            if (isRunning && Array.isArray(pending)) {
+              for (const entry of pending) {
+                dispatchQueuedEvent(entry);
+              }
+            }
+          } catch (drainErr) {
+            console.debug("take_pending_extension_events unavailable:", drainErr);
+          }
         })
         .catch((e) => console.warn("Tauri event listen failed:", e));
     }
@@ -157,36 +461,37 @@ export function AppInitializer() {
     const handleDragOver = (e: DragEvent) => e.preventDefault();
     const handleDrop = (e: DragEvent) => {
       e.preventDefault();
-      const rawDrop = e.dataTransfer?.getData('text/plain') || e.dataTransfer?.getData('text/uri-list') || '';
+      const rawDrop = e.dataTransfer?.getData("text/plain") || e.dataTransfer?.getData("text/uri-list") || "";
       const candidateUrl = rawDrop
         .split(/\r?\n/)
         .map((line) => line.trim())
-        .find((line) => line && !line.startsWith('#'));
+        .find((line) => line && !line.startsWith("#"));
       if (candidateUrl && isSafeHttpUrl(candidateUrl)) {
-        stageDownload({ url: candidateUrl, headers: [] });
+        void stageDownload({ url: candidateUrl, headers: [] });
       }
     };
-    
-    window.addEventListener('dragover', handleDragOver);
-    window.addEventListener('drop', handleDrop);
+
+    window.addEventListener("dragover", handleDragOver);
+    window.addEventListener("drop", handleDrop);
 
     return () => {
       isRunning = false;
       clearTimeout(timer);
-      if (unlisten) unlisten();
-      window.removeEventListener('dragover', handleDragOver);
-      window.removeEventListener('drop', handleDrop);
+      browserUnlistens.forEach((f) => f());
+      window.removeEventListener("dragover", handleDragOver);
+      window.removeEventListener("drop", handleDrop);
     };
-  }, [fetchDownloads, stageDownload, initSettings, pauseAllDownloads, resumeAllDownloads]);
+  }, [fetchDownloads, stageDownload]);
 
   // Global WebKit/Browser context menu suppression
   useEffect(() => {
     const handleContextMenu = (e: MouseEvent) => {
-      const target = e.target instanceof Element
-        ? e.target
-        : e.target instanceof Node
-          ? e.target.parentElement
-          : null;
+      const target =
+        e.target instanceof Element
+          ? e.target
+          : e.target instanceof Node
+            ? e.target.parentElement
+            : null;
       if (!target) return;
       const isEditable =
         (target instanceof HTMLElement && target.isContentEditable) ||
@@ -205,5 +510,5 @@ export function AppInitializer() {
     };
   }, []);
 
-  return null;
+  return <AddDownloadModal />;
 }

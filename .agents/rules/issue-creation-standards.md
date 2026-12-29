@@ -1,5 +1,5 @@
 ---
-trigger: always_on
+trigger: manual
 ---
 
 # Issue Creation Standards
@@ -34,16 +34,21 @@ Every implementation issue must include these sections in this order:
 Acceptance criteria should call out applicable checks from this project:
 
 - `pnpm lint`
-- `pnpm test:run` (for logic changes)
-- Dashboard QA checklist validation for dashboard UI changes
+- `pnpm typecheck`
+- `pnpm test` (for TypeScript/logic changes)
+- `cargo test --manifest-path src-tauri/Cargo.toml` (for Rust backend changes)
+- Compact viewport verification (`700×450` min, `920×560` default) for UI changes
 
 ## 4. Technical Notes Requirements
 
 Mention concrete touchpoints when known:
 
-- Route/pages in `src/app/`
-- Stores/providers in `src/store/` and `src/components/providers/`
-- Types in `src/types/`
+- Routes/pages in `src/app/`
+- Components in `src/components/`
+- Helpers/services in `src/lib/`
+- Stores in `src/store/`
+- Rust backend in `src-tauri/src/`
+- Extension code in `extension/`
 
 ## 5. Preferred Creation Command
 

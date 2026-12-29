@@ -322,4 +322,19 @@ describe('generate-release-notes', () => {
       expect(() => parseCliArgs(['--bogus', '1'])).toThrow(/Unknown CLI option --bogus/);
     });
   });
+
+  describe('git ref validation', () => {
+    it('rejects refs starting with "-" or containing range/control syntax to prevent flag injection', () => {
+      const repo = createTempGitRepo();
+      commitFile(repo, 'a.txt', '1', 'feat: initial commit');
+
+      expect(() => findPreviousTag(repo, 'v0.1.0', '--exec=id')).toThrow(/Unsafe targetRef/);
+      expect(() =>
+        generateReleaseNotes({ cwd: repo, currentTag: 'v0.1.0', targetRef: '-n1', env: {} })
+      ).toThrow(/Unsafe targetRef/);
+      expect(() =>
+        generateReleaseNotes({ cwd: repo, currentTag: 'v0.1.0', prevTag: '--all', env: {} })
+      ).toThrow(/Unsafe prevTag/);
+    });
+  });
 });

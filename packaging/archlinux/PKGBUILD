@@ -19,12 +19,13 @@ depends=(
   'hicolor-icon-theme'
 )
 optdepends=(
+  'nodejs: JavaScript runtime for yt-dlp YouTube extraction'
   'python-curl_cffi: browser impersonation for yt-dlp stream downloads'
   'atomicparsley: embed metadata and thumbnails into audio files'
 )
 makedepends=(
   'cargo'
-  'nodejs>=20'
+  'nodejs>=20.18.0'
   'pnpm'
   'pkgconf'
   'git'
@@ -35,10 +36,10 @@ source=(
   "$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz"
   "purrfect-download-manager.desktop"
 )
-# sha256sums are set to 'SKIP' during development and updated via 'updpkgsums' upon tagging a release
+# Tarball sha256sum remains 'SKIP' until tag v0.1.2 is cut; run 'updpkgsums' after tagging.
 sha256sums=(
   'SKIP'
-  'SKIP'
+  '976896761b07c5f336a4a2af929f4766533bf572b4022378a3491b6885df0250'
 )
 
 prepare() {

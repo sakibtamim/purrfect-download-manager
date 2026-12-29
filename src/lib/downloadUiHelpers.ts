@@ -1,5 +1,15 @@
+import React from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { decodeFilename } from "@/lib/utils";
+import {
+  Archive,
+  Code,
+  File,
+  FileText,
+  Film,
+  Image as ImageIcon,
+  Music,
+} from "lucide-react";
+import { cn, decodeFilename } from "@/lib/utils";
 
 const BYTE_UNITS = ["B", "KB", "MB", "GB", "TB"] as const;
 
@@ -142,5 +152,97 @@ export async function copyTextToClipboard(text?: string): Promise<boolean> {
   } catch (err) {
     console.error("Clipboard copy failed:", err);
     return false;
+  }
+}
+
+export interface StatusTextOptions {
+  fileMissing?: boolean;
+  isPlayfulMode?: boolean;
+  variant?: "compact" | "card" | "panel";
+  muxProgress?: number;
+}
+
+/**
+ * Shared human-readable status label formatter across table, card, and details panel views.
+ */
+export function getStatusText(status: string, options: StatusTextOptions = {}): string {
+  const { fileMissing = false, isPlayfulMode = false, variant = "compact", muxProgress } = options;
+
+  if (fileMissing) {
+    if (isPlayfulMode) {
+      return variant === "card" ? "Where did it go? 🐾 (Missing)" : "Missing 🐾";
+    }
+    return "File Missing";
+  }
+
+  if (isPlayfulMode) {
+    switch (status) {
+      case "muxing":
+        return variant === "card" ? "Merging your catch... 🎬" : "Merging 🎬";
+      case "active":
+        return variant === "card" ? "Your cat is on the hunt 🐾" : "Hunting 🐾";
+      case "paused":
+        return variant === "card" ? "Cat is sleeping 💤" : "Sleeping 💤";
+      case "complete":
+        return variant === "compact" ? "Caught! 😻" : "Caught it! 😻";
+      case "error":
+        return variant === "compact" ? "Slipped 😿" : variant === "card" ? "Oops, slipped away 😿" : "Slipped away 😿";
+      case "removed":
+        return variant === "compact" ? "Lost 🐈" : "Lost interest 🐈";
+      case "waiting":
+        return variant === "card" ? "Waiting to pounce 🐈‍⬛" : "Waiting 🐈‍⬛";
+      default:
+        return variant === "compact" ? "Observing" : "Observing...";
+    }
+  }
+
+  switch (status) {
+    case "muxing":
+      if (variant === "card") {
+        return muxProgress !== undefined
+          ? `Merging Audio & Video (${muxProgress}%)... 🎬`
+          : "Merging Audio & Video... 🎬";
+      }
+      return "Merging";
+    case "active":
+      return "Downloading";
+    case "paused":
+      return "Paused";
+    case "complete":
+      return variant === "compact" ? "Complete" : "Completed";
+    case "error":
+      return "Failed";
+    case "removed":
+      return "Cancelled";
+    case "waiting":
+      return "Waiting";
+    default:
+      return "Unknown";
+  }
+}
+
+/**
+ * Shared file-type icon renderer keyed by extension.
+ */
+export function getFileIcon(fileName: string, className = "h-3.5 w-3.5"): React.ReactElement {
+  const base = fileName.split(/[/\\]/).pop() || "";
+  const dotIdx = base.lastIndexOf(".");
+  const ext = dotIdx > 0 && dotIdx < base.length - 1 ? base.slice(dotIdx + 1).toLowerCase() : "";
+
+  switch (ext) {
+    case "mp4": case "mkv": case "avi": case "webm": case "mov":
+      return React.createElement(Film, { className: cn(className, "text-blue-500 shrink-0") });
+    case "mp3": case "flac": case "wav": case "ogg": case "m4a":
+      return React.createElement(Music, { className: cn(className, "text-purple-500 shrink-0") });
+    case "zip": case "rar": case "7z": case "tar": case "gz":
+      return React.createElement(Archive, { className: cn(className, "text-amber-500 shrink-0") });
+    case "jpg": case "jpeg": case "png": case "gif": case "webp": case "svg":
+      return React.createElement(ImageIcon, { className: cn(className, "text-emerald-500 shrink-0") });
+    case "js": case "ts": case "json": case "html": case "css": case "rs": case "py":
+      return React.createElement(Code, { className: cn(className, "text-yellow-500 shrink-0") });
+    case "pdf": case "doc": case "docx": case "txt": case "md":
+      return React.createElement(FileText, { className: cn(className, "text-slate-400 shrink-0") });
+    default:
+      return React.createElement(File, { className: cn(className, "text-muted-foreground shrink-0") });
   }
 }

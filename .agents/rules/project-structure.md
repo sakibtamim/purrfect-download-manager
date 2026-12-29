@@ -13,6 +13,9 @@ This repository is a Next.js (App Router) application with a Tauri backend under
 - `src/lib/`: Shared helpers and service wrappers (e.g. `aria2Client.ts`, `ytdlpClient.ts`).
 - `src/store/`: Zustand state stores.
 - `src-tauri/`: Tauri Rust backend, sidecar binaries, and Tauri config.
+- `extension/`: Manifest V3 companion browser extension (Chromium and Firefox).
+- `docs/`: Architecture and project handoff documentation.
+- `types/`: Global TypeScript ambient declarations.
 
 ## Config and Ops
 

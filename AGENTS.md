@@ -1,29 +1,27 @@
-# Motion Mechanics Agent Guide
+# Purrfect Download Manager Agent Guide
 
 This file defines baseline behavior for coding agents working in this repository.
 
 ## First Read
 
-Start with these rule files before making changes:
+Core rules (`always_on`) live under `.agents/rules/`:
 
 - `.agents/rules/guardrails.md`
 - `.agents/rules/coding-standards.md`
 - `.agents/rules/security-standards.md`
 - `.agents/rules/project-structure.md`
 - `.agents/rules/tech-stack.md`
+
+Task-specific rules (`manual`, load when relevant):
+
 - `.agents/rules/issue-execution.md`
-
-If the task is issue-creation related, also read:
-
 - `.agents/rules/issue-creation-standards.md`
-
-If the task is code-review-feedback related, also read:
-
 - `.agents/rules/pr-code-review-address-guidelines.md`
+- `.agents/rules/onboarding.md`
 
 ## Non-Negotiables
 
-- Never commit directly to `develop`.
+- Never commit directly to protected branches (`deploy` or `develop`).
 - Use focused, atomic commits.
 - Do not suppress build, lint, or test failures silently.
 - Do not edit lockfiles manually.
@@ -31,14 +29,15 @@ If the task is code-review-feedback related, also read:
 
 ## Repo Shape
 
-This is a single Next.js + Tauri application.
+This is a single Next.js + Tauri application with a companion browser extension.
 
 - `src/app`: App Router routes and layouts.
 - `src/components`: Shared UI and feature components.
 - `src/lib`: Shared helpers and service wrappers.
 - `src/store`: Zustand state stores.
 - `src-tauri`: Rust backend and Tauri configuration.
-- `scripts`: Local maintenance and GitHub automation scripts.
+- `extension`: Manifest V3 companion browser extension.
+- `scripts`: Local maintenance, packaging, and GitHub automation scripts.
 
 Respect existing feature boundaries and prefer the shared `src/` modules over duplication.
 
@@ -55,7 +54,7 @@ Respect existing feature boundaries and prefer the shared `src/` modules over du
 - Keep changes minimal and local to the task scope.
 - Surface assumptions and risks clearly.
 - When behavior changes, update docs in the same change.
-- The main validation commands are `pnpm lint`, `pnpm build`, `pnpm dev`, `pnpm dev:app`, `pnpm setup`, and `pnpm clean`.
+- Primary validation commands: `pnpm lint`, `pnpm typecheck`, `pnpm test`, `pnpm build`, `pnpm package:extension`, `cargo test --manifest-path src-tauri/Cargo.toml`, and `cargo clippy --manifest-path src-tauri/Cargo.toml`.
 
 <!-- Added by AGYIS-HARNESS -->
 

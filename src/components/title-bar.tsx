@@ -3,36 +3,60 @@
 import { useEffect, useState, useRef } from "react";
 import Image from "next/image";
 import { Minus, Plus, Copy, X } from "lucide-react";
+import { isTauri } from "@/lib/platform";
 
-export function TitleBar() {
+export interface TitleBarProps {
+  title?: string;
+  showLogo?: boolean;
+  compact?: boolean;
+}
+
+export function TitleBar({
+  title = "Purrfect Download Manager",
+  showLogo = true,
+  compact = false,
+}: TitleBarProps) {
   const [isMaximized, setIsMaximized] = useState(false);
   const isTogglingRef = useRef(false);
+  const toggleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
+    let isMounted = true;
     let unlisten: (() => void) | undefined;
 
     const setupWindow = async () => {
       try {
-        if (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
+        if (isTauri()) {
           const { getCurrentWindow } = await import("@tauri-apps/api/window");
           const appWindow = getCurrentWindow();
 
-          setIsMaximized(await appWindow.isMaximized());
+          const maximized = await appWindow.isMaximized();
+          if (isMounted) setIsMaximized(maximized);
 
-          unlisten = await appWindow.onResized(async () => {
-            setIsMaximized(await appWindow.isMaximized());
+          const unlistenFn = await appWindow.onResized(async () => {
+            const nextMaximized = await appWindow.isMaximized();
+            if (isMounted) setIsMaximized(nextMaximized);
           });
+          if (isMounted) {
+            unlisten = unlistenFn;
+          } else {
+            unlistenFn();
+          }
         }
       } catch (err) {
         console.warn("Tauri window APIs not available:", err);
       }
     };
 
-    setupWindow();
+    void setupWindow();
 
     return () => {
+      isMounted = false;
       if (unlisten) {
         unlisten();
+      }
+      if (toggleTimerRef.current) {
+        clearTimeout(toggleTimerRef.current);
       }
     };
   }, []);
@@ -57,8 +81,12 @@ export function TitleBar() {
     } catch (err) {
       console.warn("Toggle maximize error:", err);
     } finally {
-      setTimeout(() => {
+      if (toggleTimerRef.current) {
+        clearTimeout(toggleTimerRef.current);
+      }
+      toggleTimerRef.current = setTimeout(() => {
         isTogglingRef.current = false;
+        toggleTimerRef.current = null;
       }, 350);
     }
   };
@@ -75,26 +103,31 @@ export function TitleBar() {
   return (
     <header
       data-tauri-drag-region
-      className="h-9.5 shrink-0 flex items-center justify-between px-3 bg-sidebar/95 glass border-b border-border/70 select-none z-50 text-foreground transition-colors"
+      className={`${compact ? "h-8" : "h-9.5"} shrink-0 flex items-center justify-between px-3 bg-sidebar/95 glass border-b border-border/70 select-none z-50 text-foreground transition-colors`}
     >
-      {/* Left: PDM Stylized Brand Logo */}
-      <div className="flex items-center gap-2 shrink-0 pointer-events-none" data-tauri-drag-region>
-        <Image
-          src="/pdm_logo.png"
-          alt="PDM - Purrfect Download Manager"
-          width={130}
-          height={36}
-          priority
-          className="h-7 w-auto object-contain transition-all hover:brightness-110 drop-shadow-[0_1px_2px_rgba(0,0,0,0.5)]"
-        />
-      </div>
+      {/* Left: PDM Stylized Brand Logo (or spacer to keep compact window titles centered) */}
+      {showLogo ? (
+        <div className="flex items-center gap-2 shrink-0 pointer-events-none" data-tauri-drag-region>
+          <Image
+            src="/pdm_logo.png"
+            alt="PDM - Purrfect Download Manager"
+            width={130}
+            height={36}
+            priority
+            className="h-7 w-auto object-contain transition-all hover:brightness-110 drop-shadow-[0_1px_2px_rgba(0,0,0,0.5)]"
+          />
+        </div>
+      ) : (
+        <div className="w-[62px] shrink-0 pointer-events-none" aria-hidden="true" data-tauri-drag-region />
+      )}
 
       {/* Center: Window Title (Draggable region) */}
       <div
         className="flex-1 text-center text-xs font-medium tracking-wide text-muted-foreground/80 hover:text-foreground/90 transition-colors cursor-default truncate px-4"
         data-tauri-drag-region
+        title={title}
       >
-        Purrfect Download Manager
+        {title}
       </div>
 
       {/* Right: Modern Cyber-Jewels Window Controls */}

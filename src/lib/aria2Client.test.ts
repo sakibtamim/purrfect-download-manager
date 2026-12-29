@@ -318,12 +318,9 @@ describe('Aria2Client', () => {
     expect(tauriFetchMock.mock.calls[0][0]).toBe('http://127.0.0.1:6800/jsonrpc');
   });
 
-  it('falls back to window.fetch when tauriFetch encounters an error', async () => {
-    const tauriFetchMock = vi.fn().mockRejectedValue(new Error('url not allowed on the configured scope'));
-    const windowFetchMock = vi.fn().mockResolvedValue({
-      ok: true,
-      json: async () => ({ id: 'pdm-fallback', jsonrpc: '2.0', result: '1' }),
-    });
+  it('surfaces clean engine error and avoids window.fetch fallback when tauriFetch fails', async () => {
+    const tauriFetchMock = vi.fn().mockRejectedValueOnce(new Error('error sending request: Connection refused'));
+    const windowFetchMock = vi.fn();
 
     vi.doMock('@tauri-apps/plugin-http', () => ({
       fetch: tauriFetchMock,
@@ -335,14 +332,10 @@ describe('Aria2Client', () => {
     };
 
     client.setSecret('native-secret');
-    const result = await client.pause('gid-fallback');
-
-    expect(result).toBe('1');
-    expect(tauriFetchMock).toHaveBeenCalledTimes(1);
-    expect(windowFetchMock).toHaveBeenCalledTimes(1);
-    const body = JSON.parse(windowFetchMock.mock.calls[0][1].body);
-    expect(body.method).toBe('aria2.pause');
-    expect(body.params).toEqual(['token:native-secret', 'gid-fallback']);
+    await expect(client.pause('gid-down')).rejects.toThrow('Download engine is unavailable or restarting.');
+    tauriFetchMock.mockRejectedValueOnce(new Error('url not allowed on the configured scope'));
+    await expect(client.pause('gid-scope')).rejects.toThrow('url not allowed on the configured scope');
+    expect(windowFetchMock).not.toHaveBeenCalled();
   });
 
   it('calls aria2.changeUri with gid, fileIndex, delUris, and addUris', async () => {
@@ -373,13 +366,13 @@ describe('Aria2Client', () => {
     ]);
   });
 
-  it('passes connectTimeout without signal to tauriFetch, enforces timeout via Promise.race without window.fetch fallback, and clears standard fetch timeout on completion', async () => {
+  it('passes connectTimeout and signal to tauriFetch, enforces timeout via Promise.race without window.fetch fallback, and clears standard fetch timeout on completion', async () => {
     vi.useFakeTimers();
     try {
-      // 1. Tauri fetch: receives connectTimeout: 8000 and NO signal (avoids plugin:http|fetch_cancel rid rejections)
+      // 1. Tauri fetch: receives connectTimeout: 8000 and an AbortSignal
       const tauriFetchMock = vi.fn().mockResolvedValueOnce({
         ok: true,
-        json: async () => ({ id: 'pdm-1', jsonrpc: '2.0', result: [] }),
+        json: async () => ({ id: 'pdm-1', jsonrpc: '2.0', result: [{ gid: 't-1', status: 'active' }] }),
       });
       const windowFetchMock = vi.fn();
 
@@ -393,12 +386,14 @@ describe('Aria2Client', () => {
       };
 
       client.setSecret('native-secret');
-      await expect(client.tellActive()).resolves.toEqual([]);
+      const tauriActive = await client.tellActive();
+      expect(tauriActive.map((d) => `${d.gid}:${d.status}`)).toEqual(['t-1:active']);
 
       expect(tauriFetchMock).toHaveBeenCalledTimes(1);
       const tauriInit = tauriFetchMock.mock.calls[0][1] as RequestInit & { connectTimeout?: number };
       expect(tauriInit.connectTimeout).toBe(8000);
-      expect(tauriInit.signal).toBeUndefined();
+      expect(tauriInit.signal).toBeInstanceOf(AbortSignal);
+      expect(tauriInit.signal?.aborted).toBe(false);
       expect(windowFetchMock).not.toHaveBeenCalled();
 
       // 2. Simulated slow tauriFetch rejects with TimeoutError without falling back to window.fetch
@@ -411,7 +406,8 @@ describe('Aria2Client', () => {
       await vi.advanceTimersByTimeAsync(2500);
       await slowExpectation;
       expect(tauriFetchMock.mock.calls[1][1].connectTimeout).toBe(2500);
-      expect(tauriFetchMock.mock.calls[1][1].signal).toBeUndefined();
+      expect(tauriFetchMock.mock.calls[1][1].signal).toBeInstanceOf(AbortSignal);
+      expect(tauriFetchMock.mock.calls[1][1].signal?.aborted).toBe(true);
       expect(windowFetchMock).not.toHaveBeenCalled();
 
       // 3. Direct TimeoutError / AbortError thrown by tauriFetch does not fall back to window.fetch
@@ -437,12 +433,13 @@ describe('Aria2Client', () => {
         capturedSignal = init?.signal ?? undefined;
         return {
           ok: true,
-          json: async () => ({ id: 'pdm-std', jsonrpc: '2.0', result: [] }),
+          json: async () => ({ id: 'pdm-std', jsonrpc: '2.0', result: [{ gid: 'std-1', status: 'active' }] }),
         };
       });
       global.fetch = stdFetchMock;
 
-      await expect(nonTauriClient.tellActive()).resolves.toEqual([]);
+      const stdActive = await nonTauriClient.tellActive();
+      expect(stdActive.map((d) => `${d.gid}:${d.status}`)).toEqual(['std-1:active']);
       expect(capturedSignal).toBeInstanceOf(AbortSignal);
       expect(capturedSignal?.aborted).toBe(false);
 
@@ -610,9 +607,9 @@ describe('Aria2Client', () => {
   it('fetchStatusSnapshot uses system.multicall by default, falls back when unsupported, and respects instance spies', async () => {
     client.setSecret(null);
 
-    const fetchMock = vi.fn().mockResolvedValueOnce({
-      ok: true,
-      json: async () => ({
+    const requestMethods: string[] = [];
+    const responses: Array<Record<string, unknown>> = [
+      {
         id: 'pdm-1',
         jsonrpc: '2.0',
         result: [
@@ -621,13 +618,16 @@ describe('Aria2Client', () => {
           [[{ gid: 'stop-1', status: 'complete' }]],
           [{ downloadSpeed: '512', numActive: '1', numWaiting: '1', numStopped: '1' }],
         ],
-      }),
-    });
-    global.fetch = fetchMock;
+      },
+    ];
+    global.fetch = async (_url: string | URL | Request, init?: RequestInit) => {
+      requestMethods.push(JSON.parse(String(init?.body)).method);
+      const next = responses.shift();
+      return { ok: true, json: async () => next } as Response;
+    };
 
     const snapshot = await client.fetchStatusSnapshot(['gid', 'status'], 50, 25);
-    expect(fetchMock).toHaveBeenCalledTimes(1);
-    expect(JSON.parse(fetchMock.mock.calls[0][1].body).method).toBe('system.multicall');
+    expect(requestMethods).toEqual(['system.multicall']);
     expect(snapshot).toEqual({
       active: [{ gid: 'active-1', status: 'active' }],
       waiting: [{ gid: 'wait-1', status: 'waiting' }],
@@ -636,55 +636,56 @@ describe('Aria2Client', () => {
     });
 
     // Fallback when system.multicall is rejected as method not found
-    fetchMock.mockReset();
-    fetchMock
-      .mockResolvedValueOnce({
-        ok: true,
-        json: async () => ({
-          id: 'pdm-2',
-          jsonrpc: '2.0',
-          error: { code: -32601, message: 'Method system.multicall not found' },
-        }),
-      })
-      .mockResolvedValueOnce({
-        ok: true,
-        json: async () => ({ id: 'pdm-3', jsonrpc: '2.0', result: [{ gid: 'a2' }] }),
-      })
-      .mockResolvedValueOnce({
-        ok: true,
-        json: async () => ({ id: 'pdm-4', jsonrpc: '2.0', result: [] }),
-      })
-      .mockResolvedValueOnce({
-        ok: true,
-        json: async () => ({ id: 'pdm-5', jsonrpc: '2.0', result: [] }),
-      })
-      .mockResolvedValueOnce({
-        ok: true,
-        json: async () => ({
-          id: 'pdm-6',
-          jsonrpc: '2.0',
-          result: { downloadSpeed: '0', numActive: '1', numWaiting: '0', numStopped: '0' },
-        }),
-      });
+    requestMethods.length = 0;
+    responses.push(
+      { id: 'pdm-2', jsonrpc: '2.0', error: { code: -32601, message: 'Method system.multicall not found' } },
+      { id: 'pdm-3', jsonrpc: '2.0', result: [{ gid: 'a2' }] },
+      { id: 'pdm-4', jsonrpc: '2.0', result: [] },
+      { id: 'pdm-5', jsonrpc: '2.0', result: [] },
+      { id: 'pdm-6', jsonrpc: '2.0', result: { downloadSpeed: '0', numActive: '1', numWaiting: '0', numStopped: '0' } }
+    );
 
     const fallbackSnapshot = await client.fetchStatusSnapshot(['gid']);
-    expect(fallbackSnapshot.active).toEqual([{ gid: 'a2' }]);
-    expect(fetchMock).toHaveBeenCalledTimes(5);
+    expect(fallbackSnapshot.active.map((d) => d.gid)).toEqual(['a2']);
+    expect(requestMethods).toEqual([
+      'system.multicall',
+      'aria2.tellActive',
+      'aria2.tellWaiting',
+      'aria2.tellStopped',
+      'aria2.getGlobalStat',
+    ]);
 
-    // Instance spy compatibility: delegates to Promise.all of spied methods instead of multicall
-    const multicallSpy = vi.spyOn(client, 'multicall');
-    const tellActiveSpy = vi.spyOn(client, 'tellActive').mockResolvedValue([]);
-    const tellWaitingSpy = vi.spyOn(client, 'tellWaiting').mockResolvedValue([]);
-    const tellStoppedSpy = vi.spyOn(client, 'tellStopped').mockResolvedValue([]);
-    const getGlobalStatSpy = vi
-      .spyOn(client, 'getGlobalStat')
-      .mockResolvedValue({ downloadSpeed: '0', numActive: '0', numWaiting: '0', numStopped: '0' });
+    // Explicit DI toggle: delegates to Promise.all of individual methods instead of multicall
+    client.setUseMulticall(false);
+    const diCalls: Array<{ method: string; args: unknown[] }> = [];
+    vi.spyOn(client, 'multicall').mockImplementation(async () => {
+      diCalls.push({ method: 'multicall', args: [] });
+      return [];
+    });
+    vi.spyOn(client, 'tellActive').mockImplementation(async (keys) => {
+      diCalls.push({ method: 'tellActive', args: [keys] });
+      return [];
+    });
+    vi.spyOn(client, 'tellWaiting').mockImplementation(async (offset, num, keys) => {
+      diCalls.push({ method: 'tellWaiting', args: [offset, num, keys] });
+      return [];
+    });
+    vi.spyOn(client, 'tellStopped').mockImplementation(async (offset, num, keys) => {
+      diCalls.push({ method: 'tellStopped', args: [offset, num, keys] });
+      return [];
+    });
+    vi.spyOn(client, 'getGlobalStat').mockImplementation(async () => {
+      diCalls.push({ method: 'getGlobalStat', args: [] });
+      return { downloadSpeed: '0', numActive: '0', numWaiting: '0', numStopped: '0' };
+    });
 
     await client.fetchStatusSnapshot(['gid'], 10, 20);
-    expect(multicallSpy).not.toHaveBeenCalled();
-    expect(tellActiveSpy).toHaveBeenCalledWith(['gid']);
-    expect(tellWaitingSpy).toHaveBeenCalledWith(0, 10, ['gid']);
-    expect(tellStoppedSpy).toHaveBeenCalledWith(0, 20, ['gid']);
-    expect(getGlobalStatSpy).toHaveBeenCalled();
+    expect(diCalls).toEqual([
+      { method: 'tellActive', args: [['gid']] },
+      { method: 'tellWaiting', args: [0, 10, ['gid']] },
+      { method: 'tellStopped', args: [0, 20, ['gid']] },
+      { method: 'getGlobalStat', args: [] },
+    ]);
+    client.setUseMulticall(true);
   });
 });

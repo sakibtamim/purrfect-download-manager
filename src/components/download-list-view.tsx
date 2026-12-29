@@ -5,9 +5,8 @@ import { useAppStore } from "@/store";
 import { Aria2Download } from "@/lib/aria2Client";
 import { DownloadCard } from "@/components/download-card";
 import { DownloadTable } from "@/components/download-table";
-import { AddDownloadModal } from "@/components/add-download-modal";
 import { Button } from "@/components/ui/button";
-import { List, LayoutGrid, Search, X, Inbox, AlertCircle } from "lucide-react";
+import { List, LayoutGrid, Plus, Search, X, Inbox, AlertCircle } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { dedupeDownloadsByGid } from "@/lib/downloadUiHelpers";
 
@@ -33,18 +32,19 @@ export function DownloadListView({
   const isPlayfulMode = useAppStore((state) => state.isPlayfulMode);
   const engineStatus = useAppStore((state) => state.engineStatus);
   const engineError = useAppStore((state) => state.engineError);
+  const setAddDownloadOpen = useAppStore((state) => state.setAddDownloadOpen);
   const [searchQuery, setSearchQuery] = useState("");
 
   const filteredDownloads = useMemo(() => {
     const list = searchQuery.trim()
-      ? downloads.filter((d) => { // agyis: no-mutant
-          const filePath = d.files?.[0]?.path || ""; // agyis: no-mutant
-          const fileName = (filePath.includes("/") // agyis: no-mutant
-            ? filePath.split("/").pop() // agyis: no-mutant
-            : filePath.split("\\").pop()) || ""; // agyis: no-mutant
-          const uri = d.files?.[0]?.uris?.[0]?.uri || ""; // agyis: no-mutant
-          const query = searchQuery.toLowerCase(); // agyis: no-mutant
-          return fileName.toLowerCase().includes(query) || uri.toLowerCase().includes(query); // agyis: no-mutant
+      ? downloads.filter((d) => {
+          const filePath = d.files?.[0]?.path || "";
+          const fileName = (filePath.includes("/")
+            ? filePath.split("/").pop()
+            : filePath.split("\\").pop()) || "";
+          const uri = d.files?.[0]?.uris?.[0]?.uri || "";
+          const query = searchQuery.toLowerCase();
+          return fileName.toLowerCase().includes(query) || uri.toLowerCase().includes(query);
         })
       : downloads;
 
@@ -157,7 +157,10 @@ export function DownloadListView({
                 : "You haven't added any downloads to this view yet.")}
             </p>
           </div>
-          <AddDownloadModal />
+          <Button size="sm" className="gap-1.5 shadow-sm text-xs" onClick={() => setAddDownloadOpen(true)}>
+            <Plus className="h-3.5 w-3.5" />
+            New Download
+          </Button>
         </div>
       ) : filteredDownloads.length === 0 ? (
         /* Search Filter Empty */

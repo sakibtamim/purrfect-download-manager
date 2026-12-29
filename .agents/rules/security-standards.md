@@ -12,27 +12,26 @@ trigger: always_on
 
 ## 2. Platform-Specific Concerns
 
-- This project targets a desktop application with a Tauri backend; prioritize
-  the following concerns over cloud-specific rules unless Firebase is added to
-  the repo explicitly:
-  - Validate any filesystem access performed by Tauri sidecars; avoid broad
+- This project is a desktop application with a Tauri (Rust) backend:
+  - Validate any filesystem access performed by Tauri commands and sidecars; avoid broad
     directory writes and enforce strict path sanitization.
-  - Treat spawned sidecar binaries (ffmpeg, yt-dlp, etc.) as untrusted inputs
+  - Treat spawned sidecar binaries (`aria2c`, `yt-dlp`, `ffmpeg`) as untrusted inputs
     for command arguments—sanitize and validate all external inputs.
+  - Validate loopback extension bridge requests with pairing tokens and strict `Origin` checks.
+  - Reject private/loopback/link-local targets during outbound URL fetches via DNS-resolving SSRF checks.
 
 ## 3. Secrets and Environment
 
 - Never hardcode credentials, tokens, or secrets in source files.
-- Keep environment configuration in `.env.local` for local development and
-  document required variables in `.env.example` when relevant.
+- Keep local environment overrides in `.env.local` (never commit secrets).
 - For desktop builds, ensure secrets injected into build artifacts are handled
   per platform best practices (e.g., do not embed long-lived credentials in
   distributed binaries).
 
 ## 4. Release Checks
 
-- Run `pnpm lint` and `pnpm build` as part of release validation. Add
-  platform-specific validation (Tauri build/test) when preparing release
-  artifacts.
+- Run `pnpm lint`, `pnpm typecheck`, `pnpm test`, and `pnpm build` as part of release validation. Add
+  `cargo test --manifest-path src-tauri/Cargo.toml`, `cargo clippy --manifest-path src-tauri/Cargo.toml`,
+  and platform-specific Tauri builds when preparing release artifacts.
 - For security-relevant changes, include tests or validation steps that prove
   the behavior is enforced.

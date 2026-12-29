@@ -1,4 +1,6 @@
 // src/lib/aria2Client.ts
+import { hasTauriIpc, isTauri } from './platform';
+
 export interface Aria2Download {
   gid: string;
   status: "active" | "waiting" | "paused" | "error" | "complete" | "removed" | "muxing";
@@ -23,6 +25,32 @@ export interface Aria2Download {
   fileCorrupt?: boolean;
 }
 
+export interface Aria2ServerInfo {
+  uri: string;
+  currentUri: string;
+  downloadSpeed: string;
+}
+
+export interface Aria2FileServers {
+  index: string;
+  servers: Aria2ServerInfo[];
+}
+
+export function deriveResumeCapability(
+  dl: Aria2Download,
+  acceptRanges?: boolean | null
+): 'yes' | 'no' | 'unknown' {
+  const totalLength = Number(dl.totalLength) || 0;
+  const numPieces = Number(dl.numPieces) || 0;
+  if (acceptRanges === false || totalLength === 0) {
+    return 'no';
+  }
+  if (totalLength > 0 && (acceptRanges === true || numPieces > 1)) {
+    return 'yes';
+  }
+  return 'unknown';
+}
+
 export interface Aria2Config {
   port: number;
   secret: string;
@@ -37,11 +65,16 @@ export class Aria2Client {
   private configPromise: Promise<{ port: number; secret: string | null }> | null = null;
   private isConfigInitialized = false;
   private tauriFetchFn: typeof fetch | null = null;
+  private useMulticall = true;
 
   constructor() {
-    if (typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window) {
+    if (isTauri()) {
       this.getConfig().catch(() => {});
     }
+  }
+
+  setUseMulticall(enabled: boolean): void {
+    this.useMulticall = enabled;
   }
 
   getPort(): number {
@@ -67,7 +100,7 @@ export class Aria2Client {
     }
     if (!this.configPromise) {
       this.configPromise = (async () => {
-        if (typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window) {
+        if (isTauri()) {
           let invoke: typeof import('@tauri-apps/api/core').invoke;
           try {
             const core = await import('@tauri-apps/api/core');
@@ -150,14 +183,13 @@ export class Aria2Client {
 
   private async postRpc(payload: unknown, timeoutMs = 8000): Promise<unknown> {
     let fetchFn: typeof fetch = fetch;
-    if (typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window) {
+    if (isTauri()) {
       if (this.tauriFetchFn) {
         fetchFn = this.tauriFetchFn;
       } else {
         try {
           const { fetch: tauriFetch } = await import('@tauri-apps/plugin-http');
-          const hasTauriIpc = typeof (window as unknown as { __TAURI_INTERNALS__?: { invoke?: unknown } }).__TAURI_INTERNALS__?.invoke === 'function';
-          if (typeof tauriFetch === 'function' && (hasTauriIpc || process.env.NODE_ENV !== 'test')) {
+          if (typeof tauriFetch === 'function' && (hasTauriIpc() || process.env.NODE_ENV !== 'test')) {
             this.tauriFetchFn = tauriFetch;
             fetchFn = tauriFetch;
           }
@@ -183,6 +215,7 @@ export class Aria2Client {
     const tauriRequestOptions: RequestInit & { connectTimeout?: number } = {
       ...baseOptions,
       connectTimeout: timeoutMs,
+      ...(controller ? { signal: controller.signal } : {}),
     };
 
     const fetchRequestOptions: RequestInit = {
@@ -206,7 +239,11 @@ export class Aria2Client {
           ) {
             throw err;
           }
-          response = await fetch(this.rpcUrl, fetchRequestOptions);
+          const msg = err instanceof Error ? err.message : String(err);
+          if (/connection refused|error sending request|econnrefused|failed to connect|network error/i.test(msg)) {
+            throw new Error('Download engine is unavailable or restarting.');
+          }
+          throw err;
         }
       } else {
         response = await fetch(this.rpcUrl, fetchRequestOptions);
@@ -230,9 +267,12 @@ export class Aria2Client {
         );
       }
 
-      const data = await response.json();
+      const data = (await response.json()) as { error?: { message?: string }; result?: unknown } | null;
+      if (!data || typeof data !== 'object') {
+        throw new Error('Aria2 RPC returned invalid JSON response');
+      }
       if (data.error) {
-        throw new Error(data.error.message);
+        throw new Error(data.error.message || 'Aria2 RPC returned an unknown error');
       }
 
       return data.result;
@@ -322,14 +362,6 @@ export class Aria2Client {
     });
   }
 
-  private isMethodOverridden(
-    methodName: "tellActive" | "tellWaiting" | "tellStopped" | "getGlobalStat"
-  ): boolean {
-    const instanceFn = this[methodName] as unknown as { mock?: unknown };
-    const protoFn = Aria2Client.prototype[methodName] as unknown;
-    return instanceFn !== protoFn || typeof instanceFn?.mock === "object";
-  }
-
   async fetchStatusSnapshot(
     keys: string[],
     waitingNum = 100,
@@ -340,13 +372,7 @@ export class Aria2Client {
     stopped: Aria2Download[];
     stats: { downloadSpeed: string; numActive: string; numStopped: string; numWaiting: string };
   }> {
-    const hasOverriddenMethod =
-      this.isMethodOverridden("tellActive") ||
-      this.isMethodOverridden("tellWaiting") ||
-      this.isMethodOverridden("tellStopped") ||
-      this.isMethodOverridden("getGlobalStat");
-
-    if (hasOverriddenMethod) {
+    if (!this.useMulticall) {
       const [active, waiting, stopped, stats] = await Promise.all([
         this.tellActive(keys),
         this.tellWaiting(0, waitingNum, keys),
@@ -418,6 +444,18 @@ export class Aria2Client {
 
   async purgeDownloadResult(): Promise<string> {
     return this.call<string>("purgeDownloadResult");
+  }
+
+  async tellStatus(gid: string, keys?: string[]): Promise<Aria2Download> {
+    return this.call<Aria2Download>("tellStatus", keys ? [gid, keys] : [gid]);
+  }
+
+  async getServers(gid: string): Promise<Aria2FileServers[]> {
+    return this.call<Aria2FileServers[]>("getServers", [gid]);
+  }
+
+  async changeOption(gid: string, options: Record<string, string>): Promise<string> {
+    return this.call<string>("changeOption", [gid, options]);
   }
 
   async tellActive(keys?: string[]): Promise<Aria2Download[]> {

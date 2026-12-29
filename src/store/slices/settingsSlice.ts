@@ -1,31 +1,18 @@
-import { StateCreator } from 'zustand';
-import { Store, load } from '@tauri-apps/plugin-store';
+import type { StateCreator } from 'zustand';
 import { enable as enableAutostart, disable as disableAutostart, isEnabled as isAutostartEnabled } from '@tauri-apps/plugin-autostart';
 import { aria2Client } from '@/lib/aria2Client';
-import { SpeedUnit } from '@/lib/utils';
-import { DownloadState } from '../types';
+import { isTauri } from '@/lib/platform';
+import { getSettingsStore, _resetSettingsStoreForTesting } from '@/lib/settingsStore';
+import type { SpeedUnit } from '@/lib/utils';
+import type { DownloadState } from '../types';
 
-const mockStore = new Map<string, unknown>();
-let settingsStoreCache: Store | null = null;
+export { getSettingsStore, _resetSettingsStoreForTesting };
 
-export async function getSettingsStore(): Promise<Store> {
-  if (!settingsStoreCache) {
-    if (typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window) {
-      settingsStoreCache = await load('settings.json');
-    } else {
-      settingsStoreCache = {
-        get: async <T>(key: string) => (mockStore.get(key) ?? null) as T | null,
-        set: async (key: string, value: unknown) => { mockStore.set(key, value); },
-        save: async () => {}
-      } as unknown as Store;
-    }
-  }
-  return settingsStoreCache;
-}
+let initSettingsInFlight: Promise<void> | null = null;
 
-export function _resetSettingsStoreForTesting() {
-  settingsStoreCache = null;
-  mockStore.clear();
+function clampInt(value: number, min: number, max: number, fallback: number): number {
+  if (!Number.isFinite(value)) return fallback;
+  return Math.max(min, Math.min(max, Math.round(value)));
 }
 
 export interface SettingsSlice {
@@ -35,11 +22,12 @@ export interface SettingsSlice {
   dynamicConnections: boolean;
   speedUnit: SpeedUnit;
   autoStart: boolean;
-  safeBrowsingApiKey: string;
   closeToTray: boolean;
   minimizeToTray: boolean;
   startMinimized: boolean;
   showTaskbarProgress: boolean;
+  autoOpenProgressWindow: boolean;
+  showCompletionDialog: boolean;
 
   initSettings: () => Promise<void>;
   setDefaultDownloadDir: (dir: string) => Promise<void>;
@@ -48,129 +36,147 @@ export interface SettingsSlice {
   setDynamicConnections: (enabled: boolean) => Promise<void>;
   setSpeedUnit: (unit: SpeedUnit) => Promise<void>;
   setAutoStart: (enabled: boolean) => Promise<void>;
-  setSafeBrowsingApiKey: (key: string) => Promise<void>;
   setCloseToTray: (enabled: boolean) => Promise<void>;
   setMinimizeToTray: (enabled: boolean) => Promise<void>;
   setStartMinimized: (enabled: boolean) => Promise<void>;
   setShowTaskbarProgress: (enabled: boolean) => Promise<void>;
+  setAutoOpenProgressWindow: (enabled: boolean) => Promise<void>;
+  setShowCompletionDialog: (enabled: boolean) => Promise<void>;
 }
 
-export const createSettingsSlice: StateCreator<DownloadState, [], [], SettingsSlice> = (set) => ({
+export const createSettingsSlice: StateCreator<DownloadState, [], [], SettingsSlice> = (set, get) => ({
   defaultDownloadDir: '',
   maxConcurrentDownloads: 5,
   splitConnections: 32,
   dynamicConnections: true,
   speedUnit: 'MBps',
   autoStart: false,
-  safeBrowsingApiKey: '',
   closeToTray: true,
   minimizeToTray: false,
   startMinimized: false,
   showTaskbarProgress: true,
+  autoOpenProgressWindow: true,
+  showCompletionDialog: true,
 
   initSettings: async () => {
-    const store = await getSettingsStore();
-    const maxConcurrent = await store.get<number>('maxConcurrentDownloads') || 5;
-    const split = await store.get<number>('splitConnections') || 32;
-    const storedDynamic = await store.get<boolean>('dynamicConnections');
-    const dynamicConn = storedDynamic !== null && storedDynamic !== undefined ? storedDynamic : true;
-    const storedSpeedUnit = await store.get<SpeedUnit>('speedUnit');
-    const speedUnit: SpeedUnit = (storedSpeedUnit === 'Mbps' || storedSpeedUnit === 'MBps') ? storedSpeedUnit : 'MBps';
-    const dir = await store.get<string>('defaultDownloadDir') || '';
-    const apiKey = await store.get<string>('safeBrowsingApiKey') || '';
-
-    const storedCloseToTray = await store.get<boolean>('closeToTray');
-    const closeToTray = storedCloseToTray !== null && storedCloseToTray !== undefined ? storedCloseToTray : true;
-    const storedMinimizeToTray = await store.get<boolean>('minimizeToTray');
-    const minimizeToTray = storedMinimizeToTray !== null && storedMinimizeToTray !== undefined ? storedMinimizeToTray : false;
-    const storedStartMinimized = await store.get<boolean>('startMinimized');
-    const startMinimized = storedStartMinimized !== null && storedStartMinimized !== undefined ? storedStartMinimized : false;
-    const storedShowTaskbarProgress = await store.get<boolean>('showTaskbarProgress');
-    const showTaskbarProgress = storedShowTaskbarProgress !== null && storedShowTaskbarProgress !== undefined ? storedShowTaskbarProgress : true;
-
-    let autoStartEnabled = false;
-    try {
-      autoStartEnabled = await isAutostartEnabled();
-    } catch (err) {
-      console.warn('Failed to check autostart status:', err);
+    if (initSettingsInFlight) {
+      return initSettingsInFlight;
     }
 
-    set({
-      maxConcurrentDownloads: maxConcurrent,
-      splitConnections: split,
-      dynamicConnections: dynamicConn,
-      speedUnit: speedUnit,
-      defaultDownloadDir: dir,
-      autoStart: autoStartEnabled,
-      safeBrowsingApiKey: apiKey,
-      closeToTray,
-      minimizeToTray,
-      startMinimized,
-      showTaskbarProgress,
+    initSettingsInFlight = (async () => {
+      const store = await getSettingsStore();
+      const rawMaxConcurrent = await store.get<number>('maxConcurrentDownloads');
+      const maxConcurrent = clampInt(typeof rawMaxConcurrent === 'number' ? rawMaxConcurrent : 5, 1, 16, 5);
+      const rawSplit = await store.get<number>('splitConnections');
+      const split = clampInt(typeof rawSplit === 'number' ? rawSplit : 32, 1, 32, 32);
+      const storedDynamic = await store.get<boolean>('dynamicConnections');
+      const dynamicConn = storedDynamic !== null && storedDynamic !== undefined ? storedDynamic : true;
+      const storedSpeedUnit = await store.get<SpeedUnit>('speedUnit');
+      const speedUnit: SpeedUnit = (storedSpeedUnit === 'Mbps' || storedSpeedUnit === 'MBps') ? storedSpeedUnit : 'MBps';
+      const dir = (await store.get<string>('defaultDownloadDir')) || '';
+
+      const storedCloseToTray = await store.get<boolean>('closeToTray');
+      const closeToTray = storedCloseToTray !== null && storedCloseToTray !== undefined ? storedCloseToTray : true;
+      const storedMinimizeToTray = await store.get<boolean>('minimizeToTray');
+      const minimizeToTray = storedMinimizeToTray !== null && storedMinimizeToTray !== undefined ? storedMinimizeToTray : false;
+      const storedStartMinimized = await store.get<boolean>('startMinimized');
+      const startMinimized = storedStartMinimized !== null && storedStartMinimized !== undefined ? storedStartMinimized : false;
+      const storedShowTaskbarProgress = await store.get<boolean>('showTaskbarProgress');
+      const showTaskbarProgress = storedShowTaskbarProgress !== null && storedShowTaskbarProgress !== undefined ? storedShowTaskbarProgress : true;
+      const storedAutoOpenProgress = await store.get<boolean>('autoOpenProgressWindow');
+      const autoOpenProgressWindow =
+        storedAutoOpenProgress !== null && storedAutoOpenProgress !== undefined ? storedAutoOpenProgress : true;
+      const storedShowCompletionDialog = await store.get<boolean>('showCompletionDialog');
+      const showCompletionDialog =
+        storedShowCompletionDialog !== null && storedShowCompletionDialog !== undefined ? storedShowCompletionDialog : true;
+
+      let autoStartEnabled = false;
+      try {
+        autoStartEnabled = await isAutostartEnabled();
+      } catch (err) {
+        console.warn('Failed to check autostart status:', err);
+      }
+
+      set({
+        maxConcurrentDownloads: maxConcurrent,
+        splitConnections: split,
+        dynamicConnections: dynamicConn,
+        speedUnit,
+        defaultDownloadDir: dir,
+        autoStart: autoStartEnabled,
+        closeToTray,
+        minimizeToTray,
+        startMinimized,
+        showTaskbarProgress,
+        autoOpenProgressWindow,
+        showCompletionDialog,
+      });
+
+      if (isTauri()) {
+        import('@tauri-apps/api/core').then(({ invoke }) => {
+          invoke('sync_tray_autostart', { enabled: autoStartEnabled }).catch(console.warn);
+        }).catch(console.warn);
+      }
+
+      try {
+        const options: Record<string, string> = {
+          'max-concurrent-downloads': maxConcurrent.toString(),
+          'split': split.toString(),
+          'max-connection-per-server': Math.min(split, 16).toString(),
+          'min-split-size': '1M',
+        };
+        if (dir && dir.trim()) {
+          options['dir'] = dir;
+        }
+        await aria2Client.changeGlobalOption(options);
+      } catch (err) {
+        console.warn('Failed to apply initial aria2 settings:', err);
+      }
+    })().finally(() => {
+      initSettingsInFlight = null;
     });
 
-    if (typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window) {
-      import('@tauri-apps/api/core').then(({ invoke }) => {
-        invoke('sync_tray_autostart', { enabled: autoStartEnabled }).catch(console.warn);
-      });
-    }
-
-    try {
-      const options: Record<string, string> = {
-        'max-concurrent-downloads': maxConcurrent.toString(),
-        'split': split.toString(),
-        'max-connection-per-server': Math.min(split, 16).toString(),
-        'min-split-size': '1M'
-      };
-      if (dir && dir.trim()) {
-        options['dir'] = dir;
-      }
-      await aria2Client.changeGlobalOption(options);
-    } catch (err) {
-      console.warn('Failed to apply initial aria2 settings:', err);
-    }
+    return initSettingsInFlight;
   },
 
   setDefaultDownloadDir: async (dir: string) => {
+    if (dir && dir.trim()) {
+      await aria2Client.changeGlobalOption({ dir });
+    }
     const store = await getSettingsStore();
     await store.set('defaultDownloadDir', dir);
     await store.save();
     set({ defaultDownloadDir: dir });
-    if (dir && dir.trim()) {
-      try {
-        await aria2Client.changeGlobalOption({ dir });
-      } catch (err) {
-        console.warn('Failed to update aria2 default download dir:', err);
-      }
-    }
   },
 
   setMaxConcurrentDownloads: async (max: number) => {
+    const clamped = clampInt(max, 1, 16, get().maxConcurrentDownloads || 5);
+    const prev = get().maxConcurrentDownloads;
+    await aria2Client.changeGlobalOption({ 'max-concurrent-downloads': clamped.toString() }).catch((err) => {
+      set({ maxConcurrentDownloads: prev });
+      throw err;
+    });
     const store = await getSettingsStore();
-    await store.set('maxConcurrentDownloads', max);
+    await store.set('maxConcurrentDownloads', clamped);
     await store.save();
-    set({ maxConcurrentDownloads: max });
-    try {
-      await aria2Client.changeGlobalOption({ 'max-concurrent-downloads': max.toString() });
-    } catch (err) {
-      console.warn('Failed to update aria2 max-concurrent-downloads:', err);
-    }
+    set({ maxConcurrentDownloads: clamped });
   },
 
   setSplitConnections: async (split: number) => {
+    const clamped = clampInt(split, 1, 32, get().splitConnections || 32);
+    const prev = get().splitConnections;
+    await aria2Client.changeGlobalOption({
+      'split': clamped.toString(),
+      'max-connection-per-server': Math.min(clamped, 16).toString(),
+      'min-split-size': '1M',
+    }).catch((err) => {
+      set({ splitConnections: prev });
+      throw err;
+    });
     const store = await getSettingsStore();
-    await store.set('splitConnections', split);
+    await store.set('splitConnections', clamped);
     await store.save();
-    set({ splitConnections: split });
-    try {
-      await aria2Client.changeGlobalOption({
-        'split': split.toString(),
-        'max-connection-per-server': Math.min(split, 16).toString(),
-        'min-split-size': '1M'
-      });
-    } catch (err) {
-      console.warn('Failed to update aria2 split connections:', err);
-    }
+    set({ splitConnections: clamped });
   },
 
   setDynamicConnections: async (enabled: boolean) => {
@@ -195,20 +201,13 @@ export const createSettingsSlice: StateCreator<DownloadState, [], [], SettingsSl
         await disableAutostart();
       }
       set({ autoStart: enabled });
-      if (typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window) {
+      if (isTauri()) {
         const { invoke } = await import('@tauri-apps/api/core');
         invoke('sync_tray_autostart', { enabled }).catch(console.warn);
       }
     } catch (e) {
       console.error('Failed to toggle autostart', e);
     }
-  },
-
-  setSafeBrowsingApiKey: async (key: string) => {
-    const store = await getSettingsStore();
-    await store.set('safeBrowsingApiKey', key);
-    await store.save();
-    set({ safeBrowsingApiKey: key });
   },
 
   setCloseToTray: async (enabled: boolean) => {
@@ -237,5 +236,19 @@ export const createSettingsSlice: StateCreator<DownloadState, [], [], SettingsSl
     await store.set('showTaskbarProgress', enabled);
     await store.save();
     set({ showTaskbarProgress: enabled });
+  },
+
+  setAutoOpenProgressWindow: async (enabled: boolean) => {
+    const store = await getSettingsStore();
+    await store.set('autoOpenProgressWindow', enabled);
+    await store.save();
+    set({ autoOpenProgressWindow: enabled });
+  },
+
+  setShowCompletionDialog: async (enabled: boolean) => {
+    const store = await getSettingsStore();
+    await store.set('showCompletionDialog', enabled);
+    await store.save();
+    set({ showCompletionDialog: enabled });
   },
 });

@@ -37,13 +37,17 @@ export function formatSpeed(bytesPerSec: number | string, unit: SpeedUnit = 'MBp
 export type FileCategory = "all" | "software" | "media" | "documents" | "archives" | "other";
 
 export function getFileCategory(fileName: string): FileCategory {
-  const ext = fileName.split('.').pop()?.toLowerCase() || '';
-  
+  if (!fileName || typeof fileName !== 'string') return 'other';
+  const base = fileName.split(/[/\\]/).pop() || '';
+  const dotIdx = base.lastIndexOf('.');
+  if (dotIdx <= 0 || dotIdx === base.length - 1) return 'other';
+  const ext = base.slice(dotIdx + 1).toLowerCase();
+
   if (['exe', 'msi', 'dmg', 'pkg', 'deb', 'rpm', 'apk', 'app'].includes(ext)) return 'software';
   if (['mp4', 'mkv', 'avi', 'mov', 'mp3', 'wav', 'flac', 'jpg', 'jpeg', 'png', 'gif', 'webp'].includes(ext)) return 'media';
   if (['pdf', 'doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx', 'txt', 'md', 'csv'].includes(ext)) return 'documents';
   if (['zip', 'rar', '7z', 'tar', 'gz', 'bz2', 'iso'].includes(ext)) return 'archives';
-  
+
   return 'other';
 }
 
@@ -70,11 +74,24 @@ export function validateChecksum(c: DetectedChecksum): boolean {
 
 export function formatChecksum(c: DetectedChecksum | string | undefined): string | undefined {
   if (!c) return undefined;
-  
+
   if (typeof c === 'string') {
-    // Fallback for legacy raw strings
-    if (c.includes('=')) return c;
-    const cleanHash = c.replace(/[\s:-]/g, '').toLowerCase();
+    const trimmed = c.trim();
+    if (!trimmed) return undefined;
+    // Fallback for legacy raw strings: strictly validate hex + known algorithm/digest length
+    if (trimmed.includes('=')) {
+      const eqIdx = trimmed.indexOf('=');
+      const rawAlgo = trimmed.slice(0, eqIdx).trim().toLowerCase().replace('-', '');
+      const rawDigest = trimmed.slice(eqIdx + 1).replace(/[\s:-]/g, '').toLowerCase();
+      if (!(rawAlgo in EXPECTED_LENGTHS)) return undefined;
+      const algo = rawAlgo as ChecksumAlgorithm;
+      if (!validateChecksum({ algorithm: algo, digest: rawDigest, source: 'manual' })) {
+        return undefined;
+      }
+      return `${algo.replace('sha', 'sha-')}=${rawDigest}`;
+    }
+    const cleanHash = trimmed.replace(/[\s:-]/g, '').toLowerCase();
+    if (!/^[a-f0-9]+$/.test(cleanHash)) return undefined;
     switch (cleanHash.length) {
       case 32: return `md5=${cleanHash}`;
       case 40: return `sha-1=${cleanHash}`;
@@ -82,13 +99,13 @@ export function formatChecksum(c: DetectedChecksum | string | undefined): string
       case 64: return `sha-256=${cleanHash}`;
       case 96: return `sha-384=${cleanHash}`;
       case 128: return `sha-512=${cleanHash}`;
-      default: return `sha-256=${cleanHash}`;
+      default: return undefined;
     }
   }
 
   // New structured format
   if (!validateChecksum(c)) return undefined;
-  
+
   // aria2c expects "sha-256" not "sha256"
   const algoFormat = c.algorithm.replace("sha", "sha-");
   return `${algoFormat}=${c.digest.toLowerCase()}`;
@@ -201,15 +218,18 @@ const BLOCKED_REQUEST_HEADERS = new Set([
 ]);
 
 /**
- * Checks whether rawUrl parses as an http: or https: URL with a non-empty hostname.
+ * Checks whether rawUrl parses as an http: or https: URL with a non-empty hostname and no control chars.
  */
 export function isSafeHttpUrl(rawUrl: string): boolean {
   if (typeof rawUrl !== 'string') return false;
   const trimmed = rawUrl.trim();
-  if (!trimmed) return false;
+  if (!trimmed || /[\x00-\x1f\x7f]/.test(trimmed)) return false;
   try {
     const parsed = new URL(trimmed);
-    return (parsed.protocol === 'http:' || parsed.protocol === 'https:') && Boolean(parsed.hostname);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+    if (!parsed.hostname) return false;
+    if (parsed.username || parsed.password) return false;
+    return true;
   } catch {
     return false;
   }
@@ -341,6 +361,57 @@ export function isYouTubePageUrl(rawUrl: string): boolean {
     const parsed = new URL(rawUrl.trim());
     const host = parsed.hostname.replace(/\.$/, '').toLowerCase();
     return host === 'youtu.be' || host === 'youtube.com' || host.endsWith('.youtube.com');
+  } catch {
+    return false;
+  }
+}
+
+const MEDIA_HOST_SUFFIXES = [
+  'youtube.com',
+  'youtu.be',
+  'youtube-nocookie.com',
+  'twitter.com',
+  'x.com',
+  'tiktok.com',
+  'vimeo.com',
+  'twitch.tv',
+  'instagram.com',
+  'reddit.com',
+  'redd.it',
+  'dailymotion.com',
+  'soundcloud.com',
+  'bilibili.com',
+  'facebook.com',
+  'fb.watch',
+];
+
+/**
+ * Returns true when rawUrl is an HTTP(S) URL targeting a known media-hosting site
+ * suitable for yt-dlp extraction.
+ */
+export function isMediaPageUrl(rawUrl: string): boolean {
+  if (!isSafeHttpUrl(rawUrl)) return false;
+  try {
+    const parsed = new URL(rawUrl.trim());
+    const host = parsed.hostname.replace(/\.$/, '').toLowerCase();
+    return MEDIA_HOST_SUFFIXES.some((suffix) => host === suffix || host.endsWith(`.${suffix}`));
+  } catch {
+    return false;
+  }
+}
+
+const DIRECT_MEDIA_EXT_RE =
+  /\.(?:mp4|mkv|webm|mov|avi|flv|wmv|m4v|mp3|m4a|aac|ogg|opus|flac|wav|m3u8|mpd|ts|m4s)$/i;
+
+/**
+ * Returns true when rawUrl is an HTTP(S) URL whose pathname ends with a direct
+ * downloadable video, audio, or streaming manifest extension.
+ */
+export function isDirectMediaUrl(rawUrl: string): boolean {
+  if (!isSafeHttpUrl(rawUrl)) return false;
+  try {
+    const parsed = new URL(rawUrl.trim());
+    return DIRECT_MEDIA_EXT_RE.test(parsed.pathname);
   } catch {
     return false;
   }

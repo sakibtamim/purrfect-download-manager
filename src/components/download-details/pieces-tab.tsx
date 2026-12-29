@@ -1,7 +1,9 @@
 "use client";
 
+import { useMemo } from "react";
 import type { Aria2Download } from "@/lib/aria2Client";
 import { formatBytes } from "@/lib/downloadUiHelpers";
+import { decodeBitfield } from "@/components/progress/progressHelpers";
 
 export interface PiecesTabProps {
   download: Aria2Download;
@@ -14,29 +16,22 @@ export function PiecesTab({ download }: PiecesTabProps) {
   const numPieces = parseInt(download.numPieces || "0", 10) || 0;
   const pieceLength = parseInt(download.pieceLength || "0", 10) || 0;
 
-  const pieces: boolean[] = [];
-  if (bitfieldStr) {
-    for (let i = 0; i < bitfieldStr.length; i++) {
-      const val = parseInt(bitfieldStr[i], 16);
-      pieces.push((val & 8) !== 0);
-      pieces.push((val & 4) !== 0);
-      pieces.push((val & 2) !== 0);
-      pieces.push((val & 1) !== 0);
-    }
-  }
-  const actualPieces = pieces.slice(0, numPieces);
-  const completedPieces = actualPieces.filter(Boolean).length;
+  const { completedPieces, displayPieces } = useMemo(() => {
+    const actualPieces = decodeBitfield(bitfieldStr, numPieces);
+    const completed = actualPieces.filter(Boolean).length;
 
-  let displayPieces = actualPieces;
-  if (numPieces > MAX_RENDERED_PIECES) {
-    const chunkSize = Math.ceil(numPieces / MAX_RENDERED_PIECES);
-    displayPieces = [];
-    for (let i = 0; i < numPieces; i += chunkSize) {
-      const chunk = actualPieces.slice(i, i + chunkSize);
-      const downloadedCount = chunk.filter(Boolean).length;
-      displayPieces.push(downloadedCount > chunk.length / 2);
+    let rendered = actualPieces;
+    if (numPieces > MAX_RENDERED_PIECES) {
+      const chunkSize = Math.ceil(numPieces / MAX_RENDERED_PIECES);
+      rendered = [];
+      for (let i = 0; i < numPieces; i += chunkSize) {
+        const chunk = actualPieces.slice(i, i + chunkSize);
+        const downloadedCount = chunk.filter(Boolean).length;
+        rendered.push(downloadedCount > chunk.length / 2);
+      }
     }
-  }
+    return { completedPieces: completed, displayPieces: rendered };
+  }, [bitfieldStr, numPieces]);
 
   return (
     <div className="space-y-3">

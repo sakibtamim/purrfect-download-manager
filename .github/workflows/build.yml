@@ -8,12 +8,92 @@ on:
       - 'v*'
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  build-linux:
+  verify:
+    name: Verify Before Build
     runs-on: ubuntu-latest
     steps:
+      # TODO(pin-sha): pin actions/checkout@v4 to full 40-char commit SHA
+      - uses: actions/checkout@v4
+
+      - name: Verify Tag Matches Package Version
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          APP_VERSION=$(node -p "require('./package.json').version")
+          EXPECTED_TAG="v${APP_VERSION}"
+          if [ "${GITHUB_REF_NAME}" != "${EXPECTED_TAG}" ]; then
+            echo "Tag ${GITHUB_REF_NAME} does not match package.json version ${EXPECTED_TAG}" >&2
+            exit 1
+          fi
+
+      - name: Install Linux Build Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf fakeroot libarchive-tools
+
+      - name: Setup Node
+        # TODO(pin-sha): pin actions/setup-node@v4 to full 40-char commit SHA
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install pnpm
+        # TODO(pin-sha): pin pnpm/action-setup@v4 to full 40-char commit SHA
+        uses: pnpm/action-setup@v4
+
+      - name: Get pnpm store directory
+        id: pnpm-cache
+        shell: bash
+        run: |
+          echo "STORE_PATH=$(pnpm store path --silent)" >> $GITHUB_OUTPUT
+
+      # TODO(pin-sha): pin actions/cache@v4 to full 40-char commit SHA
+      - uses: actions/cache@v4
+        name: Setup pnpm cache
+        with:
+          path: ${{ steps.pnpm-cache.outputs.STORE_PATH }}
+          key: ${{ runner.os }}-pnpm-store-${{ hashFiles('**/pnpm-lock.yaml') }}
+          restore-keys: |
+            ${{ runner.os }}-pnpm-store-
+
+      - name: Install App Dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Lint
+        run: pnpm lint
+
+      - name: Typecheck
+        run: pnpm typecheck
+
+      - name: Vitest Unit Tests
+        run: pnpm test
+
+      - name: Setup Rust stable
+        # TODO(pin-sha): pin dtolnay/rust-toolchain@stable to full 40-char commit SHA
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        # TODO(pin-sha): pin Swatinem/rust-cache@v2 to full 40-char commit SHA
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "./src-tauri -> target"
+
+      - name: Test Tauri Rust Backend
+        run: |
+          mkdir -p src-tauri/bin
+          for bin in pdm-aria2c pdm-yt-dlp pdm-ffmpeg; do
+            touch "src-tauri/bin/${bin}-x86_64-unknown-linux-gnu"
+            chmod +x "src-tauri/bin/${bin}-x86_64-unknown-linux-gnu"
+          done
+          cargo test --manifest-path src-tauri/Cargo.toml
+
+  build-linux:
+    needs: verify
+    runs-on: ubuntu-latest
+    steps:
+      # TODO(pin-sha): pin actions/checkout@v4 to full 40-char commit SHA
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
@@ -24,11 +104,13 @@ jobs:
           sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf fakeroot libarchive-tools
 
       - name: setup node
+        # TODO(pin-sha): pin actions/setup-node@v4 to full 40-char commit SHA
         uses: actions/setup-node@v4
         with:
           node-version: 22
 
       - name: install pnpm
+        # TODO(pin-sha): pin pnpm/action-setup@v4 to full 40-char commit SHA
         uses: pnpm/action-setup@v4
 
       - name: Get pnpm store directory
@@ -37,6 +119,7 @@ jobs:
         run: |
           echo "STORE_PATH=$(pnpm store path --silent)" >> $GITHUB_OUTPUT
 
+      # TODO(pin-sha): pin actions/cache@v4 to full 40-char commit SHA
       - uses: actions/cache@v4
         name: Setup pnpm cache
         with:
@@ -46,9 +129,11 @@ jobs:
             ${{ runner.os }}-pnpm-store-
 
       - name: install Rust stable
+        # TODO(pin-sha): pin dtolnay/rust-toolchain@stable to full 40-char commit SHA
         uses: dtolnay/rust-toolchain@stable
 
       - name: Rust cache
+        # TODO(pin-sha): pin Swatinem/rust-cache@v2 to full 40-char commit SHA
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: "./src-tauri -> target"
@@ -57,33 +142,49 @@ jobs:
         run: pnpm install --frozen-lockfile
 
       - name: setup sidecars
+        # Fails closed unless verified SHA-256 digests are configured in scripts/setup-sidecars.js
+        # or supplied via PDM_SHA256_* env vars.
         run: pnpm run setup
 
       - name: build tauri app
+        # TODO(pin-sha): pin tauri-apps/tauri-action@v0 to full 40-char commit SHA
         uses: tauri-apps/tauri-action@v0
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           args: "--bundles appimage,deb"
 
       - name: build arch package (pacman)
         run: |
+          set -euo pipefail
           sudo apt-get install -y ruby ruby-dev rubygems build-essential libarchive-tools
+          # TODO(pin-version): verify and pin fpm gem version (e.g. -v <version>)
           sudo gem install --no-document fpm
           APP_VERSION=$(node -p "require('./package.json').version")
-          cd src-tauri/target/release/bundle/deb
-          cp *.deb /tmp/app.deb
-          dpkg-deb -R /tmp/app.deb /tmp/app_extracted
-          rm -rf /tmp/app_extracted/DEBIAN /tmp/app.deb
-          fpm -s dir -t pacman -n purrfect-download-manager -v "${APP_VERSION}" -a x86_64 -d "webkit2gtk-4.1" -d "gtk3" -d "libayatana-appindicator" --description "Purrfect Download Manager" -m "Purrfect Software Limited" -C /tmp/app_extracted .
-          rm -rf /tmp/app_extracted
-          mkdir -p ../pacman
-          mv *.pkg.tar.* ../pacman/
+          WORK_DIR=$(mktemp -d)
+          trap 'rm -rf "${WORK_DIR}"' EXIT
+          shopt -s nullglob
+          DEB_FILES=(src-tauri/target/release/bundle/deb/*.deb)
+          if [ "${#DEB_FILES[@]}" -ne 1 ]; then
+            echo "Expected exactly one .deb package, found ${#DEB_FILES[@]}" >&2
+            exit 1
+          fi
+          cp "${DEB_FILES[0]}" "${WORK_DIR}/app.deb"
+          dpkg-deb -R "${WORK_DIR}/app.deb" "${WORK_DIR}/extracted"
+          rm -rf "${WORK_DIR}/extracted/DEBIAN" "${WORK_DIR}/app.deb"
+          mkdir -p src-tauri/target/release/bundle/pacman
+          (
+            cd src-tauri/target/release/bundle/pacman
+            fpm -s dir -t pacman -n purrfect-download-manager -v "${APP_VERSION}" -a x86_64 \
+              -d "webkit2gtk-4.1" -d "gtk3" -d "libayatana-appindicator" \
+              --description "Purrfect Download Manager" \
+              -m "Purrfect Software Limited" \
+              -C "${WORK_DIR}/extracted" .
+          )
 
       - name: package browser extensions
         run: pnpm run package:extension
 
       - name: Upload artifacts
+        # TODO(pin-sha): pin actions/upload-artifact@v4 to full 40-char commit SHA
         uses: actions/upload-artifact@v4
         with:
           name: tauri-build-linux
@@ -91,10 +192,29 @@ jobs:
             src-tauri/target/release/bundle/**
             dist/*.zip
 
+  publish:
+    needs: build-linux
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      # TODO(pin-sha): pin actions/checkout@v4 to full 40-char commit SHA
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Download build artifacts
+        # TODO(pin-sha): pin actions/download-artifact@v4 to full 40-char commit SHA
+        uses: actions/download-artifact@v4
+        with:
+          name: tauri-build-linux
+          path: .
+
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          set -euo pipefail
           shopt -s nullglob
           APP_VERSION=$(node -p "require('./package.json').version")
           if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
@@ -103,7 +223,8 @@ jobs:
             RELEASE_TAG="v${APP_VERSION}"
           else
             ESCAPED_VERSION="${APP_VERSION//./\\.}"
-            LAST_RC=$(git tag -l "v${APP_VERSION}-rc*" | sed -nE "s/^v${ESCAPED_VERSION}-rc([0-9]+)$/\1/p" | sort -n | tail -n 1 || true)
+            RC_TAGS=$(git tag -l "v${APP_VERSION}-rc*")
+            LAST_RC=$(printf '%s\n' "${RC_TAGS}" | sed -nE "s/^v${ESCAPED_VERSION}-rc([0-9]+)$/\1/p" | sort -n | tail -n 1)
             NEXT_RC=$(( ${LAST_RC:-0} + 1 ))
             RELEASE_TAG="v${APP_VERSION}-rc${NEXT_RC}"
           fi
@@ -114,19 +235,30 @@ jobs:
             PRERELEASE_FLAG=""
           fi
 
+          APPIMAGE_ASSETS=(src-tauri/target/release/bundle/appimage/*.AppImage)
+          DEB_ASSETS=(src-tauri/target/release/bundle/deb/*.deb)
+          PACMAN_ASSETS=(src-tauri/target/release/bundle/pacman/*.pkg.tar.*)
+          CHROME_EXT_ASSETS=(dist/pdm-extension-chrome-v*.zip)
+          FIREFOX_EXT_ASSETS=(dist/pdm-extension-firefox-v*.zip)
+
+          for group_name in APPIMAGE_ASSETS DEB_ASSETS PACMAN_ASSETS CHROME_EXT_ASSETS FIREFOX_EXT_ASSETS; do
+            declare -n group_ref="${group_name}"
+            if [ "${#group_ref[@]}" -eq 0 ]; then
+              echo "Missing expected release asset group: ${group_name}" >&2
+              exit 1
+            fi
+          done
+
           ASSETS=(
-            src-tauri/target/release/bundle/appimage/*.AppImage
-            src-tauri/target/release/bundle/deb/*.deb
-            src-tauri/target/release/bundle/pacman/*.pkg.tar.*
-            dist/pdm-extension-*-v*.zip
+            "${APPIMAGE_ASSETS[@]}"
+            "${DEB_ASSETS[@]}"
+            "${PACMAN_ASSETS[@]}"
+            "${CHROME_EXT_ASSETS[@]}"
+            "${FIREFOX_EXT_ASSETS[@]}"
           )
 
-          if [ ${#ASSETS[@]} -eq 0 ]; then
-            echo "No release assets found" >&2
-            exit 1
-          fi
-
-          NOTES_FILE="/tmp/release-notes-${RELEASE_TAG}.md"
+          NOTES_FILE=$(mktemp)
+          trap 'rm -f "${NOTES_FILE}"' EXIT
           node scripts/generate-release-notes.js \
             --tag "${RELEASE_TAG}" \
             --target "${GITHUB_SHA}" \

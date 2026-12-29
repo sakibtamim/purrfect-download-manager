@@ -1,6 +1,32 @@
 const fs = require("node:fs");
 const path = require("node:path");
-const { execSync } = require("node:child_process");
+const { execFileSync } = require("node:child_process");
+
+const GH_TIMEOUT_MS = 30_000;
+
+function sanitizeMarkdownCell(text) {
+  return String(text ?? "")
+    .replace(/[\r\n]+/g, " ")
+    .replace(/\\/g, "\\\\")
+    .replace(/\|/g, "\\|")
+    .replace(/\[/g, "\\[")
+    .replace(/\]/g, "\\]")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .trim();
+}
+
+function sanitizeMarkdownUrl(rawUrl) {
+  try {
+    const parsed = new URL(String(rawUrl ?? ""));
+    if (parsed.protocol === "https:" || parsed.protocol === "http:") {
+      return parsed.toString().replace(/\)/g, "%29").replace(/\(/g, "%28");
+    }
+  } catch {
+    // Fall through to safe empty URL
+  }
+  return "#";
+}
 
 // Configuration
 const REPORT_BASE_DIR = path.join(__dirname, "../docs/reports");
@@ -19,7 +45,7 @@ if (!fs.existsSync(REPORT_DIR)) {
 console.log("🔍 Checking requirements...");
 
 try {
-  execSync("gh --version", { stdio: "ignore" });
+  execFileSync("gh", ["--version"], { stdio: "ignore", timeout: GH_TIMEOUT_MS });
 } catch {
   console.error("❌ Error: GitHub CLI (gh) is not installed or not in PATH.");
   process.exit(1);
@@ -28,16 +54,34 @@ try {
 console.log("📥 Fetching issues from GitHub...");
 
 // Fetch Epics
-const epicsJson = execSync(
-  'gh issue list --search "label:\\"type: epic\\" state:open" --json number,title,body,labels,state,assignees,url',
-  { encoding: "utf-8" },
+const epicsJson = execFileSync(
+  "gh",
+  [
+    "issue",
+    "list",
+    "--search",
+    'label:"type: epic" state:open',
+    "--json",
+    "number,title,body,labels,state,assignees,url",
+  ],
+  { encoding: "utf-8", timeout: GH_TIMEOUT_MS },
 );
 const epics = JSON.parse(epicsJson);
 
 // Fetch All Open Issues (limit 1000 to be safe)
-const issuesJson = execSync(
-  "gh issue list --state open --limit 1000 --json number,title,body,labels,state,assignees,url",
-  { encoding: "utf-8" },
+const issuesJson = execFileSync(
+  "gh",
+  [
+    "issue",
+    "list",
+    "--state",
+    "open",
+    "--limit",
+    "1000",
+    "--json",
+    "number,title,body,labels,state,assignees,url",
+  ],
+  { encoding: "utf-8", timeout: GH_TIMEOUT_MS },
 );
 const allIssues = JSON.parse(issuesJson);
 
@@ -101,19 +145,17 @@ allIssues.forEach((issue) => {
   let parentId = null;
 
   // Strategy 1: Body parsing for "Parent Epic: #123"
-  if (!parentId) {
-    const patterns = [
-      /Parent Epic:\s*#(\d+)/i,
-      /Epic:\s*#(\d+)/i,
-      /Part of\s*(?:Epic)?\s*#(\d+)/i,
-      /Parent:\s*#(\d+)/i,
-    ];
-    for (const p of patterns) {
-      const match = (issue.body || "").match(p);
-      if (match) {
-        parentId = Number.parseInt(match[1], 10);
-        break;
-      }
+  const patterns = [
+    /Parent Epic:\s*#(\d+)/i,
+    /Epic:\s*#(\d+)/i,
+    /Part of\s*(?:Epic)?\s*#(\d+)/i,
+    /Parent:\s*#(\d+)/i,
+  ];
+  for (const p of patterns) {
+    const match = (issue.body || "").match(p);
+    if (match) {
+      parentId = Number.parseInt(match[1], 10);
+      break;
     }
   }
 
@@ -146,14 +188,21 @@ let md = `# Open Issues Report\n\nGenerated on ${new Date().toISOString()}\n\n`;
 
 // Epics
 for (const epic of epicsMap.values()) {
-  md += `## [Epic] ${epic.title} ([#${epic.number}](${epic.url}))\n\n`;
-  md += `**Priority**: ${getPriorityLabel(epic)} | **Assigned**: ${getAssignee(epic) || "Unassigned"}\n\n`;
+  const safeEpicTitle = sanitizeMarkdownCell(epic.title);
+  const safeEpicUrl = sanitizeMarkdownUrl(epic.url);
+  const safeEpicAssignee = sanitizeMarkdownCell(getAssignee(epic)) || "Unassigned";
+  md += `## [Epic] ${safeEpicTitle} ([#${epic.number}](${safeEpicUrl}))\n\n`;
+  md += `**Priority**: ${getPriorityLabel(epic)} | **Assigned**: ${safeEpicAssignee}\n\n`;
 
   if (epic.children.length > 0) {
     md += "| Priority | ID | Title | Status | Assignee |\n";
     md += "|---|---|---|---|---|\n";
     epic.children.forEach((issue) => {
-      md += `| ${getPriorityLabel(issue)} | #${issue.number} | [${issue.title}](${issue.url}) | 🟢 ${issue.state} | ${getAssignee(issue)} |\n`;
+      const safeTitle = sanitizeMarkdownCell(issue.title);
+      const safeUrl = sanitizeMarkdownUrl(issue.url);
+      const safeAssignee = sanitizeMarkdownCell(getAssignee(issue));
+      const safeState = sanitizeMarkdownCell(issue.state);
+      md += `| ${getPriorityLabel(issue)} | #${issue.number} | [${safeTitle}](${safeUrl}) | 🟢 ${safeState} | ${safeAssignee} |\n`;
     });
   } else {
     md += "_No open child issues found._\n";
@@ -167,7 +216,11 @@ if (orphanIssues.length > 0) {
   md += "| Priority | ID | Title | Status | Assignee |\n";
   md += "|---|---|---|---|---|\n";
   orphanIssues.forEach((issue) => {
-    md += `| ${getPriorityLabel(issue)} | #${issue.number} | [${issue.title}](${issue.url}) | 🟢 ${issue.state} | ${getAssignee(issue)} |\n`;
+    const safeTitle = sanitizeMarkdownCell(issue.title);
+    const safeUrl = sanitizeMarkdownUrl(issue.url);
+    const safeAssignee = sanitizeMarkdownCell(getAssignee(issue));
+    const safeState = sanitizeMarkdownCell(issue.state);
+    md += `| ${getPriorityLabel(issue)} | #${issue.number} | [${safeTitle}](${safeUrl}) | 🟢 ${safeState} | ${safeAssignee} |\n`;
   });
   md += "\n";
 }

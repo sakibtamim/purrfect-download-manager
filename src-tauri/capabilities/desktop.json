@@ -1,7 +1,9 @@
 {
   "identifier": "desktop-capability",
   "platforms": [
-    "linux"
+    "linux",
+    "windows",
+    "macOS"
   ],
   "windows": [
     "main"

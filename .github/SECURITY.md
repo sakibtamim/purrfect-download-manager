@@ -24,7 +24,7 @@ If you are unable to use GitHub advisories, you may report findings via email:
 
 ### What to Include
 To help us triage and reproduce the issue rapidly, please include:
-* Component affected (`src-tauri` backend, Next.js frontend, extension HTTP bridge, or browser extension).
+* Component affected (`src-tauri` backend, Next.js frontend, Native Messaging host/relay, or browser extension).
 * Type of vulnerability (e.g., path traversal, IPC boundary bypass, command injection, CORS misconfiguration).
 * Clear step-by-step reproduction instructions or a minimal proof of concept (PoC).
 * Impact assessment and suggested mitigations if known.
@@ -38,6 +38,7 @@ To help us triage and reproduce the issue rapidly, please include:
 ## Local Security Architecture & Defensive Invariants
 
 Purrfect Download Manager adheres to defense-in-depth principles:
-* **Loopback-Only Extension Server**: The companion HTTP server binds strictly to `127.0.0.1` and enforces strict `Origin` header validation matching registered extension identifiers (`chrome-extension://*`, `moz-extension://*`).
+* **Native Messaging Only Extension Bridge**: The browser extension communicates exclusively via Native Messaging (`com.purrfectsoftwareltd.pdm`) into a single-instance owner-only (`0600`) Unix domain socket, constrained by browser `allowed_origins` / `allowed_extensions` manifests. There is zero localhost extension TCP port and zero pairing token copy-paste. (`aria2c` JSON-RPC still binds locally on `127.0.0.1:6800–6820` behind an ephemeral per-session `--rpc-secret`.)
+* **DNS-Resolving SSRF Checks**: Outbound range-proxy and fetch requests resolve target hostnames via DNS and reject loopback, private, and link-local IPv4/IPv6 ranges before connecting.
 * **Single-Instance Advisory Locking**: Desktop processes acquire an advisory `flock` on a private per-user Unix domain socket under `$XDG_RUNTIME_DIR` to prevent local IPC hijacking or socket race conditions.
-* **Strict Sidecar Argument & Path Sanitization**: Companion binaries (`aria2c`, `yt-dlp`, `ffmpeg`) are invoked with hermetic parameters and bound filesystem targets, preventing shell escaping or path breakout.
+* **Strict Sidecar Argument & Path Sanitization**: Companion binaries (`aria2c`, `yt-dlp`, `ffmpeg`) are invoked with hermetic parameters, ephemeral per-session Aria2 RPC tokens, and bound filesystem targets, preventing shell escaping or path breakout.

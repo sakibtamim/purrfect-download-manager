@@ -34,7 +34,7 @@ Purrfect Download Manager is a cross-platform desktop application designed for h
 * **Taskbar Progress Indicator**: Reflects active queue progress, pause states, and error alerts directly on the native OS taskbar and dock icons.
 * **System Tray Service**: Runs quietly in the background with a live tray menu displaying transfer rates, queue counts, and quick pause/resume controls. Closing the main window cleanly minimizes to tray.
 * **Slide-Over Inspector**: Slide-over drawer providing chunk visualization, transfer metrics, connection statuses, and one-click file reveal in your system file manager (Explorer, Finder, xdg-open).
-* **Dual Layout Options**: High-density tabular view with zero horizontal scrolling (optimized for viewports down to 920×560) and a grid card view.
+* **Dual Layout Options**: High-density tabular view with zero horizontal scrolling (optimized for viewports down to `700×450`, default `920×560`) and a grid card view.
 * **Google Safe Browsing**: Optional automated threat inspection against Google Safe Browsing APIs before download staging.
 * **Desktop Notifications**: System notifications for completed, failed, or staged downloads requiring operator confirmation.
 
@@ -50,6 +50,8 @@ Purrfect Download Manager is a cross-platform desktop application designed for h
 * **Dynamic Port Allocation**: Automatically probes and claims free local ports (`6800..=6820`) for the Aria2 RPC daemon to prevent port collisions.
 * **Mandatory Ephemeral Tokens**: Secures all Aria2 JSON-RPC communication behind high-entropy, per-session authentication secrets (`--rpc-secret`).
 * **Zero Wildcard CORS**: Aria2 RPC daemon restricts origin permissions; webview communication routes over native Rust sockets via `@tauri-apps/plugin-http` to shield the RPC port from browser web pages.
+* **Native Messaging Extension Bridge**: The companion extension connects strictly via browser Native Messaging (`com.purrfectsoftwareltd.pdm`) over a single-instance owner-only (`0600`) Unix domain socket — zero localhost extension TCP port and zero pairing token copy-paste. (`aria2c` JSON-RPC still binds locally on `127.0.0.1:6800–6820` with an ephemeral per-session `--rpc-secret`.)
+* **DNS-Resolving SSRF Defense**: Outbound proxy and fetch paths resolve target hostnames and block loopback, private, and link-local IP ranges before issuing requests.
 * **Path Traversal Defense**: Filename sanitization decodes multi-pass percent encodings, strips directory traversal sequences (`../`, `..\`), and removes trailing slashes before saving to disk.
 * **Scoped File Deletion Whitelist**: Deletion requests are strictly validated against configured download directories to prevent accidental deletion outside user-selected download roots.
 
@@ -73,8 +75,8 @@ Purrfect Download Manager is a cross-platform desktop application designed for h
 
 ### Prerequisites
 
-* **Node.js**: v20 or later
-* **pnpm**: v9 or later (`corepack enable && corepack prepare pnpm@latest --activate`)
+* **Node.js**: `>=20.18.0` or `>=22.12.0`
+* **pnpm**: `>=10.0.0` (`corepack enable && corepack prepare pnpm@10 --activate`)
 * **Rust Toolchain**: Stable (`rustup default stable`)
 * **System Dependencies (Linux)**:
   * Debian / Ubuntu: `sudo apt install libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf`
@@ -94,7 +96,7 @@ Purrfect Download Manager is a cross-platform desktop application designed for h
    ```bash
    pnpm run setup
    ```
-   *Note: On Linux, if system packages are already installed, PDM automatically falls back to system `aria2c`, `yt-dlp`, and `ffmpeg` if sidecars are absent.*
+   *Note: PDM prefers bundled sidecars from `pnpm run setup`, and on Linux (e.g., Arch/EndeavourOS) automatically falls back to system `aria2c`, `yt-dlp`, and `ffmpeg` packages if bundled sidecars are absent.*
 
 3. **Start the development application**:
    ```bash
@@ -117,6 +119,10 @@ The browser extension source resides in the `extension/` directory.
 1. Navigate to `chrome://extensions/`.
 2. Enable **Developer mode** (toggle in top-right corner).
 3. Click **Load unpacked** and select the `extension/` folder.
+
+### Connecting the Extension with PDM
+1. Start the PDM desktop application — Native Messaging manifests for `com.purrfectsoftwareltd.pdm` are registered automatically over the local `0600` single-instance Unix socket (no localhost TCP port or pairing token required).
+2. The packaged extension ID (`jhkmpggcjoeiamjmefgeimckfjbiahdk`) is built in automatically. If you load an unpacked Chromium/Brave dev build with a different ID, add its `chrome-extension://...` origin under **Settings → Browser Extension (Native Messaging)** and click **Save Origins**.
 
 ---
 

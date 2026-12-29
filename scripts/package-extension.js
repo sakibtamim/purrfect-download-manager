@@ -4,6 +4,16 @@ const zlib = require('zlib');
 
 const EXTENSION_DIR = path.resolve(__dirname, '../extension');
 const DIST_DIR = path.resolve(__dirname, '../dist');
+const SAFE_VERSION_REGEX = /^\d+(?:\.\d+){1,3}(?:-[0-9A-Za-z.-]+)?$/;
+const DEFAULT_REPRODUCIBLE_DATE = new Date('2026-01-01T00:00:00Z');
+
+function getReproducibleDate() {
+  const raw = process.env.SOURCE_DATE_EPOCH;
+  if (raw && /^\d+$/.test(raw.trim())) {
+    return new Date(Number(raw.trim()) * 1000);
+  }
+  return DEFAULT_REPRODUCIBLE_DATE;
+}
 
 // Standard IEEE 802.3 CRC-32 lookup table
 const CRC_TABLE = (() => {
@@ -27,15 +37,15 @@ function crc32(buffer) {
 }
 
 function toDosTimeDate(date) {
-  const year = Math.max(1980, date.getFullYear());
+  const year = Math.max(1980, date.getUTCFullYear());
   const dosTime =
-    ((date.getHours() & 0x1f) << 11) |
-    ((date.getMinutes() & 0x3f) << 5) |
-    ((date.getSeconds() >> 1) & 0x1f);
+    ((date.getUTCHours() & 0x1f) << 11) |
+    ((date.getUTCMinutes() & 0x3f) << 5) |
+    ((date.getUTCSeconds() >> 1) & 0x1f);
   const dosDate =
     (((year - 1980) & 0x7f) << 9) |
-    (((date.getMonth() + 1) & 0x0f) << 5) |
-    (date.getDate() & 0x1f);
+    (((date.getUTCMonth() + 1) & 0x0f) << 5) |
+    (date.getUTCDate() & 0x1f);
   return { dosTime, dosDate };
 }
 
@@ -43,6 +53,7 @@ function createZipBuffer(entries) {
   const localParts = [];
   const centralParts = [];
   let offset = 0;
+  const fixedDate = getReproducibleDate();
 
   for (const entry of entries) {
     const nameBuf = Buffer.from(entry.name, 'utf8');
@@ -52,7 +63,7 @@ function createZipBuffer(entries) {
     const useDeflate = deflated.length < rawBuf.length;
     const compressedBuf = useDeflate ? deflated : rawBuf;
     const method = useDeflate ? 8 : 0;
-    const { dosTime, dosDate } = toDosTimeDate(entry.mtime || new Date());
+    const { dosTime, dosDate } = toDosTimeDate(entry.mtime || fixedDate);
 
     // Local file header (30 bytes + filename)
     const localHeader = Buffer.alloc(30);
@@ -120,11 +131,9 @@ function collectExtensionFiles(dir, baseDir = dir) {
     if (item.isDirectory()) {
       results.push(...collectExtensionFiles(fullPath, baseDir));
     } else if (item.isFile() && relPath !== 'manifest.json') {
-      const stat = fs.statSync(fullPath);
       results.push({
         name: relPath,
         data: fs.readFileSync(fullPath),
-        mtime: stat.mtime,
       });
     }
   }
@@ -146,6 +155,7 @@ function buildTargetManifest(baseManifest, target) {
       }
     }
   } else if (target === 'firefox') {
+    delete manifest.key;
     if (manifest.background && typeof manifest.background === 'object') {
       delete manifest.background.service_worker;
     }
@@ -161,20 +171,20 @@ function packageExtension(extensionDir = EXTENSION_DIR, distDir = DIST_DIR) {
   const baseManifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
   const version = typeof baseManifest.version === 'string' ? baseManifest.version.trim() : '';
 
-  if (!version) {
-    throw new Error('extension/manifest.json is missing a valid "version" field.');
+  if (!version || !SAFE_VERSION_REGEX.test(version)) {
+    throw new Error(`extension/manifest.json is missing a valid "version" field (got "${version}").`);
   }
 
   fs.mkdirSync(distDir, { recursive: true });
   const assetEntries = collectExtensionFiles(extensionDir);
-  const manifestMtime = fs.statSync(manifestPath).mtime;
+  const reproducibleDate = getReproducibleDate();
   const outputs = [];
 
   for (const target of ['chrome', 'firefox']) {
     const manifestEntry = {
       name: 'manifest.json',
       data: buildTargetManifest(baseManifest, target),
-      mtime: manifestMtime,
+      mtime: reproducibleDate,
     };
     const entries = [manifestEntry, ...assetEntries];
     const zipBuffer = createZipBuffer(entries);

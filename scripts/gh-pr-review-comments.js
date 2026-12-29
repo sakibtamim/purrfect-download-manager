@@ -69,17 +69,17 @@ if (!prNumber) {
 }
 
 function parsePositiveInt(value, label) {
-  const parsed = Number.parseInt(String(value), 10);
-  if (!Number.isInteger(parsed) || parsed <= 0) {
+  const raw = String(value).trim();
+  if (!/^\d+$/.test(raw) || BigInt(raw) <= 0n) {
     console.error(`❌ Error: ${label} must be a positive integer.`);
     process.exit(1);
   }
-  return parsed;
+  return raw;
 }
 
 const parsedPrNumber = parsePositiveInt(prNumber, "PR number");
 if (reviewId) {
-  reviewId = String(parsePositiveInt(reviewId, "Review ID"));
+  reviewId = parsePositiveInt(reviewId, "Review ID");
 }
 
 function ghApiJson(path, { paginate = false, slurp = false } = {}) {
@@ -194,7 +194,7 @@ try {
         if (!reviews[c.pull_request_review_id]) {
           reviews[c.pull_request_review_id] = {
             id: c.pull_request_review_id,
-            author: c.user.login,
+            author: c.user?.login ?? "ghost",
             count: 0,
             lastDate: c.created_at,
           };
@@ -264,8 +264,9 @@ try {
 
   comments.forEach((c) => {
     const originalLine = c.original_line || c.line || "N/A";
+    const author = c.user?.login ?? "ghost";
     const header = `------------------------------------------------------------
-Comment #${c.id} by ${c.user.login} on ${c.path}:${originalLine}
+Comment #${c.id} by ${author} on ${c.path}:${originalLine}
 State: ${c.state || "N/A"} | Created: ${c.created_at}
 
 ${c.body}
@@ -278,7 +279,27 @@ ${c.diff_hunk}
   });
 
   if (outputFile) {
-    fs.appendFileSync(outputFile, formattedOutput, "utf8");
+    const flags =
+      fs.constants.O_WRONLY |
+      fs.constants.O_CREAT |
+      fs.constants.O_APPEND |
+      (fs.constants.O_NOFOLLOW || 0);
+    try {
+      const stat = fs.lstatSync(outputFile);
+      if (stat.isSymbolicLink()) {
+        throw new Error(`Refusing to write to symlink: ${outputFile}`);
+      }
+    } catch (err) {
+      if (err && err.code !== "ENOENT") {
+        throw err;
+      }
+    }
+    const fd = fs.openSync(outputFile, flags, 0o600);
+    try {
+      fs.writeFileSync(fd, formattedOutput, "utf8");
+    } finally {
+      fs.closeSync(fd);
+    }
     console.log(`✔ Review comments appended to: ${outputFile}`);
   } else {
     process.stdout.write(formattedOutput);

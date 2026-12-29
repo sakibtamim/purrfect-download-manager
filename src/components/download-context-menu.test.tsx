@@ -180,6 +180,7 @@ describe("DownloadContextMenu - Component Rendering", () => {
     expect(html).not.toContain("Redownload");
     expect(html).not.toContain("Copy Download Link");
     expect(html).toContain("Copy File Path");
+    expect(html).toContain("Open Progress Window");
     expect(html).toContain("View Details");
     expect(html).toContain("Remove");
   });

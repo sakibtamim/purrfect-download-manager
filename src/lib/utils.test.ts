@@ -11,6 +11,7 @@ import {
   isSafeHttpUrl,
   isPublicHttpUrl,
   isYouTubePageUrl,
+  isDirectMediaUrl,
   sanitizeHeaderLines,
   sanitizeHeaderRecord,
   DetectedChecksum,
@@ -40,8 +41,12 @@ describe('getFileCategory', () => {
     expect(getFileCategory('files.zip')).toBe('archives');
   });
 
-  it('falls back to other for unknown extensions', () => {
+  it('falls back to other for unknown or extensionless filenames', () => {
     expect(getFileCategory('unknown.xyz')).toBe('other');
+    expect(getFileCategory('mp4')).toBe('other');
+    expect(getFileCategory('/downloads/pdf')).toBe('other');
+    expect(getFileCategory('.gitignore')).toBe('other');
+    expect(getFileCategory('README')).toBe('other');
   });
 });
 
@@ -82,8 +87,12 @@ describe('formatChecksum', () => {
     expect(formatChecksum(valid)).toBe('sha-256=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855');
   });
 
-  it('returns undefined for invalid checksum object', () => {
+  it('returns undefined for invalid checksum object or invalid legacy string', () => {
     expect(formatChecksum(undefined)).toBeUndefined();
+    expect(formatChecksum('not-a-valid-hex-digest')).toBeUndefined();
+    expect(formatChecksum('sha256=zzzz')).toBeUndefined();
+    expect(formatChecksum('unknown=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855')).toBeUndefined();
+    expect(formatChecksum('d41d8cd98f00b204e9800998ecf8427e')).toBe('md5=d41d8cd98f00b204e9800998ecf8427e');
   });
 });
 
@@ -259,6 +268,8 @@ describe('isSafeHttpUrl', () => {
     expect(isSafeHttpUrl('file:///etc/passwd')).toBe(false);
     expect(isSafeHttpUrl('ftp://example.com/file.zip')).toBe(false);
     expect(isSafeHttpUrl('http_evil://example.com')).toBe(false);
+    expect(isSafeHttpUrl('https://user:pass@example.com/file.zip')).toBe(false);
+    expect(isSafeHttpUrl('https://example.com/a\r\nb')).toBe(false);
     expect(isSafeHttpUrl('')).toBe(false);
   });
 });
@@ -301,6 +312,21 @@ describe('isYouTubePageUrl', () => {
     expect(isYouTubePageUrl('https://evil.com/?next=youtube.com')).toBe(false);
     expect(isYouTubePageUrl('https://notyoutube.com/watch?v=123')).toBe(false);
     expect(isYouTubePageUrl('javascript://youtube.com/%0aalert(1)')).toBe(false);
+  });
+});
+
+describe('isDirectMediaUrl', () => {
+  it('matches direct video, audio, and manifest URLs and rejects webpages or unsafe schemes', () => {
+    expect(isDirectMediaUrl('https://index2.circleftp.net/FILE/movie.mp4')).toBe(true);
+    expect(isDirectMediaUrl('https://cdn.example.com/live/master.m3u8?token=abc')).toBe(true);
+    expect(isDirectMediaUrl('https://cdn.example.com/stream/manifest.mpd')).toBe(true);
+    expect(isDirectMediaUrl('https://cdn.example.com/audio/track.OPUS')).toBe(true);
+    expect(isDirectMediaUrl('https://cdn.example.com/seg/chunk-001.m4s')).toBe(true);
+    expect(isDirectMediaUrl('https://bsky.app/profile/user/post/123')).toBe(false);
+    expect(isDirectMediaUrl('https://rumble.com/v12345-demo.html')).toBe(false);
+    expect(isDirectMediaUrl('https://example.com/watch?file=video.mp4')).toBe(false);
+    expect(isDirectMediaUrl('javascript:alert(1)/video.mp4')).toBe(false);
+    expect(isDirectMediaUrl('file:///tmp/video.mp4')).toBe(false);
   });
 });
 
