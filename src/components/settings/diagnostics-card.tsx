@@ -71,18 +71,6 @@ function getBinaryIcon(name: string): LucideIcon {
   }
 }
 
-function getLogLevelBadgeClasses(level: string): string {
-  switch (level.toLowerCase()) {
-    case "error":
-      return "bg-destructive/15 text-destructive border-destructive/30";
-    case "warn":
-    case "warning":
-      return "bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-500/30";
-    default:
-      return "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/30";
-  }
-}
-
 export function DiagnosticsCard({
   initialReport = null,
   defaultShowTechnicalDetails = false,
@@ -95,7 +83,6 @@ export function DiagnosticsCard({
   const isDesktop = isTauri();
   const techDetailsPanelId = useId();
   const pathsPanelId = useId();
-  const logsPanelId = useId();
   const [report, setReport] = useState<DiagnosticsReport | null>(initialReport);
   const [loading, setLoading] = useState(false);
   const [diagError, setDiagError] = useState("");
@@ -106,7 +93,6 @@ export function DiagnosticsCard({
     defaultShowTechnicalDetails
   );
   const [pathsOpen, setPathsOpen] = useState(defaultShowPaths);
-  const [logsOpen, setLogsOpen] = useState(false);
 
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [releaseCheck, setReleaseCheck] = useState<PdmReleaseCheck | null>(null);
@@ -263,7 +249,6 @@ export function DiagnosticsCard({
   const isAria2Healthy = Boolean(
     report && report.aria2Port > 0 && !report.aria2Error
   );
-  const logCount = report?.logs.length ?? 0;
 
   return (
     <div className="grid gap-3.5 min-w-0">
@@ -769,14 +754,19 @@ export function DiagnosticsCard({
         </section>
       )}
 
-      {/* Card 3: Diagnostics & Health (Report & Redacted Logs) */}
-      <section className="bg-card/70 border border-border rounded-xl p-3.5 space-y-3 min-w-0">
-        <div className="flex flex-wrap items-center justify-between gap-2 min-w-0">
-          <div className="flex items-center gap-2 text-indigo-500 dark:text-indigo-400 min-w-0">
-            <Activity className="h-4 w-4 shrink-0" aria-hidden="true" />
-            <h2 className="text-xs font-semibold uppercase tracking-wider text-foreground truncate">
-              Diagnostics &amp; Health
-            </h2>
+      {/* Card 3: Diagnostics */}
+      <section className="bg-card/70 border border-border rounded-xl p-3.5 space-y-2.5 min-w-0">
+        <div className="flex flex-wrap items-center justify-between gap-2.5 min-w-0">
+          <div className="flex items-start gap-2 text-indigo-500 dark:text-indigo-400 min-w-0">
+            <Activity className="h-4 w-4 shrink-0 mt-0.5" aria-hidden="true" />
+            <div className="min-w-0 space-y-0.5">
+              <h2 className="text-xs font-semibold uppercase tracking-wider text-foreground truncate">
+                Diagnostics
+              </h2>
+              <p className="text-[11px] text-muted-foreground">
+                Copy safe system info if you&apos;re reporting an issue.
+              </p>
+            </div>
           </div>
 
           <div className="flex flex-wrap items-center gap-1.5 shrink-0">
@@ -826,93 +816,6 @@ export function DiagnosticsCard({
               aria-hidden="true"
             />
             <span className="min-w-0 break-words">{diagError}</span>
-          </div>
-        )}
-
-        {report && (
-          <div className="border border-border/70 rounded-lg overflow-hidden">
-            <button
-              type="button"
-              onClick={() => setLogsOpen((prev) => !prev)}
-              className="w-full flex items-center justify-between gap-2 px-3 py-2 text-left text-xs font-medium text-foreground bg-muted/35 hover:bg-muted/60 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-              aria-expanded={logsOpen}
-              aria-controls={logsPanelId}
-            >
-              <span className="flex items-start gap-1.5 min-w-0">
-                {logsOpen ? (
-                  <ChevronDown
-                    className="h-3.5 w-3.5 text-muted-foreground shrink-0 mt-0.5"
-                    aria-hidden="true"
-                  />
-                ) : (
-                  <ChevronRight
-                    className="h-3.5 w-3.5 text-muted-foreground shrink-0 mt-0.5"
-                    aria-hidden="true"
-                  />
-                )}
-                <span className="min-w-0">
-                  <span className="inline-flex items-center gap-1.5">
-                    <span>Redacted Logs</span>
-                    <span className="inline-flex items-center rounded-full border border-border/70 bg-background/80 px-1.5 py-0.5 font-mono text-[10px] leading-none text-muted-foreground tabular-nums">
-                      {logCount}
-                    </span>
-                  </span>
-                  <span className="block text-[10.5px] font-normal text-muted-foreground">
-                    Recent app events (personal info hidden).
-                  </span>
-                </span>
-              </span>
-              <span className="text-[10px] text-muted-foreground font-normal shrink-0">
-                {logsOpen ? "Hide" : "Show"}
-              </span>
-            </button>
-
-            {logsOpen && (
-              <div id={logsPanelId} className="border-t border-border/60">
-                {logCount === 0 ? (
-                  <div className="bg-background/60 px-3 py-5 text-center space-y-0.5">
-                    <p className="text-xs font-medium text-foreground/80">
-                      No log entries yet
-                    </p>
-                    <p className="text-[11px] text-muted-foreground">
-                      Recent engine and sidecar events will appear here.
-                    </p>
-                  </div>
-                ) : (
-                  <div className="max-h-52 overflow-y-auto divide-y divide-border/40 bg-background/60 font-mono text-[10.5px]">
-                    {report.logs.map((entry, idx) => (
-                      <div
-                        key={`${entry.timestamp}-${entry.target}-${idx}`}
-                        className="px-2.5 py-1.5 space-y-0.5 hover:bg-muted/25 transition-colors"
-                      >
-                        <div className="flex flex-wrap items-center gap-1.5 min-w-0">
-                          <span
-                            className={cn(
-                              "inline-flex items-center rounded border px-1 py-px text-[9px] font-semibold uppercase leading-none shrink-0",
-                              getLogLevelBadgeClasses(entry.level)
-                            )}
-                          >
-                            {entry.level}
-                          </span>
-                          <span className="text-[10px] text-muted-foreground tabular-nums shrink-0">
-                            {entry.timestamp}
-                          </span>
-                          <span className="text-[10px] text-indigo-600 dark:text-indigo-400 truncate min-w-0">
-                            {entry.target}
-                          </span>
-                        </div>
-                        <p className="text-foreground/90 break-words leading-relaxed">
-                          {entry.message}
-                        </p>
-                      </div>
-                    ))}
-                  </div>
-                )}
-                <div className="border-t border-border/50 bg-muted/20 px-3 py-1.5 text-[10px] text-muted-foreground">
-                  Bounded 200-entry buffer · secrets, tokens &amp; $HOME redacted
-                </div>
-              </div>
-            )}
           </div>
         )}
       </section>

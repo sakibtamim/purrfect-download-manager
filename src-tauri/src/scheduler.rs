@@ -79,6 +79,7 @@ struct InnerState {
     manual_override: Option<ManualOverride>,
     scheduler_paused_gids: HashSet<String>,
     last_status: Option<SchedulerStatus>,
+    last_logged_state: Option<(bool, bool, BandwidthScheduleAction, u64)>,
     in_pause_window: bool,
 }
 
@@ -604,6 +605,27 @@ where
     remove_paused_gids(state, &completed);
 }
 
+fn take_state_change_log_message(
+    inner: &mut InnerState,
+    config_enabled: bool,
+    status: &SchedulerStatus,
+) -> Option<String> {
+    let key = (
+        config_enabled,
+        status.active,
+        status.action,
+        status.limit_kbps,
+    );
+    if inner.last_logged_state.as_ref() == Some(&key) {
+        return None;
+    }
+    inner.last_logged_state = Some(key);
+    Some(format!(
+        "Schedule state updated (active={}, action={:?}, limit_kbps={})",
+        status.active, status.action, status.limit_kbps
+    ))
+}
+
 pub fn apply_schedule_now(
     app: &tauri::AppHandle,
     port: u16,
@@ -649,27 +671,25 @@ pub fn apply_schedule_now(
         unpause_tracked_with(state, |gid| aria2_unpause_gid(port, secret, gid));
     }
 
-    let should_emit = {
+    let (should_emit, log_message) = {
         let mut inner = state
             .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let changed = inner.last_status.as_ref() != Some(&decision.status);
         inner.last_status = Some(decision.status.clone());
-        force_emit || changed
+        let log_message =
+            take_state_change_log_message(&mut inner, decision.config_enabled, &decision.status);
+        (force_emit || changed, log_message)
     };
 
-    if should_emit {
+    if let Some(msg) = log_message {
         if let Some(log_buf) = app.try_state::<crate::diagnostics::DiagnosticsLogBuffer>() {
-            log_buf.push(
-                "info",
-                "scheduler",
-                &format!(
-                    "Schedule state updated (active={}, action={:?}, limit_kbps={})",
-                    decision.status.active, decision.status.action, decision.status.limit_kbps
-                ),
-            );
+            log_buf.push("info", "scheduler", &msg);
         }
+    }
+
+    if should_emit {
         let _ = app.emit("scheduler-state-changed", &decision.status);
     }
 
@@ -1184,5 +1204,51 @@ mod tests {
         let chunked = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n23\r\n{\"jsonrpc\":\"2.0\",\"result\":[\"g1\"]}\r\n0\r\n\r\n";
         let res = parse_http_response(chunked, "s").unwrap();
         assert_eq!(res, json!(["g1"]));
+    }
+
+    #[test]
+    fn test_scheduler_log_dedupes_unchanged_effective_state() {
+        let mut inner = InnerState::default();
+        let initial = SchedulerStatus {
+            active: false,
+            rule_id: None,
+            label: None,
+            action: BandwidthScheduleAction::Unlimited,
+            limit_kbps: 0,
+            manual_override: false,
+            window_key: "disabled".to_string(),
+        };
+
+        // First observation emits.
+        assert_eq!(
+            take_state_change_log_message(&mut inner, false, &initial).as_deref(),
+            Some("Schedule state updated (active=false, action=Unlimited, limit_kbps=0)")
+        );
+        // Consecutive identical effective state does not emit.
+        assert!(take_state_change_log_message(&mut inner, false, &initial).is_none());
+
+        // Non-effective field change (window_key) still does not emit.
+        let same_effective = SchedulerStatus {
+            window_key: "other".to_string(),
+            ..initial.clone()
+        };
+        assert!(take_state_change_log_message(&mut inner, false, &same_effective).is_none());
+
+        // Changing enabled state emits.
+        assert!(take_state_change_log_message(&mut inner, true, &same_effective).is_some());
+        assert!(take_state_change_log_message(&mut inner, true, &same_effective).is_none());
+
+        // Changing active/action/limit_kbps emits.
+        let limited = SchedulerStatus {
+            active: true,
+            action: BandwidthScheduleAction::Limit,
+            limit_kbps: 512,
+            ..same_effective
+        };
+        assert_eq!(
+            take_state_change_log_message(&mut inner, true, &limited).as_deref(),
+            Some("Schedule state updated (active=true, action=Limit, limit_kbps=512)")
+        );
+        assert!(take_state_change_log_message(&mut inner, true, &limited).is_none());
     }
 }

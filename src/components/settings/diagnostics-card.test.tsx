@@ -44,7 +44,10 @@ describe("DiagnosticsCard", () => {
       React.createElement(DiagnosticsCard, { initialReport: baseReport })
     );
 
-    expect(html).toContain("Diagnostics &amp; Health");
+    expect(html).toContain("Diagnostics");
+    expect(html).toContain(
+      "Copy safe system info if you&#x27;re reporting an issue."
+    );
     expect(html).toContain("Healthy");
     expect(html).toContain("Ready to download");
     expect(html).toContain("Connected");
@@ -55,16 +58,43 @@ describe("DiagnosticsCard", () => {
     expect(html).toContain("Installed on your system");
     expect(html).toContain("Managed by system package manager");
     expect(html).toContain("Install Managed Override");
+    expect(html).toContain("Refresh");
     expect(html).toContain("Copy Redacted Report");
     expect(html).toContain("Check for Updates");
-    expect(html).toContain("Recent app events (personal info hidden).");
 
+    expect(html).not.toContain("Diagnostics &amp; Health");
+    expect(html).not.toContain("Redacted Logs");
+    expect(html).not.toContain("Recent app events (personal info hidden).");
     expect(html).not.toContain("127.0.0.1:6800");
     expect(html).not.toContain("com.purrfect.dm");
     expect(html).not.toContain("/usr/bin/aria2c");
     expect(html).not.toContain("/usr/bin/yt-dlp");
     expect(html).not.toContain('aria-label="Copy aria2c path"');
     expect(html).not.toContain("Reset to System/Bundled");
+  });
+
+  it("does not render an on-screen log viewer even when logs are present", () => {
+    const reportWithLogs: DiagnosticsReport = {
+      ...baseReport,
+      logs: [
+        {
+          timestamp: "2026-12-30 12:30:00",
+          level: "info",
+          target: "scheduler",
+          message: "Schedule state updated (active=false, action=Unlimited, limit_kbps=0)",
+        },
+      ],
+    };
+
+    const html = renderToStaticMarkup(
+      React.createElement(DiagnosticsCard, { initialReport: reportWithLogs })
+    );
+
+    expect(html).toContain("Refresh");
+    expect(html).toContain("Copy Redacted Report");
+    expect(html).not.toContain("Redacted Logs");
+    expect(html).not.toContain("Schedule state updated");
+    expect(html).not.toContain("Bounded 200-entry buffer");
   });
 
   it("reveals technical details and paths when toggles are expanded", () => {

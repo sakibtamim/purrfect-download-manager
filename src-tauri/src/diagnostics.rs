@@ -257,9 +257,10 @@ fn current_home_dir() -> Option<String> {
     }
 }
 
-/// Formats Unix seconds as ISO-8601 UTC (`YYYY-MM-DDTHH:MM:SSZ`) using
-/// Howard Hinnant's civil-from-days algorithm (zero external crates).
-fn format_utc_timestamp(secs: u64) -> String {
+/// Formats Unix seconds as `YYYY-MM-DD HH:MM:SS` using Howard Hinnant's
+/// civil-from-days algorithm (zero external crates; fallback when OS localtime fails).
+#[cfg(any(not(windows), test))]
+fn format_timestamp(secs: u64) -> String {
     let days = (secs / 86_400) as i64;
     let day_secs = secs % 86_400;
     let hour = day_secs / 3600;
@@ -278,17 +279,68 @@ fn format_utc_timestamp(secs: u64) -> String {
     let year = if m <= 2 { y + 1 } else { y };
 
     format!(
-        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
         year, m, d, hour, minute, second
     )
 }
 
-fn now_utc_timestamp() -> String {
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    format_utc_timestamp(secs)
+/// Returns the current OS local timestamp formatted as `YYYY-MM-DD HH:MM:SS` (no trailing `Z`).
+fn now_local_timestamp() -> String {
+    #[cfg(unix)]
+    {
+        unsafe {
+            let now = libc::time(std::ptr::null_mut());
+            let mut tm = std::mem::MaybeUninit::<libc::tm>::zeroed();
+            if !libc::localtime_r(&now, tm.as_mut_ptr()).is_null() {
+                let tm = tm.assume_init();
+                return format!(
+                    "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+                    tm.tm_year + 1900,
+                    tm.tm_mon + 1,
+                    tm.tm_mday,
+                    tm.tm_hour,
+                    tm.tm_min,
+                    tm.tm_sec
+                );
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        #[repr(C)]
+        struct SystemTimeWin {
+            w_year: u16,
+            w_month: u16,
+            w_day_of_week: u16,
+            w_day: u16,
+            w_hour: u16,
+            w_minute: u16,
+            w_second: u16,
+            w_milliseconds: u16,
+        }
+        extern "system" {
+            fn GetLocalTime(lp_system_time: *mut SystemTimeWin);
+        }
+        unsafe {
+            let mut st = std::mem::MaybeUninit::<SystemTimeWin>::zeroed();
+            GetLocalTime(st.as_mut_ptr());
+            let st = st.assume_init();
+            return format!(
+                "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+                st.w_year, st.w_month, st.w_day, st.w_hour, st.w_minute, st.w_second
+            );
+        }
+    }
+
+    #[cfg(not(windows))]
+    {
+        let secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        format_timestamp(secs)
+    }
 }
 
 fn truncate_utf8(input: &str, max_bytes: usize) -> String {
@@ -752,7 +804,7 @@ impl DiagnosticsLogBuffer {
 
     pub fn push_with_home(&self, level: &str, target: &str, message: &str, home_dir: Option<&str>) {
         let entry = DiagnosticLogEntry {
-            timestamp: now_utc_timestamp(),
+            timestamp: now_local_timestamp(),
             level: level.to_ascii_lowercase(),
             target: target.to_string(),
             message: redact_log_line(message, home_dir),
@@ -2164,9 +2216,23 @@ mod tests {
     }
 
     #[test]
-    fn test_format_utc_timestamp() {
-        assert_eq!(format_utc_timestamp(0), "1970-01-01T00:00:00Z");
-        assert_eq!(format_utc_timestamp(1_700_000_000), "2023-11-14T22:13:20Z");
+    fn test_format_timestamp_and_now_local_format() {
+        assert_eq!(format_timestamp(0), "1970-01-01 00:00:00");
+        assert_eq!(format_timestamp(1_700_000_000), "2023-11-14 22:13:20");
+
+        let ts = now_local_timestamp();
+        assert!(!ts.ends_with('Z'), "unexpected trailing Z in {ts:?}");
+        assert!(!ts.contains('T'), "unexpected T separator in {ts:?}");
+        let bytes = ts.as_bytes();
+        assert_eq!(bytes.len(), 19, "expected YYYY-MM-DD HH:MM:SS, got {ts:?}");
+        assert_eq!(bytes[4], b'-');
+        assert_eq!(bytes[7], b'-');
+        assert_eq!(bytes[10], b' ');
+        assert_eq!(bytes[13], b':');
+        assert_eq!(bytes[16], b':');
+        for idx in [0, 1, 2, 3, 5, 6, 8, 9, 11, 12, 14, 15, 17, 18] {
+            assert!(bytes[idx].is_ascii_digit(), "non-digit at {idx} in {ts:?}");
+        }
     }
 
     #[cfg(unix)]
