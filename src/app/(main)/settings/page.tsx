@@ -620,7 +620,7 @@ export default function SettingsPage() {
               </div>
             </section>
 
-            {/* Native Messaging & Legacy Bridge */}
+            {/* Native Messaging Bridge */}
             <ExtensionBridgeCard />
           </>
         )}

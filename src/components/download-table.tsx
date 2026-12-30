@@ -12,6 +12,7 @@ import { Progress } from "@/components/ui/progress";
 import { Play, Pause, X, FolderOpen, RefreshCw, Trash2, AlertCircle, ArrowUp, ArrowDown, Gauge } from "lucide-react";
 import { parseAria2LimitToKbps } from "@/components/progress/progressHelpers";
 import { formatSpeed, cn } from "@/lib/utils";
+import { formatInvokeError } from "@/lib/diagnostics";
 import { openProgressWindow } from "@/lib/platform";
 import {
   copyTextToClipboard,
@@ -79,7 +80,7 @@ export function DownloadTable({ downloads }: DownloadTableProps) {
       try {
         await redownload(gid);
       } catch (err) {
-        setActionError(err instanceof Error ? err.message : "Failed to restart download.");
+        setActionError(formatInvokeError(err, "Failed to restart download."));
       } finally {
         pendingRedownloadSetRef.current.delete(gid);
         setPendingRedownloads((prev) => {
@@ -281,7 +282,7 @@ export function DownloadTable({ downloads }: DownloadTableProps) {
                             aria-label="Move download up in queue"
                             onClick={() => {
                               void moveDownloadPosition(download.gid, -1, "POS_CUR").catch((err) =>
-                                setActionError(err instanceof Error ? err.message : "Failed to reorder download.")
+                                setActionError(formatInvokeError(err, "Failed to reorder download."))
                               );
                             }}
                           >
@@ -295,7 +296,7 @@ export function DownloadTable({ downloads }: DownloadTableProps) {
                             aria-label="Move download down in queue"
                             onClick={() => {
                               void moveDownloadPosition(download.gid, 1, "POS_CUR").catch((err) =>
-                                setActionError(err instanceof Error ? err.message : "Failed to reorder download.")
+                                setActionError(formatInvokeError(err, "Failed to reorder download."))
                               );
                             }}
                           >
@@ -433,7 +434,7 @@ export function DownloadTable({ downloads }: DownloadTableProps) {
           const dl = uniqueDownloads.find((d) => d.gid === gid);
           if (dl && dl.status !== "muxing") {
             void pauseDownload(gid).catch((err) =>
-              setActionError(err instanceof Error ? err.message : "Failed to pause download.")
+              setActionError(formatInvokeError(err, "Failed to pause download."))
             );
           }
         }}
@@ -441,7 +442,7 @@ export function DownloadTable({ downloads }: DownloadTableProps) {
           const dl = uniqueDownloads.find((d) => d.gid === gid);
           if (dl && dl.status !== "muxing") {
             void resumeDownload(gid).catch((err) =>
-              setActionError(err instanceof Error ? err.message : "Failed to resume download.")
+              setActionError(formatInvokeError(err, "Failed to resume download."))
             );
           }
         }}
@@ -454,7 +455,7 @@ export function DownloadTable({ downloads }: DownloadTableProps) {
         onCopyPath={(path) => void copyTextToClipboard(path)}
         onMovePosition={(gid, pos, how) => {
           void moveDownloadPosition(gid, pos, how).catch((err) =>
-            setActionError(err instanceof Error ? err.message : "Failed to reorder download.")
+            setActionError(formatInvokeError(err, "Failed to reorder download."))
           );
         }}
         onDelete={(gid) => setDeleteTargetGid(gid)}

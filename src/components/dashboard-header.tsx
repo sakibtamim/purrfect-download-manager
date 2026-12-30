@@ -3,6 +3,7 @@
 import { useAppStore, type PostQueueAction } from "@/store";
 import { useThemeStore } from "@/store/themeStore";
 import { aria2Client } from "@/lib/aria2Client";
+import { formatInvokeError } from "@/lib/diagnostics";
 import type { SchedulerStatus } from "@/lib/bandwidthSchedule";
 import { isTauri } from "@/lib/platform";
 import {
@@ -253,7 +254,7 @@ export function DashboardHeader() {
       await clearCompletedDownloads();
       setConfirmClearOpen(false);
     } catch (err) {
-      setClearError(err instanceof Error ? err.message : "Failed to clear completed downloads.");
+      setClearError(formatInvokeError(err, "Failed to clear completed downloads."));
     } finally {
       setIsClearing(false);
     }

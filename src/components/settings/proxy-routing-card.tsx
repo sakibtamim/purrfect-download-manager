@@ -267,7 +267,7 @@ export function ProxyRoutingCard() {
         <Label htmlFor="proxy-default-mode" className="text-xs font-medium text-foreground">
           Default Route
         </Label>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2 min-w-0 max-w-full">
           <select
             id="proxy-default-mode"
             value={draft.defaultMode}
@@ -277,7 +277,7 @@ export function ProxyRoutingCard() {
                 defaultMode: e.target.value as ProxyDefaultMode,
               }))
             }
-            className="h-8 rounded-md border border-border bg-background px-2 text-xs text-foreground"
+            className="h-8 max-w-full min-w-0 rounded-md border border-border bg-background px-2 text-xs text-foreground"
           >
             <option value="direct">Direct</option>
             <option value="proxy">Specific Proxy</option>
@@ -293,7 +293,7 @@ export function ProxyRoutingCard() {
                   defaultProxyId: e.target.value || undefined,
                 }))
               }
-              className="h-8 rounded-md border border-border bg-background px-2 text-xs text-foreground"
+              className="h-8 max-w-full min-w-0 rounded-md border border-border bg-background px-2 text-xs text-foreground"
             >
               <option value="">Select proxy…</option>
               {draft.proxies.map((p) => (

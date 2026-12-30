@@ -12,7 +12,7 @@ export const SETTINGS_TABS: readonly SettingsTabMeta[] = [
   {
     id: "general",
     label: "General",
-    description: "Appearance, theme, and system tray behavior.",
+    description: "Appearance, theme, system tray, and keyboard shortcuts.",
   },
   {
     id: "downloads",
@@ -32,7 +32,7 @@ export const SETTINGS_TABS: readonly SettingsTabMeta[] = [
   {
     id: "advanced",
     label: "Advanced",
-    description: "Engine diagnostics, redacted logs, and updates.",
+    description: "App updates, engine status, and companion binaries.",
   },
 ] as const;
 

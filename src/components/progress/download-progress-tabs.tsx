@@ -7,6 +7,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Switch } from "@/components/ui/switch";
 import type { CompletionOptions } from "@/store/types";
+import { formatInvokeError } from "@/lib/diagnostics";
 import { clampSpeedLimitKbps } from "./progressHelpers";
 
 export interface SpeedLimiterTabProps {
@@ -41,7 +42,7 @@ export function SpeedLimiterTab({
       );
     } catch (err) {
       setStatus("error");
-      setMessage(err instanceof Error ? err.message : "Failed to update speed limit.");
+      setMessage(formatInvokeError(err, "Failed to update speed limit."));
     }
   };
 
@@ -138,7 +139,7 @@ export function CompletionOptionsTab({ options, onChange }: CompletionOptionsTab
       await onChange(next);
       setSaveMessage("Saved.");
     } catch (err) {
-      setSaveError(err instanceof Error ? err.message : "Failed to save completion options.");
+      setSaveError(formatInvokeError(err, "Failed to save completion options."));
     }
   };
 

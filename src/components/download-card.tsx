@@ -13,6 +13,7 @@ import { Button } from "@/components/ui/button";
 import { Play, Pause, X, FolderOpen, RefreshCw, Trash2, AlertCircle, ArrowUp, ArrowDown, Gauge } from "lucide-react";
 import { parseAria2LimitToKbps } from "@/components/progress/progressHelpers";
 import { cn, formatSpeed } from "@/lib/utils";
+import { formatInvokeError } from "@/lib/diagnostics";
 import { openProgressWindow } from "@/lib/platform";
 import {
   copyTextToClipboard,
@@ -63,7 +64,7 @@ export function DownloadCard({ download }: { download: Aria2Download }) {
     try {
       await redownload(download.gid);
     } catch (err) {
-      setActionError(err instanceof Error ? err.message : "Failed to restart download.");
+      setActionError(formatInvokeError(err, "Failed to restart download."));
     } finally {
       isRedownloadingRef.current = false;
       setIsRedownloading(false);
@@ -208,7 +209,7 @@ export function DownloadCard({ download }: { download: Aria2Download }) {
                     onClick={(e) => {
                       e.stopPropagation();
                       void moveDownloadPosition(download.gid, -1, "POS_CUR").catch((err) =>
-                        setActionError(err instanceof Error ? err.message : "Failed to reorder download.")
+                        setActionError(formatInvokeError(err, "Failed to reorder download."))
                       );
                     }}
                   >
@@ -223,7 +224,7 @@ export function DownloadCard({ download }: { download: Aria2Download }) {
                     onClick={(e) => {
                       e.stopPropagation();
                       void moveDownloadPosition(download.gid, 1, "POS_CUR").catch((err) =>
-                        setActionError(err instanceof Error ? err.message : "Failed to reorder download.")
+                        setActionError(formatInvokeError(err, "Failed to reorder download."))
                       );
                     }}
                   >
@@ -365,7 +366,7 @@ export function DownloadCard({ download }: { download: Aria2Download }) {
         onCopyPath={(path) => void copyTextToClipboard(path)}
         onMovePosition={(gid, pos, how) => {
           void moveDownloadPosition(gid, pos, how).catch((err) =>
-            setActionError(err instanceof Error ? err.message : "Failed to reorder download.")
+            setActionError(formatInvokeError(err, "Failed to reorder download."))
           );
         }}
         onDelete={() => setIsDeleteDialogOpen(true)}

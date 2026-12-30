@@ -38,6 +38,7 @@ import {
   revealDownloadInFolder,
 } from "@/lib/downloadUiHelpers";
 import { formatSpeed, type SpeedUnit } from "@/lib/utils";
+import { formatInvokeError } from "@/lib/diagnostics";
 
 export { resolveConnectionEndpoint };
 
@@ -203,7 +204,7 @@ function DownloadDetailsPanelContent({ selectedDownloadId }: { selectedDownloadI
     try {
       await redownload(download.gid);
     } catch (err) {
-      setActionError(err instanceof Error ? err.message : "Failed to restart download.");
+      setActionError(formatInvokeError(err, "Failed to restart download."));
     } finally {
       isRedownloadingRef.current = false;
       setIsRedownloading(false);
@@ -262,7 +263,7 @@ function DownloadDetailsPanelContent({ selectedDownloadId }: { selectedDownloadI
       setSpeedLimitInput(formatted);
       setLastCommittedSpeedLimit(formatted);
     } catch (err) {
-      setSpeedLimitError(err instanceof Error ? err.message : "Failed to update speed limit.");
+      setSpeedLimitError(formatInvokeError(err, "Failed to update speed limit."));
     } finally {
       isUpdatingSpeedLimitRef.current = false;
       setIsUpdatingSpeedLimit(false);

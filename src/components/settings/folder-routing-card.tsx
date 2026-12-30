@@ -109,14 +109,15 @@ export function FolderRoutingCard() {
   };
 
   useEffect(() => {
-    if (!isTauri() || configuredPaths.length === 0) {
+    if (!isTauri() || !configuredPathsKey) {
       return;
     }
+    const paths = configuredPathsKey.split("\n").filter(Boolean);
     let active = true;
     import("@tauri-apps/api/core")
       .then(async ({ invoke }) => {
         const nextInvalid: Record<string, string> = {};
-        for (const p of configuredPaths) {
+        for (const p of paths) {
           try {
             await invoke<string>("validate_download_folder", { path: p });
           } catch (err) {
@@ -133,7 +134,6 @@ export function FolderRoutingCard() {
     return () => {
       active = false;
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [configuredPathsKey]);
 
   const pickDirectory = async (title: string, fallback?: string): Promise<string | null> => {

@@ -80,7 +80,6 @@ export function DiagnosticsCard({
 }) {
   const isDesktop = isTauri();
   const techDetailsPanelId = useId();
-  const pathsPanelId = useId();
   const [report, setReport] = useState<DiagnosticsReport | null>(initialReport);
   const [loading, setLoading] = useState(false);
   const [diagError, setDiagError] = useState("");
@@ -548,7 +547,6 @@ export function DiagnosticsCard({
               onClick={() => setPathsOpen((prev) => !prev)}
               className="inline-flex items-center gap-1 rounded-md border border-border/60 bg-background/50 px-2 py-1 text-[11px] font-medium text-muted-foreground hover:text-foreground hover:bg-muted/60 transition-colors shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
               aria-expanded={pathsOpen}
-              aria-controls={pathsPanelId}
             >
               {pathsOpen ? (
                 <ChevronDown
@@ -578,7 +576,7 @@ export function DiagnosticsCard({
             </div>
           )}
 
-          <div id={pathsPanelId} className="divide-y divide-border/50">
+          <div className="divide-y divide-border/50">
             {report.binaries.map((bin) => {
               const Icon = getBinaryIcon(bin.name);
               const isYtdlp = bin.name === "yt-dlp";

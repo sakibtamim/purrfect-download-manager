@@ -40,7 +40,7 @@ Refined user experience for compact desktop viewports, modernized browser extens
 
 ## Milestone 3: Queue Recovery, Media Engine v2, Scheduler/Proxy & Power UX (Completed ✅ — `feat/milestone-3-phased`)
 
-Delivered across **13 atomic, independently reviewed commits** with **zero new dependencies** (`Cargo.toml`, `Cargo.lock`, `package.json`, and `pnpm-lock.yaml` untouched).
+Delivered across **32 atomic, independently reviewed commits** with **zero new dependencies** (`Cargo.toml`, `Cargo.lock`, `package.json`, and `pnpm-lock.yaml` untouched).
 
 ### Delivered Capabilities
 
@@ -58,12 +58,17 @@ Delivered across **13 atomic, independently reviewed commits** with **zero new d
   - `b3dd092` **HTTP/HTTPS Proxy Core & Credential Store**: Ordered domain rules, `0600` credential file store (`proxy-credentials.json`), authenticated loopback HTTP proxy forwarder for `aria2c`, `TempProxyConfigFile` (`0600`) for `yt-dlp`, rev-aware `range_proxy` cache, `net_security` integration, and SSRF target-vs-proxy separation.
 - **Phase 3D — Auto-Categories, Diagnostics, Managed `yt-dlp` Updater & Shortcuts**:
   - `1e0158f` **Per-Category Auto-Routing & `fs_ops` Whitelist**: Extension/domain/category rules, `fs_ops` root extraction, nested ancestor `is_root_dir` deletion guard, and cross-platform app-dir blocking.
-  - `b96584d` **Smart Filename Templates & Duplicate Detection**: 6 allowlisted tokens with traversal/control-char sanitization, plus non-blocking duplicate warning banner (Rename / Replace / Reveal).
-  - `f156a1d` **Diagnostics Panel & Managed `yt-dlp` Updater**: 200-entry redacted ring buffer, 2s subprocess probes, read-only PDM release check, and pure-Rust FIPS 180-4 SHA-256 managed `yt-dlp` updater (host-pinned GitHub HTTPS + release-download prefix check, `0700`/`0600` atomic swap, parent-dir symlink & writable-bit guards).
+  - `b96584d` **Smart Filename Templates & Duplicate Detection**: 6 allowlisted tokens with traversal/control-char sanitization, plus non-blocking duplicate warning banner (Rename / Replace List Entry / Reveal).
+  - `f156a1d` **Diagnostics Panel & Managed `yt-dlp` Updater**: Internal backend 200-entry redacted ring buffer (local timestamps, no `Z`), 2s subprocess probes, read-only PDM release check, and pure-Rust FIPS 180-4 SHA-256 managed `yt-dlp` updater (host-pinned GitHub HTTPS + `release-assets.githubusercontent.com` + release-download prefix check, `0700`/`0600` atomic swap, parent-dir symlink & writable-bit guards).
   - `054d8d2` **Keyboard Shortcuts & Command Palette**: `Ctrl/Cmd+K/N/F`, `Space`, `Delete`, layered `Escape`, and globally mounted `DeleteDownloadDialog`.
+- **Post-Phase Polish & Hardening**:
+  - **Settings Sub-Tabs & Pinned Header**: 5 hash-routed Settings tabs (`General`, `Downloads`, `Network`, `Extension`, `Advanced`) in a pinned flex-column header.
+  - **Customizable Keyboard Shortcuts**: Keycap recorder with conflict checks and per-shortcut/global reset.
+  - **Friendly Advanced Tab & Add Download Cleanup**: Collapsed to 2 scannable cards with raw ports/paths behind technical toggles (removed on-screen log viewer, `Copy report`, and manual `Refresh` buttons; local timestamps without `Z`), plus removed manual checksum input from the Add Download modal.
+  - **Security & Race Hardening**: Proxy bounds (`MAX_PROXIES = 64`, `MAX_RULES = 256`, `MAX_CREDENTIALS_BYTES = 128 KiB`), stale-revision forwarder TOCTOU fix (`insert_forwarder_checked`), fail-closed `TempProxyConfigFile`, bounded yt-dlp maps, mux/sidecar race closures, and `formatInvokeError` surfacing across UI actions.
 
 ### Verification Baseline (Milestone 3)
-- **Automated Tests**: 487 Vitest tests (48/48 files) and 146 Rust unit tests (`0` failed, `0` ignored).
+- **Automated Tests**: 518 Vitest tests (50/50 files) and 157 Rust unit tests (`0` failed, `0` ignored).
 - **Static Quality & Build**: `pnpm lint`, `pnpm typecheck`, `pnpm build` (`14/14` static pages), and `cargo clippy --manifest-path src-tauri/Cargo.toml -- -D warnings` clean.
 
 ### Deferred & Dependency-Gated Scope
