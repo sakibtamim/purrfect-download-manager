@@ -202,6 +202,8 @@ pub fn run() {
             fs_ops::check_downloaded_file_exists,
             fs_ops::open_file,
             fs_ops::reveal_in_folder,
+            fs_ops::import_queue_file,
+            fs_ops::export_queue_file,
             desktop::raise_window,
             desktop::open_progress_window,
             single_instance::take_pending_startup_action,

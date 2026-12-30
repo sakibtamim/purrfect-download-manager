@@ -732,6 +732,358 @@ pub fn check_downloaded_file_exists(app: tauri::AppHandle, path: String) -> bool
     check_file_exists_in_allowed_roots(&path, &allowed_roots)
 }
 
+pub const MAX_QUEUE_FILE_BYTES: usize = 2 * 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct QueueFileContent {
+    pub name: String,
+    pub content: String,
+}
+
+fn normalize_queue_format(format: &str) -> Result<&'static str, String> {
+    match format.trim().to_ascii_lowercase().as_str() {
+        "txt" => Ok("txt"),
+        "json" => Ok("json"),
+        _ => Err("Unsupported queue format. Expected 'txt' or 'json'.".to_string()),
+    }
+}
+
+fn validate_queue_file_extension(
+    path: &std::path::Path,
+    expected_ext: Option<&str>,
+) -> Result<String, String> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .ok_or_else(|| "Queue file must have a .txt or .json extension.".to_string())?;
+    if ext != "txt" && ext != "json" {
+        return Err("Queue file must have a .txt or .json extension.".to_string());
+    }
+    if let Some(expected) = expected_ext {
+        if ext != expected {
+            return Err(format!("Queue file extension must be .{}.", expected));
+        }
+    }
+    Ok(ext)
+}
+
+fn is_path_inside_dir(path: &std::path::Path, dir: &std::path::Path) -> bool {
+    let canon_dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+    path == canon_dir || path.starts_with(&canon_dir)
+}
+
+fn collect_app_data_dirs(app: &tauri::AppHandle) -> Vec<std::path::PathBuf> {
+    let mut dirs = Vec::new();
+    for candidate in [
+        app.path().app_local_data_dir().ok(),
+        app.path().app_config_dir().ok(),
+        app.path().app_data_dir().ok(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if !dirs.contains(&candidate) {
+            dirs.push(candidate);
+        }
+    }
+    dirs
+}
+
+fn is_direct_home_dir(dir: &std::path::Path, home_dir: Option<&std::path::Path>) -> bool {
+    if let Some(h) = home_dir {
+        if dir == h {
+            return true;
+        }
+    }
+    if let Some(home_env) = std::env::var("HOME")
+        .or_else(|_| std::env::var("USERPROFILE"))
+        .ok()
+        .and_then(|h| std::path::PathBuf::from(h).canonicalize().ok())
+    {
+        if dir == home_env {
+            return true;
+        }
+    }
+    false
+}
+
+fn validate_queue_file_path(
+    path: &std::path::Path,
+    expected_ext: Option<&str>,
+    app_dirs: &[std::path::PathBuf],
+    home_dir: Option<&std::path::Path>,
+) -> Result<std::path::PathBuf, String> {
+    let raw = path.as_os_str().to_string_lossy();
+    if raw.trim().is_empty() || raw.chars().any(|c| c.is_control()) {
+        return Err("Invalid queue file path.".to_string());
+    }
+    if !path.is_absolute() {
+        return Err("Queue file path must be absolute.".to_string());
+    }
+    let file_name = path
+        .file_name()
+        .ok_or_else(|| "Queue file path must point to a file.".to_string())?;
+    validate_queue_file_extension(path, expected_ext)?;
+
+    // Reject symlinks directly without following them.
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err("Refusing to access symbolic link for queue file.".to_string());
+        }
+        if !meta.file_type().is_file() {
+            return Err("Queue file path must refer to a regular file.".to_string());
+        }
+    }
+
+    let parent = path
+        .parent()
+        .ok_or_else(|| "Queue file path has no parent directory.".to_string())?;
+    let canon_parent = parent
+        .canonicalize()
+        .map_err(|e| format!("Failed to resolve queue file directory: {}", e))?;
+
+    let is_home_root = is_direct_home_dir(&canon_parent, home_dir);
+    if !is_home_root && is_forbidden_download_root(&canon_parent, home_dir) {
+        return Err("Refusing to access queue file inside a restricted system directory.".to_string());
+    }
+    for app_dir in app_dirs {
+        if is_path_inside_dir(&canon_parent, app_dir) || is_path_inside_dir(path, app_dir) {
+            return Err("Refusing to access queue file inside application data directory.".to_string());
+        }
+    }
+
+    let safe_path = canon_parent.join(file_name);
+    if let Ok(meta) = std::fs::symlink_metadata(&safe_path) {
+        if meta.file_type().is_symlink() {
+            return Err("Refusing to access symbolic link for queue file.".to_string());
+        }
+        if !meta.file_type().is_file() {
+            return Err("Queue file path must refer to a regular file.".to_string());
+        }
+    }
+    if safe_path.exists() {
+        let canon_file = safe_path
+            .canonicalize()
+            .map_err(|e| format!("Failed to resolve queue file path: {}", e))?;
+        if is_forbidden_download_root(&canon_file, home_dir) {
+            return Err("Refusing to access queue file at a restricted path.".to_string());
+        }
+        for app_dir in app_dirs {
+            if is_path_inside_dir(&canon_file, app_dir) {
+                return Err(
+                    "Refusing to access queue file inside application data directory.".to_string(),
+                );
+            }
+        }
+    }
+
+    Ok(safe_path)
+}
+
+fn read_bounded_queue_file(
+    path: &std::path::Path,
+    app_dirs: &[std::path::PathBuf],
+    home_dir: Option<&std::path::Path>,
+) -> Result<QueueFileContent, String> {
+    use std::io::Read;
+
+    let safe_path = validate_queue_file_path(path, None, app_dirs, home_dir)?;
+
+    let mut open_opts = std::fs::OpenOptions::new();
+    open_opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open_opts.custom_flags(libc::O_NOFOLLOW);
+    }
+
+    let file = open_opts
+        .open(&safe_path)
+        .map_err(|e| format!("Failed to open queue file: {}", e))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("Failed to inspect queue file: {}", e))?;
+    if !meta.file_type().is_file() {
+        return Err("Selected queue path is not a regular file.".to_string());
+    }
+    if meta.len() > MAX_QUEUE_FILE_BYTES as u64 {
+        return Err("Queue file exceeds maximum allowed size of 2 MB.".to_string());
+    }
+
+    let mut buf = Vec::new();
+    file.take((MAX_QUEUE_FILE_BYTES + 1) as u64)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("Failed to read queue file: {}", e))?;
+    if buf.len() > MAX_QUEUE_FILE_BYTES {
+        return Err("Queue file exceeds maximum allowed size of 2 MB.".to_string());
+    }
+
+    let content =
+        String::from_utf8(buf).map_err(|_| "Queue file must be valid UTF-8 text.".to_string())?;
+    let name = safe_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("queue")
+        .to_string();
+
+    Ok(QueueFileContent { name, content })
+}
+
+fn write_bounded_queue_file(
+    path: &std::path::Path,
+    content: &str,
+    format: &str,
+    app_dirs: &[std::path::PathBuf],
+    home_dir: Option<&std::path::Path>,
+) -> Result<(), String> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    let fmt = normalize_queue_format(format)?;
+    if content.len() > MAX_QUEUE_FILE_BYTES {
+        return Err("Queue export exceeds maximum allowed size of 2 MB.".to_string());
+    }
+
+    let safe_path = validate_queue_file_path(path, Some(fmt), app_dirs, home_dir)?;
+
+    let parent = safe_path
+        .parent()
+        .ok_or_else(|| "Queue export path has no parent directory.".to_string())?;
+    let tmp_name = format!(
+        ".pdm-queue-{}-{}.tmp",
+        std::process::id(),
+        TMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+    );
+    let tmp_path = parent.join(tmp_name);
+
+    let mut open_opts = std::fs::OpenOptions::new();
+    open_opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open_opts.mode(0o600);
+    }
+
+    let write_res = (|| -> Result<(), String> {
+        let mut file = open_opts
+            .open(&tmp_path)
+            .map_err(|e| format!("Failed to create temporary export file: {}", e))?;
+        file.write_all(content.as_bytes())
+            .map_err(|e| format!("Failed to write queue export file: {}", e))?;
+        file.flush()
+            .map_err(|e| format!("Failed to flush queue export file: {}", e))?;
+        file.sync_all()
+            .map_err(|e| format!("Failed to sync queue export file: {}", e))?;
+        drop(file);
+
+        // Re-check destination is not a symlink immediately before rename.
+        if let Ok(meta) = std::fs::symlink_metadata(&safe_path) {
+            if meta.file_type().is_symlink() {
+                return Err("Refusing to overwrite a symbolic link.".to_string());
+            }
+            if !meta.file_type().is_file() {
+                return Err("Queue export destination is not a regular file.".to_string());
+            }
+        }
+
+        std::fs::rename(&tmp_path, &safe_path)
+            .map_err(|e| format!("Failed to finalize queue export file: {}", e))?;
+        Ok(())
+    })();
+
+    if write_res.is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+    write_res
+}
+
+fn ensure_queue_export_extension(mut path: std::path::PathBuf, fmt: &str) -> std::path::PathBuf {
+    if path.extension().is_none() {
+        path.set_extension(fmt);
+    }
+    path
+}
+
+#[tauri::command]
+pub async fn import_queue_file(app: tauri::AppHandle) -> Result<Option<QueueFileContent>, String> {
+    use tauri_plugin_dialog::DialogExt;
+
+    let app_dirs = collect_app_data_dirs(&app);
+    let home_dir = app.path().home_dir().ok().and_then(|p| p.canonicalize().ok());
+
+    tauri::async_runtime::spawn_blocking(move || {
+        let Some(picked) = app
+            .dialog()
+            .file()
+            .set_title("Import Download Queue")
+            .add_filter("Queue files", &["txt", "json"])
+            .blocking_pick_file()
+        else {
+            return Ok(None);
+        };
+
+        let path = picked
+            .into_path()
+            .map_err(|e| format!("Invalid selected queue file path: {}", e))?;
+        read_bounded_queue_file(&path, &app_dirs, home_dir.as_deref()).map(Some)
+    })
+    .await
+    .map_err(|e| format!("Queue import task failed: {}", e))?
+}
+
+#[tauri::command]
+pub async fn export_queue_file(
+    app: tauri::AppHandle,
+    content: String,
+    format: String,
+) -> Result<bool, String> {
+    use tauri_plugin_dialog::DialogExt;
+
+    let fmt = normalize_queue_format(&format)?;
+    if content.len() > MAX_QUEUE_FILE_BYTES {
+        return Err("Queue export exceeds maximum allowed size of 2 MB.".to_string());
+    }
+
+    let app_dirs = collect_app_data_dirs(&app);
+    let home_dir = app.path().home_dir().ok().and_then(|p| p.canonicalize().ok());
+
+    tauri::async_runtime::spawn_blocking(move || {
+        let default_name = if fmt == "json" {
+            "pdm-queue.json"
+        } else {
+            "pdm-queue.txt"
+        };
+        let label = if fmt == "json" {
+            "JSON queue file"
+        } else {
+            "Text URL list"
+        };
+
+        let Some(picked) = app
+            .dialog()
+            .file()
+            .set_title("Export Download Queue")
+            .set_file_name(default_name)
+            .add_filter(label, &[fmt])
+            .blocking_save_file()
+        else {
+            return Ok(false);
+        };
+
+        let raw_path = picked
+            .into_path()
+            .map_err(|e| format!("Invalid queue export destination path: {}", e))?;
+        let target_path = ensure_queue_export_extension(raw_path, fmt);
+        write_bounded_queue_file(&target_path, &content, fmt, &app_dirs, home_dir.as_deref())?;
+        Ok(true)
+    })
+    .await
+    .map_err(|e| format!("Queue export task failed: {}", e))?
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1222,5 +1574,172 @@ mod tests {
         assert_eq!(cmd.get_program(), "xdg-open");
         let args: Vec<&std::ffi::OsStr> = cmd.get_args().collect();
         assert_eq!(args, vec![target.as_os_str()]);
+    }
+
+    struct TempTestDir(std::path::PathBuf);
+
+    impl TempTestDir {
+        fn new(label: &str) -> Self {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "pdm_queue_test_{}_{}_{}",
+                label,
+                std::process::id(),
+                COUNTER.fetch_add(1, Ordering::Relaxed)
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempTestDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn test_queue_file_import_export_valid_roundtrip() {
+        let tmp = TempTestDir::new("roundtrip");
+        let home = tmp.0.join("home");
+        let app_data = tmp.0.join("app_data");
+        let docs = home.join("Documents");
+        fs::create_dir_all(&docs).unwrap();
+        fs::create_dir_all(&app_data).unwrap();
+        let home_canon = home.canonicalize().unwrap();
+        let app_dirs = vec![app_data.clone()];
+
+        let txt_path = docs.join("links.TXT");
+        write_bounded_queue_file(
+            &txt_path,
+            "https://example.com/a.zip\n",
+            "txt",
+            &app_dirs,
+            Some(&home_canon),
+        )
+        .unwrap();
+        let loaded_txt = read_bounded_queue_file(&txt_path, &app_dirs, Some(&home_canon)).unwrap();
+        assert_eq!(loaded_txt.name, "links.TXT");
+        assert_eq!(loaded_txt.content, "https://example.com/a.zip\n");
+
+        let json_path = ensure_queue_export_extension(docs.join("queue"), "json");
+        assert_eq!(json_path.extension().and_then(|e| e.to_str()), Some("json"));
+        let json_payload = r#"{"version":1,"items":[{"url":"https://example.com/b.bin"}]}"#;
+        write_bounded_queue_file(
+            &json_path,
+            json_payload,
+            "JSON",
+            &app_dirs,
+            Some(&home_canon),
+        )
+        .unwrap();
+        let loaded_json =
+            read_bounded_queue_file(&json_path, &app_dirs, Some(&home_canon)).unwrap();
+        assert_eq!(loaded_json.name, "queue.json");
+        assert_eq!(loaded_json.content, json_payload);
+    }
+
+    #[test]
+    fn test_queue_file_allows_direct_home_and_returns_canonical_path() {
+        let tmp = TempTestDir::new("home_direct");
+        let home = tmp.0.join("home");
+        fs::create_dir_all(&home).unwrap();
+        let home_canon = home.canonicalize().unwrap();
+
+        let direct_home_file = home_canon.join("pdm-queue.json");
+        let validated =
+            validate_queue_file_path(&direct_home_file, Some("json"), &[], Some(&home_canon))
+                .unwrap();
+        assert_eq!(validated, direct_home_file);
+
+        let payload = r#"{"version":1,"items":[]}"#;
+        write_bounded_queue_file(&direct_home_file, payload, "json", &[], Some(&home_canon))
+            .unwrap();
+        let loaded = read_bounded_queue_file(&direct_home_file, &[], Some(&home_canon)).unwrap();
+        assert_eq!(loaded.name, "pdm-queue.json");
+        assert_eq!(loaded.content, payload);
+
+        #[cfg(unix)]
+        {
+            let etc_file = std::path::Path::new("/etc/pdm-queue.json");
+            assert!(
+                validate_queue_file_path(etc_file, Some("json"), &[], Some(&home_canon)).is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn test_queue_file_rejects_bad_extensions_formats_and_size_caps() {
+        let tmp = TempTestDir::new("limits");
+        let docs = tmp.0.join("docs");
+        fs::create_dir_all(&docs).unwrap();
+
+        let bad_ext = docs.join("links.sh");
+        fs::write(&bad_ext, "echo hi").unwrap();
+        assert!(read_bounded_queue_file(&bad_ext, &[], None).is_err());
+        assert!(write_bounded_queue_file(&bad_ext, "x", "txt", &[], None).is_err());
+        assert!(write_bounded_queue_file(&docs.join("a.txt"), "x", "xml", &[], None).is_err());
+
+        let oversized_path = docs.join("big.txt");
+        let oversized = "a".repeat(MAX_QUEUE_FILE_BYTES + 1);
+        assert!(write_bounded_queue_file(&oversized_path, &oversized, "txt", &[], None).is_err());
+        assert!(!oversized_path.exists());
+
+        fs::write(&oversized_path, oversized.as_bytes()).unwrap();
+        assert!(read_bounded_queue_file(&oversized_path, &[], None).is_err());
+
+        let invalid_utf8 = docs.join("bad_utf8.txt");
+        fs::write(&invalid_utf8, [0xff_u8, 0xfe_u8]).unwrap();
+        assert!(read_bounded_queue_file(&invalid_utf8, &[], None).is_err());
+    }
+
+    #[test]
+    fn test_queue_file_rejects_all_app_dirs_and_forbidden_roots() {
+        let tmp = TempTestDir::new("roots");
+        let home = tmp.0.join("home");
+        let app_local = home.join("app_local_data");
+        let app_config = home.join("app_config");
+        let app_roaming = home.join("app_roaming_data");
+        let ssh_dir = home.join(".ssh");
+        fs::create_dir_all(&app_local).unwrap();
+        fs::create_dir_all(&app_config).unwrap();
+        fs::create_dir_all(&app_roaming).unwrap();
+        fs::create_dir_all(&ssh_dir).unwrap();
+        let home_canon = home.canonicalize().unwrap();
+        let app_dirs = vec![app_local.clone(), app_config.clone(), app_roaming.clone()];
+
+        for blocked_dir in [&app_local, &app_config, &app_roaming, &ssh_dir] {
+            let file_path = blocked_dir.join("queue.json");
+            fs::write(&file_path, "{}").unwrap();
+            assert!(
+                read_bounded_queue_file(&file_path, &app_dirs, Some(&home_canon)).is_err(),
+                "expected read to be blocked inside {:?}",
+                blocked_dir
+            );
+            assert!(
+                write_bounded_queue_file(&file_path, "{}", "json", &app_dirs, Some(&home_canon))
+                    .is_err(),
+                "expected write to be blocked inside {:?}",
+                blocked_dir
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_queue_file_rejects_symlinks_on_import_and_export() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = TempTestDir::new("symlink");
+        let target = tmp.0.join("real.txt");
+        let link = tmp.0.join("link.txt");
+        fs::write(&target, "https://example.com/secret").unwrap();
+        symlink(&target, &link).unwrap();
+
+        assert!(read_bounded_queue_file(&link, &[], None).is_err());
+        assert!(write_bounded_queue_file(&link, "overwrite", "txt", &[], None).is_err());
+        assert_eq!(fs::read_to_string(&target).unwrap(), "https://example.com/secret");
     }
 }

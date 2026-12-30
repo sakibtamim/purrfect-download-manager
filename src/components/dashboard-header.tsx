@@ -3,6 +3,13 @@
 import { useAppStore } from "@/store";
 import { useThemeStore } from "@/store/themeStore";
 import { aria2Client } from "@/lib/aria2Client";
+import { isTauri } from "@/lib/platform";
+import {
+  parseQueueFileContent,
+  serializeQueueJson,
+  serializeQueueTxt,
+  type QueueFileContent,
+} from "@/lib/queueImportExport";
 import {
   Activity,
   DownloadCloud,
@@ -15,8 +22,11 @@ import {
   Moon,
   Cat,
   AlertCircle,
+  FileDown,
+  FileUp,
+  ArrowUpDown,
 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Button } from "./ui/button";
 import {
   Dialog,
@@ -42,6 +52,7 @@ export function DashboardHeader() {
   const engineStatus = useAppStore((state) => state.engineStatus);
   const engineError = useAppStore((state) => state.engineError);
   const setAddDownloadOpen = useAppStore((state) => state.setAddDownloadOpen);
+  const stageBatch = useAppStore((state) => state.stageBatch);
 
   const resolvedTheme = useThemeStore((state) => state.resolvedTheme);
   const setTheme = useThemeStore((state) => state.setTheme);
@@ -50,6 +61,10 @@ export function DashboardHeader() {
   const [confirmClearOpen, setConfirmClearOpen] = useState(false);
   const [isClearing, setIsClearing] = useState(false);
   const [clearError, setClearError] = useState("");
+  const [queueMenuOpen, setQueueMenuOpen] = useState(false);
+  const [queueBusy, setQueueBusy] = useState(false);
+  const [queueNotice, setQueueNotice] = useState<{ kind: "ok" | "error"; text: string } | null>(null);
+  const queueMenuRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     let isMounted = true;
@@ -73,6 +88,93 @@ export function DashboardHeader() {
     };
   }, []);
 
+  useEffect(() => {
+    if (!queueMenuOpen) return;
+    const handlePointerDown = (e: MouseEvent) => {
+      if (queueMenuRef.current && !queueMenuRef.current.contains(e.target as Node)) {
+        setQueueMenuOpen(false);
+      }
+    };
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setQueueMenuOpen(false);
+    };
+    document.addEventListener("mousedown", handlePointerDown);
+    document.addEventListener("keydown", handleKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", handlePointerDown);
+      document.removeEventListener("keydown", handleKeyDown);
+    };
+  }, [queueMenuOpen]);
+
+  useEffect(() => {
+    if (!queueNotice) return;
+    const timer = window.setTimeout(() => setQueueNotice(null), 4000);
+    return () => window.clearTimeout(timer);
+  }, [queueNotice]);
+
+  const handleImportQueue = async () => {
+    setQueueMenuOpen(false);
+    if (!isTauri()) {
+      setQueueNotice({ kind: "error", text: "Import requires the desktop app." });
+      return;
+    }
+    setQueueBusy(true);
+    try {
+      const { invoke } = await import("@tauri-apps/api/core");
+      const file = await invoke<QueueFileContent | null>("import_queue_file");
+      if (!file) return;
+      const parsed = parseQueueFileContent(file.name, file.content);
+      if (parsed.items.length === 0) {
+        setQueueNotice({
+          kind: "error",
+          text: `No valid URLs in ${file.name}${parsed.rejectedCount > 0 ? ` (${parsed.rejectedCount} rejected)` : ""}.`,
+        });
+        return;
+      }
+      stageBatch({ urls: parsed.items });
+      setQueueNotice({
+        kind: "ok",
+        text: `Staged ${parsed.items.length} URL(s)${parsed.rejectedCount > 0 ? ` (${parsed.rejectedCount} skipped)` : ""}.`,
+      });
+    } catch (err) {
+      setQueueNotice({ kind: "error", text: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setQueueBusy(false);
+    }
+  };
+
+  const handleExportQueue = async (format: "txt" | "json") => {
+    setQueueMenuOpen(false);
+    if (!isTauri()) {
+      setQueueNotice({ kind: "error", text: "Export requires the desktop app." });
+      return;
+    }
+    const { active, completed, failed, downloadMetadata } = useAppStore.getState();
+    const allDownloads = [...active, ...completed, ...failed];
+    const txtPreview = serializeQueueTxt(allDownloads, downloadMetadata);
+    if (!txtPreview) {
+      setQueueNotice({ kind: "error", text: "No exportable HTTP/HTTPS URLs in queue." });
+      return;
+    }
+    const content =
+      format === "json"
+        ? serializeQueueJson(allDownloads, downloadMetadata)
+        : txtPreview;
+
+    setQueueBusy(true);
+    try {
+      const { invoke } = await import("@tauri-apps/api/core");
+      const saved = await invoke<boolean>("export_queue_file", { content, format });
+      if (saved) {
+        setQueueNotice({ kind: "ok", text: `Exported queue as .${format}.` });
+      }
+    } catch (err) {
+      setQueueNotice({ kind: "error", text: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setQueueBusy(false);
+    }
+  };
+
   const hasLiveSpeed = (Number(globalSpeed) || 0) > 0;
 
   const handleConfirmClear = async () => {
@@ -89,25 +191,31 @@ export function DashboardHeader() {
   };
 
   return (
-    <header className="h-12 shrink-0 flex items-center justify-between gap-3 px-3.5 bg-background/90 glass border-b border-border select-none">
+    <header className="relative h-12 shrink-0 flex items-center justify-between gap-1.5 px-2.5 lg:px-3.5 bg-background/90 glass border-b border-border select-none">
       {/* Left: Active badge + Queue actions */}
-      <div className="flex items-center gap-2">
-        <div className="flex items-center gap-1.5 px-2 py-1 rounded-md bg-primary/10 text-primary border border-primary/20 text-xs font-medium shrink-0">
+      <div className="flex items-center gap-1 lg:gap-1.5 min-w-0">
+        <div
+          className="flex items-center gap-1 px-1.5 lg:px-2 py-1 rounded-md bg-primary/10 text-primary border border-primary/20 text-xs font-medium shrink-0"
+          title={`Active downloads: ${activeCount}`}
+        >
           <DownloadCloud className="h-3.5 w-3.5 shrink-0" />
-          <span>Active: <strong className="font-semibold">{activeCount}</strong></span>
+          <span>
+            <span className="hidden lg:inline">Active: </span>
+            <strong className="font-semibold">{activeCount}</strong>
+          </span>
         </div>
 
         {engineStatus === "error" && (
           <div
-            className="flex items-center gap-1.5 px-2 py-1 rounded-md bg-destructive/15 text-destructive border border-destructive/30 text-xs font-semibold shrink-0"
+            className="flex items-center gap-1 px-1.5 lg:px-2 py-1 rounded-md bg-destructive/15 text-destructive border border-destructive/30 text-xs font-semibold shrink-0"
             title={engineError || "Engine connection failure"}
           >
             <AlertCircle className="h-3.5 w-3.5 shrink-0" />
-            <span>Engine Offline</span>
+            <span className="hidden lg:inline">Engine Offline</span>
           </div>
         )}
 
-        <div className="flex items-center gap-0.5">
+        <div className="flex items-center gap-0.5 shrink-0">
           <Button
             variant="ghost"
             size="icon-sm"
@@ -142,24 +250,76 @@ export function DashboardHeader() {
           >
             <Trash2 className="h-3.5 w-3.5" />
           </Button>
+
+          <div ref={queueMenuRef} className="relative">
+            <Button
+              variant="ghost"
+              size="icon-sm"
+              className="text-muted-foreground hover:text-foreground"
+              title="Import / Export Queue"
+              aria-label="Import or export queue"
+              aria-expanded={queueMenuOpen}
+              aria-haspopup="menu"
+              disabled={queueBusy}
+              onClick={() => setQueueMenuOpen((prev) => !prev)}
+            >
+              <ArrowUpDown className="h-3.5 w-3.5" />
+            </Button>
+
+            {queueMenuOpen && (
+              <div
+                role="menu"
+                className="absolute left-0 top-full mt-1.5 z-50 w-48 rounded-md border border-border bg-card shadow-lg p-1 text-xs"
+              >
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => void handleImportQueue()}
+                  className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded text-left text-foreground hover:bg-muted transition-colors"
+                >
+                  <FileUp className="h-3.5 w-3.5 text-muted-foreground shrink-0" />
+                  <span>Import Queue (.txt/.json)</span>
+                </button>
+                <div className="my-1 h-px bg-border" />
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => void handleExportQueue("txt")}
+                  className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded text-left text-foreground hover:bg-muted transition-colors"
+                >
+                  <FileDown className="h-3.5 w-3.5 text-muted-foreground shrink-0" />
+                  <span>Export Queue (.txt)</span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => void handleExportQueue("json")}
+                  className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded text-left text-foreground hover:bg-muted transition-colors"
+                >
+                  <FileDown className="h-3.5 w-3.5 text-muted-foreground shrink-0" />
+                  <span>Export Queue (.json)</span>
+                </button>
+              </div>
+            )}
+          </div>
         </div>
       </div>
 
       {/* Right: Live speed, speed limit, theme toggles, Add Download */}
-      <div className="flex items-center gap-2">
-        <div className="flex items-center gap-1.5 px-2 py-1 rounded-md bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border border-emerald-500/20 text-xs font-semibold shrink-0">
+      <div className="flex items-center gap-1 lg:gap-1.5 shrink-0">
+        <div className="flex items-center gap-1 px-1.5 lg:px-2 py-1 rounded-md bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border border-emerald-500/20 text-xs font-semibold shrink-0 whitespace-nowrap">
           <Activity className={cn("h-3.5 w-3.5 shrink-0", hasLiveSpeed && "animate-pulse")} />
           <span>{formatSpeed(globalSpeed, speedUnit)}</span>
         </div>
 
-        <div className="flex items-center bg-muted/50 rounded-md border border-border px-2 py-0.5 focus-within:border-primary/50 focus-within:ring-1 focus-within:ring-primary/20 transition-all text-xs h-7">
+        <div className="flex items-center bg-muted/50 rounded-md border border-border px-1.5 lg:px-2 py-0.5 focus-within:border-primary/50 focus-within:ring-1 focus-within:ring-primary/20 transition-all text-xs h-7">
           <Gauge className="w-3.5 h-3.5 text-muted-foreground mr-1 shrink-0" />
           <input
             type="number"
             min="0"
-            placeholder="Limit (KB/s)"
+            placeholder="KB/s"
             aria-label="Download speed limit in kilobytes per second"
-            className="bg-transparent border-none outline-none text-xs text-foreground placeholder:text-muted-foreground/60 w-18"
+            className="bg-transparent border-none outline-none text-xs text-foreground placeholder:text-muted-foreground/60 w-12 lg:w-18"
             value={limitInput}
             onChange={(e) => setLimitInput(e.target.value)}
             onBlur={(e) => {
@@ -176,7 +336,7 @@ export function DashboardHeader() {
           />
         </div>
 
-        <div className="w-px h-4 bg-border shrink-0" />
+        <div className="w-px h-4 bg-border shrink-0 hidden sm:block" />
 
         <div className="flex items-center gap-0.5">
           <Button
@@ -205,11 +365,32 @@ export function DashboardHeader() {
           </Button>
         </div>
 
-        <Button size="sm" className="gap-1.5 shadow-sm text-xs" onClick={() => setAddDownloadOpen(true)}>
-          <Plus className="h-3.5 w-3.5" />
-          New Download
+        <Button
+          size="sm"
+          className="gap-1.5 shadow-sm text-xs px-2 lg:px-3"
+          title="New Download"
+          aria-label="New Download"
+          onClick={() => setAddDownloadOpen(true)}
+        >
+          <Plus className="h-3.5 w-3.5 shrink-0" />
+          <span className="hidden lg:inline">New Download</span>
         </Button>
       </div>
+
+      {queueNotice && (
+        <div
+          role={queueNotice.kind === "error" ? "alert" : "status"}
+          className={cn(
+            "absolute right-3.5 top-full mt-1.5 z-50 rounded-md border px-2.5 py-1.5 text-xs shadow-md max-w-xs truncate",
+            queueNotice.kind === "error"
+              ? "bg-card border-destructive/40 text-destructive"
+              : "bg-card border-emerald-500/40 text-emerald-600 dark:text-emerald-400"
+          )}
+          title={queueNotice.text}
+        >
+          {queueNotice.text}
+        </div>
+      )}
 
       <Dialog open={confirmClearOpen} onOpenChange={setConfirmClearOpen}>
         <DialogContent>
