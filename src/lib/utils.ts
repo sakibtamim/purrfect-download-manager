@@ -235,6 +235,26 @@ export function isSafeHttpUrl(rawUrl: string): boolean {
   }
 }
 
+/**
+ * Checks whether rawUrl is an http: or https: loopback range-proxy URL targeting `/stream/...`.
+ */
+export function isLoopbackRangeProxyUrl(rawUrl: string): boolean {
+  if (typeof rawUrl !== 'string') return false;
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return false;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+    const host = parsed.hostname.toLowerCase();
+    return (
+      (host === '127.0.0.1' || host === '::1' || host === '[::1]') &&
+      parsed.pathname.startsWith('/stream/')
+    );
+  } catch {
+    return false;
+  }
+}
+
 function parseIpv4Octets(ip: string): [number, number, number, number] | null {
   const parts = ip.split('.');
   if (parts.length !== 4) return null;

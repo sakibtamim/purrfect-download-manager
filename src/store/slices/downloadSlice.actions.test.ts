@@ -883,4 +883,103 @@ describe('setDownloadSpeedLimit and moveDownloadPosition', () => {
     expect(changePosSpy).toHaveBeenCalledWith('q-1', -1, 'POS_CUR');
     expect(fetchSpy).toHaveBeenCalledTimes(1);
   });
+
+  it('remaps matching subtitleTracks entry when refreshDownloadAddress migrates a stopped download', async () => {
+    const subDl = makeTask({ gid: 'sub-old', status: 'error' });
+    await seedMeta({
+      'sub-old': {
+        totalLength: '1024',
+        completedLength: '0',
+      },
+    });
+    vi.spyOn(aria2Client, 'addUri').mockResolvedValue('sub-new');
+    vi.spyOn(aria2Client, 'removeDownloadResult').mockResolvedValue('OK');
+
+    const useTestStore = createDownloadTestStore({
+      failed: [subDl],
+      pendingMuxes: [
+        {
+          videoGid: 'vid-1',
+          audioGid: 'aud-1',
+          finalFilename: 'Movie.mp4',
+          status: 'waiting',
+          audioTracks: [{ gid: 'aud-1', language: 'eng', label: 'English' }],
+          subtitleTracks: [
+            { gid: 'sub-old', lang: 'en', language: 'eng', label: 'English', ext: 'srt' },
+            { gid: 'sub-keep', lang: 'es', language: 'spa', label: 'Spanish', ext: 'srt' },
+          ],
+        },
+      ],
+      downloadMetadata: {
+        'sub-old': {
+          downloadUrl: 'https://cdn.example.com/old.srt',
+        },
+      },
+    });
+
+    const newGid = await useTestStore
+      .getState()
+      .refreshDownloadAddress('sub-old', 'https://cdn.example.com/new.srt');
+
+    expect(newGid).toBe('sub-new');
+    const updatedMux = useTestStore.getState().pendingMuxes[0];
+    expect(updatedMux.videoGid).toBe('vid-1');
+    expect(updatedMux.audioGid).toBe('aud-1');
+    expect(updatedMux.subtitleTracks?.map((t) => t.gid)).toEqual(['sub-new', 'sub-keep']);
+  });
+
+  it('rejects synthetic ytdlp:* GIDs in refreshDownloadAddress, setDownloadSpeedLimit, and moveDownloadPosition', async () => {
+    const addUriSpy = vi.spyOn(aria2Client, 'addUri');
+    const changeUriSpy = vi.spyOn(aria2Client, 'changeUri');
+    const changeOptionSpy = vi.spyOn(aria2Client, 'changeOption');
+    const changePosSpy = vi.spyOn(aria2Client, 'changePosition');
+
+    const useTestStore = createDownloadTestStore({
+      active: [makeTask({ gid: 'ytdlp:abc-123', status: 'paused' })],
+    });
+
+    await expect(
+      useTestStore.getState().refreshDownloadAddress('ytdlp:abc-123', 'https://cdn.example.com/new.mp4')
+    ).rejects.toThrow(/yt-dlp/i);
+    await expect(
+      useTestStore.getState().setDownloadSpeedLimit('ytdlp:abc-123', '1024')
+    ).rejects.toThrow(/yt-dlp/i);
+    await expect(
+      useTestStore.getState().moveDownloadPosition('ytdlp:abc-123', 0, 'POS_SET')
+    ).rejects.toThrow(/yt-dlp/i);
+
+    expect(addUriSpy).not.toHaveBeenCalled();
+    expect(changeUriSpy).not.toHaveBeenCalled();
+    expect(changeOptionSpy).not.toHaveBeenCalled();
+    expect(changePosSpy).not.toHaveBeenCalled();
+  });
+
+  it('fails closed in refreshDownloadAddress when resolve_aria2_proxy_options throws', async () => {
+    const originalWindow = (globalThis as unknown as { window?: unknown }).window;
+    setTauriWindow();
+    try {
+      vi.mocked(invoke).mockImplementation(async (cmd) => {
+        if (cmd === 'resolve_aria2_proxy_options') {
+          throw new Error('Proxy resolver unavailable');
+        }
+        return undefined;
+      });
+      const addUriSpy = vi.spyOn(aria2Client, 'addUri').mockResolvedValue('never');
+      const useTestStore = createDownloadTestStore({
+        failed: [makeTask({ gid: 'proxy-fail-old', status: 'error' })],
+        downloadMetadata: {
+          'proxy-fail-old': { downloadUrl: 'https://cdn.example.com/old.bin' },
+        },
+      });
+
+      await expect(
+        useTestStore
+          .getState()
+          .refreshDownloadAddress('proxy-fail-old', 'https://cdn.example.com/new.bin')
+      ).rejects.toThrow(/Proxy resolver unavailable/);
+      expect(addUriSpy).not.toHaveBeenCalled();
+    } finally {
+      restoreWindow(originalWindow);
+    }
+  });
 });

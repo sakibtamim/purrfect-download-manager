@@ -508,6 +508,7 @@ export function createDownloadRemovalActions(ctx: DownloadSliceContext) {
 
     for (const gid of completedGidsToRemove) {
       if (isYtdlpGid(gid)) {
+        invalidateYtdlpRunToken(gid);
         activeYtdlpDownloads.delete(gid);
         continue;
       }
@@ -554,6 +555,7 @@ export function createDownloadRemovalActions(ctx: DownloadSliceContext) {
       if (gidsToDelete.size > 0) {
         for (const gid of gidsToDelete) {
           if (isYtdlpGid(gid)) {
+            invalidateYtdlpRunToken(gid);
             activeYtdlpDownloads.delete(gid);
           }
           pruneReboundProxyGid(gid);

@@ -9,6 +9,7 @@ import {
   formatDriveSpace,
   resolveSafeDriveDownloadPath,
   isSafeHttpUrl,
+  isLoopbackRangeProxyUrl,
   isPublicHttpUrl,
   isYouTubePageUrl,
   isPlaylistLikeUrl,
@@ -399,6 +400,26 @@ describe('sanitizeHeaderLines and sanitizeHeaderRecord', () => {
       Accept: '*/*',
       BadKey: 'val',
     });
+  });
+});
+
+describe('isLoopbackRangeProxyUrl', () => {
+  it('matches http and https IPv4 and IPv6 loopback /stream/ URLs', () => {
+    expect(isLoopbackRangeProxyUrl('http://127.0.0.1:54321/stream/tok-1')).toBe(true);
+    expect(isLoopbackRangeProxyUrl('https://127.0.0.1:54321/stream/tok-2')).toBe(true);
+    expect(isLoopbackRangeProxyUrl('http://[::1]:54321/stream/tok-3')).toBe(true);
+    expect(isLoopbackRangeProxyUrl('https://[::1]:8443/stream/tok-4')).toBe(true);
+    expect(isLoopbackRangeProxyUrl('  http://127.0.0.1:8080/stream/abc  ')).toBe(true);
+  });
+
+  it('rejects non-loopback hosts, non-/stream/ paths, non-http schemes, and malformed URLs', () => {
+    expect(isLoopbackRangeProxyUrl('http://127.0.0.1:54321/other/tok-1')).toBe(false);
+    expect(isLoopbackRangeProxyUrl('http://localhost:54321/stream/tok-1')).toBe(false);
+    expect(isLoopbackRangeProxyUrl('http://127.0.0.2:54321/stream/tok-1')).toBe(false);
+    expect(isLoopbackRangeProxyUrl('https://example.com/stream/tok-1')).toBe(false);
+    expect(isLoopbackRangeProxyUrl('ftp://127.0.0.1:54321/stream/tok-1')).toBe(false);
+    expect(isLoopbackRangeProxyUrl('not-a-url')).toBe(false);
+    expect(isLoopbackRangeProxyUrl('')).toBe(false);
   });
 });
 

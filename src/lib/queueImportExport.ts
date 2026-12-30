@@ -1,5 +1,5 @@
 import type { Aria2Download } from '@/lib/aria2Client';
-import { decodeFilename, isSafeHttpUrl } from '@/lib/utils';
+import { decodeFilename, isLoopbackRangeProxyUrl, isSafeHttpUrl } from '@/lib/utils';
 import type { BatchDownloadItem, DownloadMetadata } from '@/store/types';
 
 export const MAX_QUEUE_FILE_BYTES = 2 * 1024 * 1024;
@@ -24,16 +24,6 @@ export interface SerializedQueuePayload {
 export interface QueueFileContent {
   name: string;
   content: string;
-}
-
-function isLoopbackRangeProxyUrl(trimmed: string): boolean {
-  try {
-    const parsed = new URL(trimmed);
-    const host = parsed.hostname.toLowerCase();
-    return (host === '127.0.0.1' || host === '[::1]') && parsed.pathname.startsWith('/stream/');
-  } catch {
-    return false;
-  }
 }
 
 function isExportableSafeUrl(raw: unknown): raw is string {

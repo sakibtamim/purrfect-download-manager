@@ -27,6 +27,7 @@ import {
   LOOPBACK_RANGE_PROXY_RE,
   isGooglevideoUrl,
   resolveAria2DownloadUrl,
+  resolveAria2ProxyOptionsForUrl,
 } from '../rangeProxyHelpers';
 import { stripSensitiveHeaders, setActiveHeaders, parseSafeInt } from '../downloadMetaCache';
 import {
@@ -58,19 +59,6 @@ function getOriginScopedSubtitleHeaders(
 function splitFilenameStem(name: string): string {
   const lastDot = name.lastIndexOf('.');
   return lastDot > 0 ? name.substring(0, lastDot) : name;
-}
-
-async function resolveAria2ProxyOptionsForUrl(
-  targetUrl: string
-): Promise<Record<string, string>> {
-  if (!isTauri() || LOOPBACK_RANGE_PROXY_RE.test(targetUrl)) {
-    return {};
-  }
-  const { invoke } = await import('@tauri-apps/api/core');
-  const opts = await invoke<Record<string, string> | null>('resolve_aria2_proxy_options', {
-    targetUrl,
-  });
-  return opts && typeof opts === 'object' ? opts : {};
 }
 
 export function createAddDownloadAction(ctx: DownloadSliceContext) {

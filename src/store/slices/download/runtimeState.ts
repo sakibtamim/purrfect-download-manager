@@ -37,15 +37,51 @@ export function createYtdlpTaskId(): string {
 }
 
 const mockMetaStore = new Map<string, unknown>();
+export const MAX_YTDLP_TRACKED_ENTRIES = 500;
 export const activeMuxLocks = new Set<string>();
 export const cancelledCompanionAudioGids = new Set<string>();
 export const activeYtdlpDownloads = new Map<string, Aria2Download>();
 const ytdlpRunTokens = new Map<string, number>();
 let nextYtdlpRunToken = 1;
 
+function isLiveYtdlpEntry(dl: Aria2Download | undefined): boolean {
+  return Boolean(dl && (dl.status === 'active' || dl.status === 'waiting'));
+}
+
+export function pruneYtdlpTrackedEntries(): void {
+  if (activeYtdlpDownloads.size > MAX_YTDLP_TRACKED_ENTRIES) {
+    for (const [gid, dl] of activeYtdlpDownloads) {
+      if (activeYtdlpDownloads.size <= MAX_YTDLP_TRACKED_ENTRIES) {
+        break;
+      }
+      if (!isLiveYtdlpEntry(dl)) {
+        activeYtdlpDownloads.delete(gid);
+        ytdlpRunTokens.delete(gid);
+      }
+    }
+  }
+
+  if (ytdlpRunTokens.size > MAX_YTDLP_TRACKED_ENTRIES) {
+    for (const gid of ytdlpRunTokens.keys()) {
+      if (ytdlpRunTokens.size <= MAX_YTDLP_TRACKED_ENTRIES) {
+        break;
+      }
+      if (!isLiveYtdlpEntry(activeYtdlpDownloads.get(gid))) {
+        ytdlpRunTokens.delete(gid);
+      }
+    }
+  }
+}
+
+export function setActiveYtdlpDownload(gid: string, dl: Aria2Download): void {
+  activeYtdlpDownloads.set(gid, dl);
+  pruneYtdlpTrackedEntries();
+}
+
 export function bumpYtdlpRunToken(gid: string): number {
   const token = nextYtdlpRunToken++;
   ytdlpRunTokens.set(gid, token);
+  pruneYtdlpTrackedEntries();
   return token;
 }
 
@@ -55,6 +91,14 @@ export function invalidateYtdlpRunToken(gid: string): void {
 
 export function isCurrentYtdlpRunToken(gid: string, token: number): boolean {
   return ytdlpRunTokens.get(gid) === token;
+}
+
+export function hasYtdlpRunToken(gid: string): boolean {
+  return ytdlpRunTokens.has(gid);
+}
+
+export function getYtdlpRunTokenCount(): number {
+  return ytdlpRunTokens.size;
 }
 
 let metaStoreCache: Store | null = null;

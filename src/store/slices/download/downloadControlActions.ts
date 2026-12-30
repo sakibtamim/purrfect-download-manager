@@ -1,8 +1,8 @@
 import { aria2Client, type Aria2Download } from '@/lib/aria2Client';
-import { isTauri } from '@/lib/platform';
 import { ytdlpClient } from '@/lib/ytdlpClient';
 import {
   decodeFilename,
+  isLoopbackRangeProxyUrl,
   isSafeHttpUrl,
   isYouTubePageUrl,
   sanitizeHeaderLines,
@@ -10,10 +10,10 @@ import {
 import type { DownloadMetadata } from '../../types';
 import { type CachedMeta, getMuxAudioGids, getMuxSubtitleGids } from '../muxRunner';
 import {
-  LOOPBACK_RANGE_PROXY_RE,
   pruneReboundProxyGid,
   rebindStaleProxyUri,
   resolveAria2DownloadUrl,
+  resolveAria2ProxyOptionsForUrl,
 } from '../rangeProxyHelpers';
 import {
   deleteActiveHeaders,
@@ -41,11 +41,11 @@ function getOriginalNonProxyUrl(
   const candidates = [
     meta?.downloadUrl,
     cached?.downloadUrl,
-    dl.files?.[0]?.uris?.find((u) => u.uri && u.uri !== 'Unknown URL' && !LOOPBACK_RANGE_PROXY_RE.test(u.uri))?.uri,
-    cached?.files?.[0]?.uris?.find((u) => u.uri && u.uri !== 'Unknown URL' && !LOOPBACK_RANGE_PROXY_RE.test(u.uri))?.uri,
+    dl.files?.[0]?.uris?.find((u) => u.uri && u.uri !== 'Unknown URL' && !isLoopbackRangeProxyUrl(u.uri))?.uri,
+    cached?.files?.[0]?.uris?.find((u) => u.uri && u.uri !== 'Unknown URL' && !isLoopbackRangeProxyUrl(u.uri))?.uri,
   ];
   return candidates.find(
-    (u): u is string => Boolean(u && u !== 'Unknown URL' && !LOOPBACK_RANGE_PROXY_RE.test(u) && isSafeHttpUrl(u))
+    (u): u is string => Boolean(u && u !== 'Unknown URL' && !isLoopbackRangeProxyUrl(u) && isSafeHttpUrl(u))
   );
 }
 
@@ -261,13 +261,13 @@ export function createDownloadControlActions(ctx: DownloadSliceContext) {
     const cached = await metaStore.get<CachedMeta>(gid);
 
     const nonProxyDlUri = dl.files?.[0]?.uris?.find(
-      (u) => u.uri && !u.uri.includes('undefined') && !LOOPBACK_RANGE_PROXY_RE.test(u.uri)
+      (u) => u.uri && !u.uri.includes('undefined') && !isLoopbackRangeProxyUrl(u.uri)
     )?.uri;
     const nonProxyCachedUri = cached?.files?.[0]?.uris?.find(
-      (u) => u.uri && !u.uri.includes('undefined') && !LOOPBACK_RANGE_PROXY_RE.test(u.uri)
+      (u) => u.uri && !u.uri.includes('undefined') && !isLoopbackRangeProxyUrl(u.uri)
     )?.uri;
     const cachedDownloadUrl =
-      cached?.downloadUrl && !LOOPBACK_RANGE_PROXY_RE.test(cached.downloadUrl)
+      cached?.downloadUrl && !isLoopbackRangeProxyUrl(cached.downloadUrl)
         ? cached.downloadUrl
         : undefined;
 
@@ -348,11 +348,14 @@ export function createDownloadControlActions(ctx: DownloadSliceContext) {
     newUrl: string,
     extraHeaders?: string[]
   ): Promise<string> => {
+    if (isYtdlpGid(gid)) {
+      throw new Error('Cannot refresh download address for native yt-dlp sidecar downloads.');
+    }
     const trimmed = typeof newUrl === 'string' ? newUrl.trim() : '';
     if (!trimmed || !isSafeHttpUrl(trimmed)) {
       throw new Error('Invalid download URL: only HTTP/HTTPS URLs are supported.');
     }
-    if (LOOPBACK_RANGE_PROXY_RE.test(trimmed)) {
+    if (isLoopbackRangeProxyUrl(trimmed)) {
       throw new Error('Invalid download URL: local range-proxy URLs are not allowed.');
     }
 
@@ -468,16 +471,7 @@ export function createDownloadControlActions(ctx: DownloadSliceContext) {
       sanitizeOptionalOutName(cached?.title);
 
     const preservedLimit = meta?.maxDownloadLimit ?? cached?.maxDownloadLimit;
-    let proxyOpts: Record<string, string> = {};
-    if (isTauri() && !LOOPBACK_RANGE_PROXY_RE.test(resolvedNewUrl)) {
-      const { invoke } = await import('@tauri-apps/api/core');
-      const resolved = await invoke<Record<string, string> | null>('resolve_aria2_proxy_options', {
-        targetUrl: resolvedNewUrl,
-      });
-      if (resolved && typeof resolved === 'object') {
-        proxyOpts = resolved;
-      }
-    }
+    const proxyOpts = await resolveAria2ProxyOptionsForUrl(resolvedNewUrl);
     const addOptions: Record<string, string | string[]> = {
       continue: 'true',
       'auto-file-renaming': 'false',
@@ -513,7 +507,9 @@ export function createDownloadControlActions(ctx: DownloadSliceContext) {
       const nextPendingMuxes = (s.pendingMuxes || []).map((m) => {
         const videoMatches = m.videoGid === gid;
         const audioMatches = m.audioGid === gid;
-        const tracksMatch = m.audioTracks?.some((t) => t.gid === gid) ?? false;
+        const tracksMatch =
+          (m.audioTracks?.some((t) => t.gid === gid) ?? false) ||
+          (m.subtitleTracks?.some((t) => t.gid === gid) ?? false);
         if (!videoMatches && !audioMatches && !tracksMatch) {
           return m;
         }
@@ -524,6 +520,13 @@ export function createDownloadControlActions(ctx: DownloadSliceContext) {
           ...(m.audioTracks
             ? {
                 audioTracks: m.audioTracks.map((t) =>
+                  t.gid === gid ? { ...t, gid: newGid } : t
+                ),
+              }
+            : {}),
+          ...(m.subtitleTracks
+            ? {
+                subtitleTracks: m.subtitleTracks.map((t) =>
                   t.gid === gid ? { ...t, gid: newGid } : t
                 ),
               }
@@ -577,6 +580,9 @@ export function createDownloadControlActions(ctx: DownloadSliceContext) {
   };
 
   const setDownloadSpeedLimit = async (gid: string, bytesPerSecond: string): Promise<void> => {
+    if (isYtdlpGid(gid)) {
+      throw new Error('Per-download speed limit is not supported for native yt-dlp sidecar downloads.');
+    }
     const trimmed = typeof bytesPerSecond === 'string' ? bytesPerSecond.trim() : '';
     if (!/^\d+$/.test(trimmed)) {
       throw new Error('Invalid speed limit: must be a non-negative integer in bytes/sec.');
@@ -621,6 +627,9 @@ export function createDownloadControlActions(ctx: DownloadSliceContext) {
     pos: number,
     how: 'POS_SET' | 'POS_CUR' | 'POS_END'
   ): Promise<number> => {
+    if (isYtdlpGid(gid)) {
+      throw new Error('Queue reordering is not supported for native yt-dlp sidecar downloads.');
+    }
     if (typeof pos !== 'number' || !Number.isFinite(pos)) {
       throw new Error('Invalid queue position: must be a finite number.');
     }

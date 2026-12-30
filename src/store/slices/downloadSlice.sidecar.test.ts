@@ -4,6 +4,14 @@ import { aria2Client } from '@/lib/aria2Client';
 import { ytdlpClient } from '@/lib/ytdlpClient';
 import { _resetMetaStoreForTesting, getMetaStore, type CachedMeta } from './downloadSlice';
 import {
+  MAX_YTDLP_TRACKED_ENTRIES,
+  activeYtdlpDownloads,
+  bumpYtdlpRunToken,
+  getYtdlpRunTokenCount,
+  hasYtdlpRunToken,
+  setActiveYtdlpDownload,
+} from './download/runtimeState';
+import {
   createDownloadTestStore,
   restoreWindow,
   seedMeta,
@@ -287,5 +295,115 @@ describe('downloadSlice native yt-dlp sidecar lifecycle', () => {
     await store.getState().clearCompletedDownloads();
     expect(removeResultSpy).not.toHaveBeenCalledWith(gid);
     expect(store.getState().completed.find((d) => d.gid === gid)).toBeUndefined();
+    expect(hasYtdlpRunToken(gid)).toBe(false);
+    expect(activeYtdlpDownloads.has(gid)).toBe(false);
+  });
+
+  it('aborts spawning ytdlpClient.downloadMediaStream when cancelled during metaStore.save()', async () => {
+    vi.spyOn(ytdlpClient, 'cancelSidecarTask').mockResolvedValue(true);
+    const streamSpy = vi.spyOn(ytdlpClient, 'downloadMediaStream').mockResolvedValue({
+      code: 0,
+      stdout: '',
+      stderr: '',
+      path: '/downloads/raced.mp4',
+    });
+    vi.mocked(invoke).mockResolvedValue(false);
+
+    const metaStore = await getMetaStore();
+    const originalSave = metaStore.save.bind(metaStore);
+    let resolveSave!: () => void;
+    let saveStarted!: () => void;
+    const saveStartedPromise = new Promise<void>((res) => {
+      saveStarted = res;
+    });
+    const saveSpy = vi.spyOn(metaStore, 'save').mockImplementationOnce(async () => {
+      saveStarted();
+      await new Promise<void>((res) => {
+        resolveSave = res;
+      });
+      await originalSave();
+    });
+
+    const store = createStore();
+    const addPromise = store.getState().addDownload(
+      'https://cdn.example.com/live/race.m3u8',
+      [],
+      '/downloads',
+      'raced.mp4',
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      { skipProgressWindow: true }
+    );
+
+    await saveStartedPromise;
+    const gid = store.getState().active.find((d) => d.gid.startsWith('ytdlp:'))!.gid;
+    await store.getState().pauseDownload(gid);
+    resolveSave();
+    await addPromise;
+
+    expect(saveSpy).toHaveBeenCalledTimes(2);
+    expect(streamSpy).not.toHaveBeenCalled();
+    expect(hasYtdlpRunToken(gid)).toBe(false);
+    expect(activeYtdlpDownloads.get(gid)?.status).toBe('paused');
+    expect(store.getState().active.find((d) => d.gid === gid)?.status).toBe('paused');
+    expect((await metaStore.get<CachedMeta>(gid))?.status).toBe('paused');
+  });
+
+  it('bounds activeYtdlpDownloads and ytdlpRunTokens to MAX_YTDLP_TRACKED_ENTRIES while preserving live entries', () => {
+    const liveActiveGid = 'ytdlp:live-active';
+    const liveWaitingGid = 'ytdlp:live-waiting';
+    setActiveYtdlpDownload(liveActiveGid, {
+      gid: liveActiveGid,
+      status: 'active',
+      totalLength: '100',
+      completedLength: '10',
+      downloadSpeed: '5',
+      dir: '/downloads',
+      files: [],
+    });
+    bumpYtdlpRunToken(liveActiveGid);
+
+    setActiveYtdlpDownload(liveWaitingGid, {
+      gid: liveWaitingGid,
+      status: 'waiting',
+      totalLength: '100',
+      completedLength: '0',
+      downloadSpeed: '0',
+      dir: '/downloads',
+      files: [],
+    });
+    bumpYtdlpRunToken(liveWaitingGid);
+
+    for (let i = 0; i < MAX_YTDLP_TRACKED_ENTRIES + 20; i++) {
+      const gid = `ytdlp:done-${i}`;
+      setActiveYtdlpDownload(gid, {
+        gid,
+        status: 'complete',
+        totalLength: '100',
+        completedLength: '100',
+        downloadSpeed: '0',
+        dir: '/downloads',
+        files: [],
+      });
+      bumpYtdlpRunToken(gid);
+    }
+
+    expect(activeYtdlpDownloads.size).toBeLessThanOrEqual(MAX_YTDLP_TRACKED_ENTRIES);
+    expect(activeYtdlpDownloads.has(liveActiveGid)).toBe(true);
+    expect(activeYtdlpDownloads.has(liveWaitingGid)).toBe(true);
+    expect(activeYtdlpDownloads.has('ytdlp:done-0')).toBe(false);
+    expect(activeYtdlpDownloads.has(`ytdlp:done-${MAX_YTDLP_TRACKED_ENTRIES + 19}`)).toBe(true);
+
+    // Orphaned tokens above the cap are also pruned without dropping live entry tokens.
+    for (let i = 0; i < MAX_YTDLP_TRACKED_ENTRIES + 20; i++) {
+      bumpYtdlpRunToken(`ytdlp:orphan-${i}`);
+    }
+    expect(getYtdlpRunTokenCount()).toBeLessThanOrEqual(MAX_YTDLP_TRACKED_ENTRIES);
+    expect(hasYtdlpRunToken(liveActiveGid)).toBe(true);
+    expect(hasYtdlpRunToken(liveWaitingGid)).toBe(true);
+    expect(hasYtdlpRunToken('ytdlp:orphan-0')).toBe(false);
   });
 });

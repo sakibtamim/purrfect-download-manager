@@ -1,4 +1,5 @@
 import type { Aria2Download } from '@/lib/aria2Client';
+import { isLoopbackRangeProxyUrl } from '@/lib/utils';
 import type { DownloadMetadata } from '@/store/types';
 
 export type DuplicateMatchReason = 'url' | 'name_and_size';
@@ -51,11 +52,7 @@ export function normalizeUrlForDuplicateCheck(rawUrl: string | undefined | null)
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
       return null;
     }
-    const host = parsed.hostname.toLowerCase();
-    if (
-      (host === '127.0.0.1' || host === '::1' || host === '[::1]') &&
-      parsed.pathname.startsWith('/stream/')
-    ) {
+    if (isLoopbackRangeProxyUrl(trimmed)) {
       return null;
     }
     parsed.hash = '';

@@ -9,6 +9,7 @@ import {
   extractYtdlpTaskId,
   getMetaStore,
   isCurrentYtdlpRunToken,
+  setActiveYtdlpDownload,
   type DownloadSliceContext,
 } from './runtimeState';
 
@@ -78,7 +79,7 @@ export async function startYtdlpSidecarDownload(params: StartYtdlpSidecarParams)
     ],
     addedAt,
   };
-  activeYtdlpDownloads.set(gid, initialDl);
+  setActiveYtdlpDownload(gid, initialDl);
 
   const persistedMeta: CachedMeta = {
     engine: 'ytdlp',
@@ -129,6 +130,10 @@ export async function startYtdlpSidecarDownload(params: StartYtdlpSidecarParams)
     console.warn('Failed to persist ytdlp download metadata:', err);
   }
 
+  if (!isCurrentYtdlpRunToken(gid, runToken)) {
+    return;
+  }
+
   let lastFlushMs = 0;
 
   void ytdlpClient
@@ -170,7 +175,7 @@ export async function startYtdlpSidecarDownload(params: StartYtdlpSidecarParams)
             idx === 0 ? { ...f, length: nextTotal, completedLength: nextDone } : f
           ),
         };
-        activeYtdlpDownloads.set(gid, updated);
+        setActiveYtdlpDownload(gid, updated);
 
         const now = Date.now();
         if (now - lastFlushMs >= PROGRESS_FLUSH_INTERVAL_MS) {
@@ -204,7 +209,7 @@ export async function startYtdlpSidecarDownload(params: StartYtdlpSidecarParams)
           },
         ],
       };
-      activeYtdlpDownloads.set(gid, completedDl);
+      setActiveYtdlpDownload(gid, completedDl);
       try {
         const metaStore = await getMetaStore();
         const existing = await metaStore.get<CachedMeta>(gid);
@@ -236,7 +241,7 @@ export async function startYtdlpSidecarDownload(params: StartYtdlpSidecarParams)
           status: 'paused',
           downloadSpeed: '0',
         };
-        activeYtdlpDownloads.set(gid, pausedDl);
+        setActiveYtdlpDownload(gid, pausedDl);
         try {
           const metaStore = await getMetaStore();
           const existing = await metaStore.get<CachedMeta>(gid);
@@ -263,7 +268,7 @@ export async function startYtdlpSidecarDownload(params: StartYtdlpSidecarParams)
         downloadSpeed: '0',
         errorMessage: errMsg,
       };
-      activeYtdlpDownloads.set(gid, failedDl);
+      setActiveYtdlpDownload(gid, failedDl);
       try {
         const metaStore = await getMetaStore();
         const existing = await metaStore.get<CachedMeta>(gid);
