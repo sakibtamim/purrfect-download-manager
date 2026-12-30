@@ -177,6 +177,14 @@ pub struct FfmpegAudioInput {
     pub is_default: Option<bool>,
 }
 
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FfmpegSubtitleInput {
+    pub path: String,
+    pub language: Option<String>,
+    pub label: Option<String>,
+}
+
 #[derive(Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 struct SidecarProgressPayload {
@@ -198,6 +206,12 @@ struct ValidatedFfmpegAudio {
     language: String,
     label: String,
     is_default: bool,
+}
+
+struct ValidatedFfmpegSubtitle {
+    path: String,
+    language: String,
+    label: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -483,6 +497,29 @@ pub(crate) fn validate_ffmpeg_output_path(
     }
 
     Ok(path_for_cli(&final_path))
+}
+
+pub(crate) fn validate_subtitle_lang(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 20 {
+        return Err(format!("Invalid subtitle language code '{}'", raw));
+    }
+    if trimmed.starts_with('-') {
+        return Err(format!(
+            "Subtitle language code must not start with '-': '{}'",
+            raw
+        ));
+    }
+    if !trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err(format!(
+            "Subtitle language code contains disallowed characters: '{}'",
+            raw
+        ));
+    }
+    Ok(trimmed.to_string())
 }
 
 pub(crate) fn validate_ffmpeg_language(lang: Option<&str>) -> Result<String, String> {
@@ -863,6 +900,11 @@ pub(crate) struct YtdlpDownloadOptions<'a> {
     pub(crate) user_agent: Option<&'a str>,
     pub(crate) referrer: Option<&'a str>,
     pub(crate) ffmpeg_location: Option<&'a Path>,
+    pub(crate) subtitle_langs: Option<&'a [String]>,
+    pub(crate) include_auto_subs: bool,
+    pub(crate) embed_subs: bool,
+    pub(crate) embed_chapters: bool,
+    pub(crate) embed_thumbnail: bool,
 }
 
 pub(crate) fn build_ytdlp_download_args_with_options(
@@ -911,6 +953,32 @@ pub(crate) fn build_ytdlp_download_args_with_options(
         args.push("-f".to_string());
         args.push(fid.to_string());
     }
+    if let Some(langs) = options.subtitle_langs.filter(|l| !l.is_empty()) {
+        let mut deduped: Vec<&str> = Vec::with_capacity(langs.len());
+        for lang in langs {
+            let s = lang.as_str();
+            if !deduped.contains(&s) {
+                deduped.push(s);
+            }
+        }
+        args.push("--write-subs".to_string());
+        if options.include_auto_subs {
+            args.push("--write-auto-subs".to_string());
+        }
+        args.push("--sub-langs".to_string());
+        args.push(deduped.join(","));
+        args.push("--sub-format".to_string());
+        args.push("srt/vtt/best".to_string());
+        if options.embed_subs {
+            args.push("--embed-subs".to_string());
+        }
+    }
+    if options.embed_chapters {
+        args.push("--embed-chapters".to_string());
+    }
+    if options.embed_thumbnail {
+        args.push("--embed-thumbnail".to_string());
+    }
     let output_template = path_for_cli(&output_dir.join(safe_filename));
     args.push("-o".to_string());
     args.push(output_template);
@@ -940,6 +1008,7 @@ pub(crate) fn build_ytdlp_download_args_with_node(
 fn build_ffmpeg_mux_args(
     v_path: &str,
     audio_inputs: &[ValidatedFfmpegAudio],
+    subtitle_inputs: &[ValidatedFfmpegSubtitle],
     final_path: &str,
 ) -> Vec<String> {
     let mut args = vec![
@@ -960,13 +1029,17 @@ fn build_ffmpeg_mux_args(
         args.push("-i".to_string());
         args.push(input.path.clone());
     }
+    for sub in subtitle_inputs {
+        args.push("-i".to_string());
+        args.push(sub.path.clone());
+    }
 
     let has_explicit_meta = audio_inputs.len() > 1
         || audio_inputs
             .iter()
             .any(|a| a.language != "und" || !a.label.is_empty());
 
-    if !has_explicit_meta {
+    if !has_explicit_meta && subtitle_inputs.is_empty() {
         args.push("-c:v".to_string());
         args.push("copy".to_string());
         args.push("-c:a".to_string());
@@ -981,11 +1054,31 @@ fn build_ffmpeg_mux_args(
         args.push("-map".to_string());
         args.push(format!("{}:a:0", idx + 1));
     }
+    let sub_input_offset = 1 + audio_inputs.len();
+    for idx in 0..subtitle_inputs.len() {
+        args.push("-map".to_string());
+        args.push(format!("{}:s:0", sub_input_offset + idx));
+    }
 
     args.push("-c:v".to_string());
     args.push("copy".to_string());
     args.push("-c:a".to_string());
     args.push("copy".to_string());
+
+    if !subtitle_inputs.is_empty() {
+        let out_ext = Path::new(final_path)
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .unwrap_or_default();
+        let sub_codec = match out_ext.as_str() {
+            "mp4" | "m4v" => "mov_text",
+            "webm" => "webvtt",
+            _ => "srt",
+        };
+        args.push("-c:s".to_string());
+        args.push(sub_codec.to_string());
+    }
 
     let default_idx = audio_inputs.iter().position(|a| a.is_default).unwrap_or(0);
 
@@ -999,6 +1092,17 @@ fn build_ffmpeg_mux_args(
         if !input.label.is_empty() {
             args.push(format!("-metadata:s:a:{}", idx));
             args.push(format!("title={}", input.label));
+        }
+    }
+
+    for (idx, sub) in subtitle_inputs.iter().enumerate() {
+        if sub.language != "und" {
+            args.push(format!("-metadata:s:s:{}", idx));
+            args.push(format!("language={}", sub.language));
+        }
+        if !sub.label.is_empty() {
+            args.push(format!("-metadata:s:s:{}", idx));
+            args.push(format!("title={}", sub.label));
         }
     }
 
@@ -1821,6 +1925,11 @@ pub async fn ytdlp_download_media_stream(
     cookies: Option<String>,
     user_agent: Option<String>,
     referrer: Option<String>,
+    subtitle_langs: Option<Vec<String>>,
+    include_auto_subs: Option<bool>,
+    embed_subs: Option<bool>,
+    embed_chapters: Option<bool>,
+    embed_thumbnail: Option<bool>,
 ) -> Result<YtdlpDownloadResult, String> {
     let validated_task_id = validate_task_id(&task_id)?;
     let validated_url =
@@ -1871,11 +1980,30 @@ pub async fn ytdlp_download_media_stream(
         None
     };
 
+    let validated_subtitle_langs: Option<Vec<String>> = match subtitle_langs {
+        Some(langs) if !langs.is_empty() => {
+            let mut out = Vec::with_capacity(langs.len());
+            for lang in &langs {
+                let validated = validate_subtitle_lang(lang)?;
+                if !out.contains(&validated) {
+                    out.push(validated);
+                }
+            }
+            Some(out)
+        }
+        _ => None,
+    };
+
     let options = YtdlpDownloadOptions {
         cookies_path: cookie_file.as_ref().map(TempCookieFile::path),
         user_agent: user_agent.as_deref(),
         referrer: referrer.as_deref(),
         ffmpeg_location: ffmpeg_location.as_deref(),
+        subtitle_langs: validated_subtitle_langs.as_deref(),
+        include_auto_subs: include_auto_subs.unwrap_or(false),
+        embed_subs: embed_subs.unwrap_or(false),
+        embed_chapters: embed_chapters.unwrap_or(false),
+        embed_thumbnail: embed_thumbnail.unwrap_or(false),
     };
 
     let args = build_ytdlp_download_args_with_options(
@@ -1954,6 +2082,7 @@ pub async fn ffmpeg_mux(
     task_id: String,
     v_path: String,
     audio_inputs: Vec<FfmpegAudioInput>,
+    subtitle_inputs: Option<Vec<FfmpegSubtitleInput>>,
     final_path: String,
 ) -> Result<i32, String> {
     let validated_task_id = validate_task_id(&task_id)?;
@@ -1977,8 +2106,28 @@ pub async fn ffmpeg_mux(
         });
     }
 
+    let mut validated_subtitles = Vec::new();
+    if let Some(subs) = subtitle_inputs {
+        validated_subtitles.reserve(subs.len());
+        for sub in &subs {
+            let safe_s_path = validate_ffmpeg_input_file(&sub.path, &allowed_roots)?;
+            let language = validate_ffmpeg_language(sub.language.as_deref())?;
+            let label = sanitize_ffmpeg_label(sub.label.as_deref());
+            validated_subtitles.push(ValidatedFfmpegSubtitle {
+                path: safe_s_path,
+                language,
+                label,
+            });
+        }
+    }
+
     let safe_final_path = validate_ffmpeg_output_path(&final_path, &allowed_roots)?;
-    let args = build_ffmpeg_mux_args(&safe_v_path, &validated_audios, &safe_final_path);
+    let args = build_ffmpeg_mux_args(
+        &safe_v_path,
+        &validated_audios,
+        &validated_subtitles,
+        &safe_final_path,
+    );
 
     let out = run_sidecar_streaming(
         &app,
@@ -2147,6 +2296,7 @@ mod tests {
                     is_default: false,
                 },
             ],
+            &[],
             &final_ok.to_string_lossy(),
         );
         assert!(args.starts_with(&[
@@ -2171,7 +2321,131 @@ mod tests {
         assert!(args.contains(&"language=eng".to_string()));
         assert!(args.contains(&"title=Spanish".to_string()));
 
+        // Subtitle muxing: MP4 -> mov_text, MKV -> srt, preserving -protocol_whitelist file
+        let s_file = allowed_dir.join("en.srt");
+        fs::write(&s_file, b"1\n00:00:00,000 --> 00:00:01,000\nhi\n").unwrap();
+        let sub_inputs = vec![ValidatedFfmpegSubtitle {
+            path: s_file.to_string_lossy().into_owned(),
+            language: "eng".to_string(),
+            label: "English".to_string(),
+        }];
+        let mp4_sub_args = build_ffmpeg_mux_args(
+            &v_file.to_string_lossy(),
+            &[ValidatedFfmpegAudio {
+                path: a_file.to_string_lossy().into_owned(),
+                language: "und".to_string(),
+                label: String::new(),
+                is_default: true,
+            }],
+            &sub_inputs,
+            &final_ok.to_string_lossy(),
+        );
+        assert!(mp4_sub_args
+            .windows(2)
+            .any(|w| w == ["-protocol_whitelist", "file"]));
+        assert!(mp4_sub_args.windows(2).any(|w| w == ["-map", "2:s:0"]));
+        assert!(mp4_sub_args.windows(2).any(|w| w == ["-c:s", "mov_text"]));
+        assert!(mp4_sub_args
+            .windows(2)
+            .any(|w| w == ["-metadata:s:s:0", "language=eng"]));
+        assert!(mp4_sub_args
+            .windows(2)
+            .any(|w| w == ["-metadata:s:s:0", "title=English"]));
+
+        let final_mkv = allowed_dir.join("final.mkv");
+        let mkv_sub_args = build_ffmpeg_mux_args(
+            &v_file.to_string_lossy(),
+            &[ValidatedFfmpegAudio {
+                path: a_file.to_string_lossy().into_owned(),
+                language: "und".to_string(),
+                label: String::new(),
+                is_default: true,
+            }],
+            &sub_inputs,
+            &final_mkv.to_string_lossy(),
+        );
+        assert!(mkv_sub_args
+            .windows(2)
+            .any(|w| w == ["-protocol_whitelist", "file"]));
+        assert!(mkv_sub_args.windows(2).any(|w| w == ["-c:s", "srt"]));
+
+        let final_webm = allowed_dir.join("final.webm");
+        let webm_sub_args = build_ffmpeg_mux_args(
+            &v_file.to_string_lossy(),
+            &[ValidatedFfmpegAudio {
+                path: a_file.to_string_lossy().into_owned(),
+                language: "und".to_string(),
+                label: String::new(),
+                is_default: true,
+            }],
+            &sub_inputs,
+            &final_webm.to_string_lossy(),
+        );
+        assert!(webm_sub_args
+            .windows(2)
+            .any(|w| w == ["-protocol_whitelist", "file"]));
+        assert!(webm_sub_args.windows(2).any(|w| w == ["-c:s", "webvtt"]));
+
         let _ = fs::remove_dir_all(temp_dir);
+    }
+
+    #[test]
+    fn test_ytdlp_subtitle_and_embed_flags_and_injection_rejection() {
+        assert_eq!(validate_subtitle_lang("en").unwrap(), "en");
+        assert_eq!(validate_subtitle_lang("en-US").unwrap(), "en-US");
+        assert_eq!(validate_subtitle_lang("zh_Hans").unwrap(), "zh_Hans");
+        assert!(validate_subtitle_lang("-exec").is_err());
+        assert!(validate_subtitle_lang("en,fr;rm").is_err());
+        assert!(validate_subtitle_lang("en fr").is_err());
+        assert!(validate_subtitle_lang("../en").is_err());
+        assert!(validate_subtitle_lang("").is_err());
+        assert!(validate_subtitle_lang(&"a".repeat(21)).is_err());
+
+        let langs = vec!["en".to_string(), "es-MX".to_string(), "en".to_string()];
+        let opts = YtdlpDownloadOptions {
+            subtitle_langs: Some(&langs),
+            include_auto_subs: true,
+            embed_subs: true,
+            embed_chapters: true,
+            embed_thumbnail: true,
+            ..Default::default()
+        };
+        let args = build_ytdlp_download_args_with_options(
+            "https://example.com/playlist.m3u8",
+            Path::new("/tmp/dl"),
+            "out.mp4",
+            Some("137"),
+            false,
+            &opts,
+        );
+        assert!(args.iter().any(|a| a == "--write-subs"));
+        assert!(args.iter().any(|a| a == "--write-auto-subs"));
+        assert!(args.windows(2).any(|w| w == ["--sub-langs", "en,es-MX"]));
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["--sub-format", "srt/vtt/best"]));
+        assert!(args.iter().any(|a| a == "--embed-subs"));
+        assert!(args.iter().any(|a| a == "--embed-chapters"));
+        assert!(args.iter().any(|a| a == "--embed-thumbnail"));
+        let dash_pos = args.iter().position(|a| a == "--").unwrap();
+        let sub_pos = args.iter().position(|a| a == "--sub-langs").unwrap();
+        assert!(sub_pos < dash_pos);
+
+        // Without subtitle_langs, no --write-subs / --embed-subs emitted
+        let no_sub_opts = YtdlpDownloadOptions {
+            embed_subs: true,
+            ..Default::default()
+        };
+        let no_sub_args = build_ytdlp_download_args_with_options(
+            "https://example.com/playlist.m3u8",
+            Path::new("/tmp/dl"),
+            "out.mp4",
+            None,
+            false,
+            &no_sub_opts,
+        );
+        assert!(!no_sub_args.iter().any(|a| a == "--write-subs"));
+        assert!(!no_sub_args.iter().any(|a| a == "--embed-subs"));
     }
 
     #[test]
@@ -2666,6 +2940,7 @@ mod tests {
             user_agent: Some("TestUA/1.0\r\nBad: 1"),
             referrer: Some("https://example.com/watch"),
             ffmpeg_location: Some(ffmpeg_path),
+            ..Default::default()
         };
         let args = build_ytdlp_download_args_with_options(
             "https://cdn.example.com/live/master.m3u8",

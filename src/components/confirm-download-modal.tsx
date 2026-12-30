@@ -3,7 +3,7 @@
 import { useState, useEffect, useRef } from "react";
 import { useRouter } from "next/navigation";
 import { useAppStore } from "@/store";
-import type { StagedDownload } from "@/store/types";
+import type { AddDownloadOptions, StagedDownload, SubtitleMode } from "@/store/types";
 import { open } from "@tauri-apps/plugin-dialog";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, DialogFooter } from "@/components/ui/dialog";
 import { Button } from "@/components/ui/button";
@@ -12,7 +12,7 @@ import { Label } from "@/components/ui/label";
 import { Badge } from "@/components/ui/badge";
 import { DriveQuickPicker } from "@/components/drive-quick-picker";
 import { FolderOpen, AlertCircle, Check } from "lucide-react";
-import { type DetectedChecksum, type SystemDrive, parseContentDispositionFilename, isPublicHttpUrl, sanitizeHeaderLines } from "@/lib/utils";
+import { type DetectedChecksum, type SystemDrive, parseContentDispositionFilename, isPublicHttpUrl, isSafeHttpUrl, sanitizeHeaderLines } from "@/lib/utils";
 import { formatBytes } from "@/lib/downloadUiHelpers";
 import { loadSystemDrives } from "@/lib/drivePicker";
 import { fetchPublicUrl } from "@/lib/platform";
@@ -26,6 +26,9 @@ import {
   resolveInitialDownloadSelection,
   getInitialFilename,
   buildFormatAudioSelection,
+  buildSelectedSubtitleInputs,
+  canEmbedSubtitles,
+  isManifestDownloadFormat,
   syncFilenameExtension,
 } from "./confirm-download/confirmDownloadHelpers";
 import { ConfirmDownloadMediaOptions } from "./confirm-download/confirm-download-media-options";
@@ -39,6 +42,9 @@ export {
   reconcileSelectedAudioUrls,
   resolveInitialDownloadSelection,
   getInitialFilename,
+  buildSelectedSubtitleInputs,
+  canEmbedSubtitles,
+  isManifestDownloadFormat,
   syncFilenameExtension,
 } from "./confirm-download/confirmDownloadHelpers";
 
@@ -73,6 +79,10 @@ function ConfirmDownloadDialogContent({ stagedDownload, onClose }: ConfirmDownlo
   const [selectedAudioUrls, setSelectedAudioUrls] = useState<string[]>(() =>
     getDefaultSelectedAudioUrls(stagedDownload.mediaFormats?.[0])
   );
+  const [selectedSubtitleLangs, setSelectedSubtitleLangs] = useState<string[]>([]);
+  const [subtitleMode, setSubtitleMode] = useState<SubtitleMode>("sidecar");
+  const [embedChapters, setEmbedChapters] = useState(false);
+  const [embedThumbnail, setEmbedThumbnail] = useState(false);
 
   useEffect(() => {
     let active = true;
@@ -145,9 +155,23 @@ function ConfirmDownloadDialogContent({ stagedDownload, onClose }: ConfirmDownlo
 
   const selectedFormat = stagedDownload.mediaFormats?.find(f => f.format_id === selectedFormatId);
   const availableAudioTracks = selectedFormat?.audioTracks || [];
+  const availableSubtitles = stagedDownload.subtitles || [];
+  const isManifestFormat = isManifestDownloadFormat(selectedFormat);
+  const subtitleEmbedAllowed = canEmbedSubtitles(selectedFormat);
+  const effectiveSubtitleMode: SubtitleMode = subtitleEmbedAllowed ? subtitleMode : "sidecar";
+  const showEmbedChapters = isManifestFormat && Boolean(stagedDownload.hasChapters);
+  const showEmbedThumbnail =
+    isManifestFormat &&
+    Boolean(stagedDownload.thumbnail && isSafeHttpUrl(stagedDownload.thumbnail));
   const allAudioSelected =
     availableAudioTracks.length > 0 &&
     availableAudioTracks.every((track) => selectedAudioUrls.includes(track.url));
+
+  const handleToggleSubtitle = (lang: string) => {
+    setSelectedSubtitleLangs((prev) =>
+      prev.includes(lang) ? prev.filter((item) => item !== lang) : [...prev, lang]
+    );
+  };
 
   const updateAudioSelection = (nextUrls: string[], formatOverride?: YtDlpFormat) => {
     setSelectedAudioUrls(nextUrls);
@@ -240,6 +264,27 @@ function ConfirmDownloadDialogContent({ stagedDownload, onClose }: ConfirmDownlo
           currentFormat,
           selectedAudioUrls
         );
+        const selectedSubtitles = buildSelectedSubtitleInputs(
+          availableSubtitles,
+          selectedSubtitleLangs
+        );
+        const addOptions: AddDownloadOptions | undefined =
+          selectedSubtitles.length > 0 ||
+          (showEmbedChapters && embedChapters) ||
+          (showEmbedThumbnail && embedThumbnail) ||
+          currentFormat.streamProtocol
+            ? {
+                ...(currentFormat.format_id ? { formatId: currentFormat.format_id } : {}),
+                ...(currentFormat.streamProtocol
+                  ? { streamProtocol: currentFormat.streamProtocol }
+                  : {}),
+                ...(selectedSubtitles.length > 0
+                  ? { subtitles: selectedSubtitles, subtitleMode: effectiveSubtitleMode }
+                  : {}),
+                ...(showEmbedChapters && embedChapters ? { embedChapters: true } : {}),
+                ...(showEmbedThumbnail && embedThumbnail ? { embedThumbnail: true } : {}),
+              }
+            : undefined;
         await addDownload(
           urlToDownload,
           headers,
@@ -249,7 +294,8 @@ function ConfirmDownloadDialogContent({ stagedDownload, onClose }: ConfirmDownlo
           detectedChecksum,
           stagedDownload.sourceUrl,
           computedBytes || currentFormat.fileSize || stagedDownload.fileSize,
-          audioInputs
+          audioInputs,
+          addOptions
         );
       } else {
         await addDownload(
@@ -337,6 +383,18 @@ function ConfirmDownloadDialogContent({ stagedDownload, onClose }: ConfirmDownlo
           onFormatChange={handleFormatChange}
           onToggleAudioTrack={handleToggleAudioTrack}
           onToggleAllAudioTracks={handleToggleAllAudioTracks}
+          availableSubtitles={availableSubtitles}
+          selectedSubtitleLangs={selectedSubtitleLangs}
+          subtitleMode={effectiveSubtitleMode}
+          canEmbedSubtitles={subtitleEmbedAllowed}
+          onToggleSubtitle={handleToggleSubtitle}
+          onSubtitleModeChange={setSubtitleMode}
+          showEmbedChapters={showEmbedChapters}
+          embedChapters={embedChapters}
+          onToggleEmbedChapters={setEmbedChapters}
+          showEmbedThumbnail={showEmbedThumbnail}
+          embedThumbnail={embedThumbnail}
+          onToggleEmbedThumbnail={setEmbedThumbnail}
         />
 
         <div className="space-y-1">

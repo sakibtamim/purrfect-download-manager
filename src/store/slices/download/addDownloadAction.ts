@@ -13,7 +13,14 @@ import {
 } from '@/lib/utils';
 import { calculateOptimalSplit } from '@/lib/networkOptimizer';
 import { toIso639_2 } from '@/lib/audioLanguages';
-import type { AudioDownloadInput, DownloadMetadata, MuxAudioTrackMeta } from '../../types';
+import type {
+  AddDownloadOptions,
+  AudioDownloadInput,
+  DownloadMetadata,
+  MuxAudioTrackMeta,
+  MuxSubtitleTrackMeta,
+  SubtitleDownloadInput,
+} from '../../types';
 import {
   LOOPBACK_RANGE_PROXY_RE,
   isGooglevideoUrl,
@@ -29,6 +36,28 @@ import {
 } from './runtimeState';
 import { makeYtdlpGid, startYtdlpSidecarDownload } from './ytdlpLifecycle';
 
+const SAFE_SUB_LANG_RE = /^(?!-)[a-zA-Z0-9_-]{1,20}$/;
+
+function getOriginScopedSubtitleHeaders(
+  subtitleUrl: string,
+  baseUrl: string,
+  headers: string[]
+): string[] {
+  try {
+    if (new URL(subtitleUrl).origin === new URL(baseUrl).origin) {
+      return headers;
+    }
+  } catch {
+    // Fall through to strip sensitive headers
+  }
+  return stripSensitiveHeaders(headers);
+}
+
+function splitFilenameStem(name: string): string {
+  const lastDot = name.lastIndexOf('.');
+  return lastDot > 0 ? name.substring(0, lastDot) : name;
+}
+
 export function createAddDownloadAction(ctx: DownloadSliceContext) {
   const { set, get, bumpMutationGeneration, reservedFilenames, resolveUniqueFilename } = ctx;
 
@@ -42,11 +71,7 @@ export function createAddDownloadAction(ctx: DownloadSliceContext) {
     sourceUrl?: string,
     fileSize?: number,
     audioTracks?: AudioDownloadInput[],
-    addOptions?: {
-      skipProgressWindow?: boolean;
-      formatId?: string;
-      streamProtocol?: 'http' | 'hls' | 'dash';
-    }
+    addOptions?: AddDownloadOptions
   ): Promise<void> => {
     if (!isSafeHttpUrl(url)) {
       throw new Error('Invalid download URL: only HTTP/HTTPS URLs are supported.');
@@ -61,6 +86,26 @@ export function createAddDownloadAction(ctx: DownloadSliceContext) {
         }
       }
     }
+    const requestedSubtitles: SubtitleDownloadInput[] = [];
+    if (addOptions?.subtitles && addOptions.subtitles.length > 0) {
+      for (const sub of addOptions.subtitles) {
+        if (!isSafeHttpUrl(sub.url)) {
+          throw new Error('Invalid subtitle URL: only HTTP/HTTPS URLs are supported.');
+        }
+        const safeLang = (sub.lang || '').trim();
+        if (!SAFE_SUB_LANG_RE.test(safeLang)) {
+          throw new Error(`Invalid subtitle language code: ${sub.lang}`);
+        }
+        const ext = sub.ext === 'srt' ? 'srt' : 'vtt';
+        requestedSubtitles.push({
+          ...sub,
+          lang: safeLang,
+          ext,
+          url: sub.url.trim(),
+        });
+      }
+    }
+    const subtitleMode = addOptions?.subtitleMode ?? 'sidecar';
 
     const cleanUrl = url.trim();
     const safeSourceUrl = sourceUrl && isSafeHttpUrl(sourceUrl) ? sourceUrl.trim() : undefined;
@@ -134,6 +179,8 @@ export function createAddDownloadAction(ctx: DownloadSliceContext) {
         }
       }
       const ytdlpGid = makeYtdlpGid(createYtdlpTaskId());
+      const subtitleLangs = requestedSubtitles.map((s) => s.lang);
+      const includeAutoSubs = requestedSubtitles.some((s) => Boolean(s.isAuto));
       await startYtdlpSidecarDownload({
         ctx,
         gid: ytdlpGid,
@@ -145,6 +192,15 @@ export function createAddDownloadAction(ctx: DownloadSliceContext) {
         headers: effectiveHeaders,
         fileSize: resolvedFileSize,
         addedAt: Date.now(),
+        ...(subtitleLangs.length > 0
+          ? {
+              subtitleLangs,
+              includeAutoSubs,
+              embedSubs: subtitleMode === 'embed',
+            }
+          : {}),
+        ...(addOptions?.embedChapters ? { embedChapters: true } : {}),
+        ...(addOptions?.embedThumbnail ? { embedThumbnail: true } : {}),
       });
       if (
         !addOptions?.skipProgressWindow &&
@@ -260,6 +316,96 @@ export function createAddDownloadAction(ctx: DownloadSliceContext) {
         });
         const primaryAudioGid = audioTracksMeta[0].gid;
 
+        const embedSubtitles = subtitleMode === 'embed' ? requestedSubtitles : [];
+        const sidecarSubtitles = subtitleMode === 'sidecar' ? requestedSubtitles : [];
+        const subtitleTracksMeta: MuxSubtitleTrackMeta[] = [];
+        const embedSubtitleUrls: string[] = [];
+        const finalStem = splitFilenameStem(finalFilename);
+
+        if (embedSubtitles.length > 0) {
+          try {
+            for (let idx = 0; idx < embedSubtitles.length; idx++) {
+              const sub = embedSubtitles[idx];
+              let subFilename = `${finalStem}.sub.${idx}.${sub.lang}.${sub.ext}`;
+              if (isTauriEnv) {
+                const subRes = await resolveUniqueFilename(subFilename, targetDir, true);
+                subFilename = subRes.uniqueName;
+                if (subRes.reservationKey) localReservationKeys.push(subRes.reservationKey);
+              }
+              const subHeaders = getOriginScopedSubtitleHeaders(
+                sub.url,
+                cleanUrl,
+                effectiveHeaders
+              );
+              const subOpts: Record<string, string | string[]> = {
+                'check-certificate': 'true',
+                ...(targetDir ? { dir: targetDir } : {}),
+                ...(subHeaders.length > 0 ? { header: subHeaders } : {}),
+                out: subFilename,
+              };
+              const subGid = await aria2Client.addUri([sub.url], subOpts);
+              const iso = sub.iso639_2 ? toIso639_2(sub.iso639_2) : toIso639_2(sub.lang);
+              subtitleTracksMeta.push({
+                gid: subGid,
+                lang: sub.lang,
+                ...(iso !== 'und' ? { language: iso } : {}),
+                ...(sub.label ? { label: sub.label } : {}),
+                ext: sub.ext,
+              });
+              embedSubtitleUrls.push(sub.url);
+            }
+          } catch (subErr) {
+            for (const rollbackGid of [
+              videoGid,
+              ...audioGids,
+              ...subtitleTracksMeta.map((s) => s.gid),
+            ]) {
+              try {
+                await aria2Client.remove(rollbackGid);
+              } catch (removeErr) {
+                if (!isBenignAria2TransitionError(removeErr)) {
+                  console.warn(`Failed to roll back aria2 task ${rollbackGid}:`, removeErr);
+                }
+              }
+              try {
+                await aria2Client.removeDownloadResult(rollbackGid);
+              } catch (resultErr) {
+                if (!isBenignAria2TransitionError(resultErr)) {
+                  console.warn(`Failed to roll back aria2 result ${rollbackGid}:`, resultErr);
+                }
+              }
+            }
+            throw subErr;
+          }
+        }
+
+        if (sidecarSubtitles.length > 0) {
+          for (const sub of sidecarSubtitles) {
+            let subFilename = `${finalStem}.${sub.lang}.${sub.ext}`;
+            if (isTauriEnv) {
+              const subRes = await resolveUniqueFilename(subFilename, targetDir, true);
+              subFilename = subRes.uniqueName;
+              if (subRes.reservationKey) localReservationKeys.push(subRes.reservationKey);
+            }
+            const subHeaders = getOriginScopedSubtitleHeaders(
+              sub.url,
+              cleanUrl,
+              effectiveHeaders
+            );
+            const subOpts: Record<string, string | string[]> = {
+              'check-certificate': 'true',
+              ...(targetDir ? { dir: targetDir } : {}),
+              ...(subHeaders.length > 0 ? { header: subHeaders } : {}),
+              out: subFilename,
+            };
+            try {
+              await aria2Client.addUri([sub.url], subOpts);
+            } catch (subErr) {
+              console.warn(`Failed to enqueue sidecar subtitle (${sub.lang}):`, subErr);
+            }
+          }
+        }
+
         const metaUpdates: Record<string, DownloadMetadata> = {};
         const safeVideoDownloadUrl =
           cleanUrl && !LOOPBACK_RANGE_PROXY_RE.test(cleanUrl) ? cleanUrl : undefined;
@@ -280,6 +426,13 @@ export function createAddDownloadAction(ctx: DownloadSliceContext) {
               ...(safeTrackUrl ? { downloadUrl: safeTrackUrl } : {}),
             };
           }
+          for (let idx = 0; idx < subtitleTracksMeta.length; idx++) {
+            metaUpdates[subtitleTracksMeta[idx].gid] = {
+              sourceUrl: safeSourceUrl,
+              title: sanitizedFilename,
+              downloadUrl: embedSubtitleUrls[idx],
+            };
+          }
         }
 
         bumpMutationGeneration();
@@ -291,6 +444,7 @@ export function createAddDownloadAction(ctx: DownloadSliceContext) {
               videoGid,
               audioGid: primaryAudioGid,
               audioTracks: audioTracksMeta,
+              ...(subtitleTracksMeta.length > 0 ? { subtitleTracks: subtitleTracksMeta } : {}),
               finalFilename: finalFilename,
               status: 'waiting',
             },
@@ -316,6 +470,9 @@ export function createAddDownloadAction(ctx: DownloadSliceContext) {
               ...(targetDir ? { dir: targetDir } : {}),
               companionAudioGid: primaryAudioGid,
               companionAudioTracks: audioTracksMeta,
+              ...(subtitleTracksMeta.length > 0
+                ? { companionSubtitleTracks: subtitleTracksMeta }
+                : {}),
               companionGid: primaryAudioGid,
               muxFinalFilename: finalFilename,
               totalLength: '0',
@@ -336,6 +493,30 @@ export function createAddDownloadAction(ctx: DownloadSliceContext) {
                 ...(trackMeta.language ? { audioLanguage: trackMeta.language } : {}),
                 ...(trackMeta.label ? { audioLabel: trackMeta.label } : {}),
                 isDefaultAudio: trackMeta.isDefault,
+                muxFinalFilename: finalFilename,
+                totalLength: '0',
+                completedLength: '0',
+                addedAt: now,
+              });
+            }
+            for (let idx = 0; idx < subtitleTracksMeta.length; idx++) {
+              const subMeta = subtitleTracksMeta[idx];
+              const subHeaders = getOriginScopedSubtitleHeaders(
+                embedSubtitleUrls[idx],
+                cleanUrl,
+                effectiveHeaders
+              );
+              await metaStore.set(subMeta.gid, {
+                sourceUrl: safeSourceUrl,
+                downloadUrl: embedSubtitleUrls[idx],
+                headers: stripSensitiveHeaders(subHeaders),
+                title: sanitizedFilename,
+                ...(targetDir ? { dir: targetDir } : {}),
+                companionVideoGid: videoGid,
+                isCompanionSubtitle: true,
+                companionGid: videoGid,
+                ...(subMeta.language ? { audioLanguage: subMeta.language } : {}),
+                ...(subMeta.label ? { audioLabel: subMeta.label } : {}),
                 muxFinalFilename: finalFilename,
                 totalLength: '0',
                 completedLength: '0',
@@ -432,6 +613,36 @@ export function createAddDownloadAction(ctx: DownloadSliceContext) {
         const proxiedUrl = await resolveAria2DownloadUrl(cleanUrl, effectiveHeaders);
         const gid = await aria2Client.addUri([proxiedUrl], options);
         openedGid = gid;
+
+        if (requestedSubtitles.length > 0) {
+          const singleStem = finalFilename
+            ? splitFilenameStem(finalFilename)
+            : 'download';
+          for (const sub of requestedSubtitles) {
+            let subFilename = `${singleStem}.${sub.lang}.${sub.ext}`;
+            if (isTauri()) {
+              const subRes = await resolveUniqueFilename(subFilename, targetDir, true);
+              subFilename = subRes.uniqueName;
+              if (subRes.reservationKey) localReservationKeys.push(subRes.reservationKey);
+            }
+            const subHeaders = getOriginScopedSubtitleHeaders(
+              sub.url,
+              cleanUrl,
+              effectiveHeaders
+            );
+            const subOpts: Record<string, string | string[]> = {
+              'check-certificate': 'true',
+              ...(targetDir ? { dir: targetDir } : {}),
+              ...(subHeaders.length > 0 ? { header: subHeaders } : {}),
+              out: subFilename,
+            };
+            try {
+              await aria2Client.addUri([sub.url], subOpts);
+            } catch (subErr) {
+              console.warn(`Failed to enqueue sidecar subtitle (${sub.lang}):`, subErr);
+            }
+          }
+        }
 
         if (effectiveHeaders.length > 0) {
           setActiveHeaders(gid, effectiveHeaders);

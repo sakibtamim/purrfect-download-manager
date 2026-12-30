@@ -228,6 +228,9 @@ export function AddDownloadModal() {
         filename: safeFilename,
         fileSize: info.fileSize || topFormat?.fileSize || undefined,
         mediaFormats: info.formats,
+        ...(info.subtitles?.length ? { subtitles: info.subtitles } : {}),
+        ...(info.hasChapters ? { hasChapters: true } : {}),
+        ...(info.thumbnail ? { thumbnail: info.thumbnail } : {}),
       });
       resetForm();
       setOpen(false);

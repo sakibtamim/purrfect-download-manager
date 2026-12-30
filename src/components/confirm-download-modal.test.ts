@@ -43,6 +43,9 @@ import {
   reconcileSelectedAudioUrls,
   isConfirmSubmitDisabled,
   getInitialFilename,
+  buildSelectedSubtitleInputs,
+  canEmbedSubtitles,
+  isManifestDownloadFormat,
   syncFilenameExtension,
 } from './confirm-download-modal';
 
@@ -486,5 +489,65 @@ describe('ConfirmDownloadModal submission guard & format_id selection', () => {
     const html = renderToStaticMarkup(React.createElement(ConfirmDownloadModal));
     expect(html).toContain('value="Sample.2026.Video.mp4"');
     expect(html).not.toContain('value="Sample.2026.Video.webm"');
+  });
+
+  it('renders collapsible subtitles section and embed toggles for HLS/DASH formats', () => {
+    const subs = [
+      {
+        lang: 'en',
+        iso639_2: 'eng',
+        label: 'English',
+        isAuto: false,
+        ext: 'srt' as const,
+        url: 'https://subs.example.com/en.srt',
+      },
+      {
+        lang: 'es',
+        iso639_2: 'spa',
+        label: 'Spanish',
+        isAuto: true,
+        ext: 'vtt' as const,
+        url: 'https://subs.example.com/es.vtt',
+      },
+    ];
+    expect(buildSelectedSubtitleInputs(subs, ['en'])).toEqual([
+      {
+        url: 'https://subs.example.com/en.srt',
+        lang: 'en',
+        iso639_2: 'eng',
+        label: 'English',
+        ext: 'srt',
+        isAuto: false,
+      },
+    ]);
+
+    const hlsFormat: YtDlpFormat = {
+      format_id: 'hls-1080',
+      ext: 'mp4',
+      resolution: '1920x1080',
+      fileSize: 0,
+      url: 'https://cdn.example.com/master.m3u8',
+      streamProtocol: 'hls',
+    };
+    expect(isManifestDownloadFormat(hlsFormat)).toBe(true);
+    expect(isManifestDownloadFormat({ ...hlsFormat, streamProtocol: 'http' })).toBe(false);
+    expect(canEmbedSubtitles(hlsFormat)).toBe(true);
+    expect(canEmbedSubtitles({ ...hlsFormat, streamProtocol: 'http', audioUrl: 'https://cdn.example.com/a.m4a' })).toBe(true);
+    expect(canEmbedSubtitles({ ...hlsFormat, streamProtocol: 'http' })).toBe(false);
+
+    mockStoreState.stagedDownload = {
+      url: hlsFormat.url,
+      headers: [],
+      filename: 'stream.mp4',
+      mediaFormats: [hlsFormat],
+      subtitles: subs,
+      hasChapters: true,
+      thumbnail: 'https://img.example.com/thumb.jpg',
+    };
+    const html = renderToStaticMarkup(React.createElement(ConfirmDownloadModal));
+    expect(html).toContain('Subtitles');
+    expect(html).toContain('2 available');
+    expect(html).toContain('Embed Chapters');
+    expect(html).toContain('Embed Thumbnail');
   });
 });

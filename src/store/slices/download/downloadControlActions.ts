@@ -7,7 +7,7 @@ import {
   sanitizeHeaderLines,
 } from '@/lib/utils';
 import type { DownloadMetadata } from '../../types';
-import { type CachedMeta, getMuxAudioGids } from '../muxRunner';
+import { type CachedMeta, getMuxAudioGids, getMuxSubtitleGids } from '../muxRunner';
 import {
   LOOPBACK_RANGE_PROXY_RE,
   pruneReboundProxyGid,
@@ -113,7 +113,12 @@ export function createDownloadControlActions(ctx: DownloadSliceContext) {
     }
 
     const pendingMuxes = get().pendingMuxes || [];
-    const mux = pendingMuxes.find((m) => m.videoGid === gid || getMuxAudioGids(m).includes(gid));
+    const mux = pendingMuxes.find(
+      (m) =>
+        m.videoGid === gid ||
+        getMuxAudioGids(m).includes(gid) ||
+        getMuxSubtitleGids(m).includes(gid)
+    );
     try {
       await aria2Client.pause(gid);
     } catch (e) {
@@ -122,7 +127,9 @@ export function createDownloadControlActions(ctx: DownloadSliceContext) {
       }
     }
     if (mux) {
-      const companionAudioGids = getMuxAudioGids(mux).filter((aGid) => aGid !== gid);
+      const companionAudioGids = [...getMuxAudioGids(mux), ...getMuxSubtitleGids(mux)].filter(
+        (cGid) => cGid !== gid
+      );
       if (companionAudioGids.length > 0) {
         const metaStore = await getMetaStore();
         const completedDownloads = get().completed || [];
@@ -167,13 +174,23 @@ export function createDownloadControlActions(ctx: DownloadSliceContext) {
         headers: getActiveHeaders(gid) ?? cached?.headers ?? [],
         fileSize: cached?.totalLength ? parseInt(cached.totalLength, 10) : undefined,
         addedAt: cached?.addedAt || current?.addedAt || Date.now(),
+        ...(cached?.subtitleLangs?.length ? { subtitleLangs: cached.subtitleLangs } : {}),
+        ...(cached?.includeAutoSubs ? { includeAutoSubs: true } : {}),
+        ...(cached?.embedSubs ? { embedSubs: true } : {}),
+        ...(cached?.embedChapters ? { embedChapters: true } : {}),
+        ...(cached?.embedThumbnail ? { embedThumbnail: true } : {}),
       });
       await get().fetchDownloads();
       return;
     }
 
     const pendingMuxes = get().pendingMuxes || [];
-    const mux = pendingMuxes.find((m) => m.videoGid === gid || getMuxAudioGids(m).includes(gid));
+    const mux = pendingMuxes.find(
+      (m) =>
+        m.videoGid === gid ||
+        getMuxAudioGids(m).includes(gid) ||
+        getMuxSubtitleGids(m).includes(gid)
+    );
     const knownDownloads = [...(get().active || []), ...(get().failed || [])];
     await rebindStaleProxyUri(gid, getMetaStore, knownDownloads.find((d) => d.gid === gid));
     try {
@@ -184,7 +201,9 @@ export function createDownloadControlActions(ctx: DownloadSliceContext) {
       }
     }
     if (mux) {
-      const companionAudioGids = getMuxAudioGids(mux).filter((aGid) => aGid !== gid);
+      const companionAudioGids = [...getMuxAudioGids(mux), ...getMuxSubtitleGids(mux)].filter(
+        (cGid) => cGid !== gid
+      );
       if (companionAudioGids.length > 0) {
         const metaStore = await getMetaStore();
         const completedDownloads = get().completed || [];
@@ -218,7 +237,7 @@ export function createDownloadControlActions(ctx: DownloadSliceContext) {
       await rebindStaleProxyUri(dl.gid, getMetaStore, dl);
     }
     for (const mux of pendingMuxes) {
-      for (const aGid of getMuxAudioGids(mux)) {
+      for (const aGid of [...getMuxAudioGids(mux), ...getMuxSubtitleGids(mux)]) {
         await rebindStaleProxyUri(
           aGid,
           getMetaStore,
@@ -280,6 +299,9 @@ export function createDownloadControlActions(ctx: DownloadSliceContext) {
             headers: sanitizedHeaders,
             filename: fileName || decodeFilename(info.title),
             mediaFormats: info.formats,
+            ...(info.subtitles?.length ? { subtitles: info.subtitles } : {}),
+            ...(info.hasChapters ? { hasChapters: true } : {}),
+            ...(info.thumbnail ? { thumbnail: info.thumbnail } : {}),
             replaceGid: gid,
           });
           return;

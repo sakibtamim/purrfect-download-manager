@@ -3,7 +3,7 @@ import type { Store } from '@tauri-apps/plugin-store';
 import type { Aria2Download } from '@/lib/aria2Client';
 import { decodeFilename } from '@/lib/utils';
 import type { DownloadMetadata } from '../../types';
-import { type CachedMeta, getMuxAudioGids } from '../muxRunner';
+import { type CachedMeta, getMuxAudioGids, getMuxSubtitleGids } from '../muxRunner';
 import { LOOPBACK_RANGE_PROXY_RE } from '../rangeProxyHelpers';
 import { getCachedFileExists, parseSafeInt, recordFileExists } from '../downloadMetaCache';
 import {
@@ -51,7 +51,9 @@ export async function rehydrateMissingDownloads(params: {
   const allStoreKeys = await metaStore.keys();
   const liveGids = new Set(allDownloads.map((d) => d.gid));
   const livePendingMuxes = get().pendingMuxes || [];
-  const pendingMuxGids = new Set(livePendingMuxes.flatMap((m) => [m.videoGid, ...getMuxAudioGids(m)]));
+  const pendingMuxGids = new Set(
+    livePendingMuxes.flatMap((m) => [m.videoGid, ...getMuxAudioGids(m), ...getMuxSubtitleGids(m)])
+  );
   let storeMutated = false;
 
   for (const key of allStoreKeys) {
@@ -60,7 +62,7 @@ export async function rehydrateMissingDownloads(params: {
     }
     if (!liveGids.has(key) && !audioGidSet.has(key) && !pendingMuxGids.has(key)) {
       const cached = await getCachedMeta(key);
-      if (cached) {
+      if (cached && !cached.isCompanionSubtitle) {
         const safeTitle = cached.title ? decodeFilename(cached.title) : undefined;
         const isComplete =
           cached.status === 'complete' ||

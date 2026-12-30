@@ -215,6 +215,9 @@ export async function handleBrowserGrabMediaPayload(
           : explicitFilename,
         fileSize: extractedInfo.fileSize || topFormat?.fileSize || undefined,
         mediaFormats: extractedInfo.formats,
+        ...(extractedInfo.subtitles?.length ? { subtitles: extractedInfo.subtitles } : {}),
+        ...(extractedInfo.hasChapters ? { hasChapters: true } : {}),
+        ...(extractedInfo.thumbnail ? { thumbnail: extractedInfo.thumbnail } : {}),
       });
       return;
     }

@@ -6,7 +6,7 @@ import { getDownloadFileName, getDownloadFilePath, openDownloadFile, revealDownl
 import { runCompletionActionsOnce } from '@/components/progress/progressHelpers';
 import type { DownloadMetadata } from '../../types';
 import { evaluatePostQueueTransition } from '../uiSlice';
-import { type CachedMeta, getMuxAudioGids } from '../muxRunner';
+import { type CachedMeta, getMuxAudioGids, getMuxSubtitleGids } from '../muxRunner';
 import { LOOPBACK_RANGE_PROXY_RE, rebindStaleProxyUri } from '../rangeProxyHelpers';
 import { parseSafeInt } from '../downloadMetaCache';
 import {
@@ -307,7 +307,13 @@ async function executeFetchDownloads(ctx: DownloadSliceContext, myGen: number): 
 
     if (newCompleted.length > 0 && !wasInitialFetch) {
       const nonMuxCompleted = newCompleted.filter(
-        (c) => !pendingMuxes.some((m) => m.videoGid === c.gid || getMuxAudioGids(m).includes(c.gid))
+        (c) =>
+          !pendingMuxes.some(
+            (m) =>
+              m.videoGid === c.gid ||
+              getMuxAudioGids(m).includes(c.gid) ||
+              getMuxSubtitleGids(m).includes(c.gid)
+          )
       );
       if (nonMuxCompleted.length > 0 && typeof metaStore.reload === 'function') {
         try {
@@ -366,6 +372,7 @@ async function executeFetchDownloads(ctx: DownloadSliceContext, myGen: number): 
         myGen,
         pendingMuxes,
         completed,
+        failed,
         getCachedMeta,
         notify,
       });

@@ -1,6 +1,6 @@
-import type { AudioDownloadInput, StagedDownload } from "@/store/types";
-import { decodeFilename, sanitizeHeaderLines, sanitizeHeaderRecord } from "@/lib/utils";
-import type { YtDlpFormat } from "@/lib/ytdlpClient";
+import type { AudioDownloadInput, StagedDownload, SubtitleDownloadInput } from "@/store/types";
+import { decodeFilename, isSafeHttpUrl, sanitizeHeaderLines, sanitizeHeaderRecord } from "@/lib/utils";
+import type { YtDlpFormat, YtDlpSubtitleTrack } from "@/lib/ytdlpClient";
 
 export function formatResolutionLabel(format: YtDlpFormat): string {
   let width = format.width;
@@ -242,4 +242,37 @@ export function buildFormatAudioSelection(
   const effectiveAudioUrl = effectiveTracks[0]?.url ?? currentFormat.audioUrl;
   const computedBytes = computeFormatTotalBytes(currentFormat, effectiveTracks.map((t) => t.url));
   return { effectiveAudioUrl, audioInputs, computedBytes };
+}
+
+export function buildSelectedSubtitleInputs(
+  availableSubtitles: YtDlpSubtitleTrack[] | undefined,
+  selectedLangs: string[]
+): SubtitleDownloadInput[] {
+  if (!availableSubtitles || availableSubtitles.length === 0 || selectedLangs.length === 0) {
+    return [];
+  }
+  const selectedSet = new Set(selectedLangs);
+  return availableSubtitles
+    .filter((sub) => selectedSet.has(sub.lang) && isSafeHttpUrl(sub.url))
+    .map((sub) => ({
+      url: sub.url,
+      lang: sub.lang,
+      iso639_2: sub.iso639_2,
+      label: sub.label,
+      ext: sub.ext,
+      isAuto: sub.isAuto,
+    }));
+}
+
+export function isManifestDownloadFormat(format?: YtDlpFormat): boolean {
+  return format?.streamProtocol === 'hls' || format?.streamProtocol === 'dash';
+}
+
+export function canEmbedSubtitles(format?: YtDlpFormat): boolean {
+  if (!format) return false;
+  return (
+    isManifestDownloadFormat(format) ||
+    Boolean(format.audioUrl) ||
+    Boolean(format.audioTracks && format.audioTracks.length > 0)
+  );
 }

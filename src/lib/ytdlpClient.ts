@@ -37,6 +37,15 @@ export interface YtDlpFormat {
   streamProtocol?: StreamProtocol;
 }
 
+export interface YtDlpSubtitleTrack {
+  lang: string;               // Safe language tag (e.g., 'en', 'en-US', 'es')
+  iso639_2: string;           // 3-letter ISO-639-2/T code (e.g., 'eng', 'spa', 'und')
+  label: string;              // Human-readable name (e.g., 'English', 'Unknown Language')
+  isAuto: boolean;
+  ext: 'vtt' | 'srt';
+  url: string;
+}
+
 export interface YtDlpVideoInfo {
   title: string;
   thumbnail: string;
@@ -45,6 +54,8 @@ export interface YtDlpVideoInfo {
   duration: number;
   ext: string;
   formats: YtDlpFormat[];
+  subtitles?: YtDlpSubtitleTrack[];
+  hasChapters?: boolean;
 }
 
 export interface RawFormat {
@@ -358,6 +369,72 @@ export interface DownloadMediaStreamProgress {
   speedBytesPerSec?: number;
 }
 
+const SAFE_SUBTITLE_LANG_RE = /^(?!-)[a-zA-Z0-9_-]{1,20}$/;
+
+interface RawSubtitleEntry {
+  ext?: string;
+  url?: string;
+}
+
+function pickPreferredSubtitleEntry(entries: unknown): { ext: 'srt' | 'vtt'; url: string } | null {
+  if (!Array.isArray(entries)) return null;
+  let vttFallback: { ext: 'vtt'; url: string } | null = null;
+  for (const raw of entries) {
+    if (!raw || typeof raw !== 'object') continue;
+    const entry = raw as RawSubtitleEntry;
+    const url = typeof entry.url === 'string' ? entry.url.trim() : '';
+    const ext = typeof entry.ext === 'string' ? entry.ext.trim().toLowerCase() : '';
+    if (!url || !isSafeHttpUrl(url)) continue;
+    if (ext === 'srt') {
+      return { ext: 'srt', url };
+    }
+    if (ext === 'vtt' && !vttFallback) {
+      vttFallback = { ext: 'vtt', url };
+    }
+  }
+  return vttFallback;
+}
+
+export function parseSubtitleTracks(
+  manualSubtitles: unknown,
+  automaticCaptions: unknown
+): YtDlpSubtitleTrack[] {
+  const byBase = new Map<string, YtDlpSubtitleTrack>();
+
+  const ingest = (source: unknown, isAuto: boolean) => {
+    if (!source || typeof source !== 'object' || Array.isArray(source)) return;
+    for (const [rawLang, entries] of Object.entries(source as Record<string, unknown>)) {
+      const lang = rawLang.trim();
+      if (!SAFE_SUBTITLE_LANG_RE.test(lang)) continue;
+      const picked = pickPreferredSubtitleEntry(entries);
+      if (!picked) continue;
+      const base = normalizeLanguageBase(lang);
+      const dedupeKey = base !== 'und' ? base : lang.toLowerCase();
+      const existing = byBase.get(dedupeKey);
+      // Manual always wins over auto; first match within same tier wins
+      if (existing && (!existing.isAuto || isAuto)) continue;
+      byBase.set(dedupeKey, {
+        lang,
+        iso639_2: toIso639_2(lang),
+        label: getLanguageLabel(lang, undefined, 'Unknown Language'),
+        isAuto,
+        ext: picked.ext,
+        url: picked.url,
+      });
+    }
+  };
+
+  ingest(manualSubtitles, false);
+  ingest(automaticCaptions, true);
+
+  return Array.from(byBase.values()).sort((a, b) => {
+    if (a.isAuto !== b.isAuto) return a.isAuto ? 1 : -1;
+    const labelDiff = a.label.localeCompare(b.label);
+    if (labelDiff !== 0) return labelDiff;
+    return a.lang.localeCompare(b.lang);
+  });
+}
+
 export interface DownloadMediaStreamOptions {
   taskId?: string;
   url: string;
@@ -369,6 +446,11 @@ export interface DownloadMediaStreamOptions {
   cookies?: string;
   userAgent?: string;
   referrer?: string;
+  subtitleLangs?: string[];
+  includeAutoSubs?: boolean;
+  embedSubs?: boolean;
+  embedChapters?: boolean;
+  embedThumbnail?: boolean;
   onProgress?: (payload: DownloadMediaStreamProgress) => void;
 }
 
@@ -395,7 +477,23 @@ export async function cancelSidecarTask(taskId: string): Promise<boolean> {
 }
 
 export async function downloadMediaStream(options: DownloadMediaStreamOptions): Promise<{ code: number; stdout: string; stderr: string; path?: string }> {
-  const { url, outputDir, filename, formatId, rangeProxyTarget, headers, cookies, userAgent, referrer, onProgress } = options;
+  const {
+    url,
+    outputDir,
+    filename,
+    formatId,
+    rangeProxyTarget,
+    headers,
+    cookies,
+    userAgent,
+    referrer,
+    subtitleLangs,
+    includeAutoSubs,
+    embedSubs,
+    embedChapters,
+    embedThumbnail,
+    onProgress,
+  } = options;
   const hasRangeProxyTarget = typeof rangeProxyTarget === 'string' && rangeProxyTarget.trim().length > 0;
   const urlValid = hasRangeProxyTarget ? isSafeHttpUrl(url) : isPublicHttpUrl(url);
   if (!urlValid) {
@@ -440,6 +538,11 @@ export async function downloadMediaStream(options: DownloadMediaStreamOptions): 
       ...(authFields.cookies ? { cookies: authFields.cookies } : {}),
       ...(authFields.userAgent ? { userAgent: authFields.userAgent } : {}),
       ...(authFields.referrer ? { referrer: authFields.referrer } : {}),
+      ...(subtitleLangs && subtitleLangs.length > 0 ? { subtitleLangs } : {}),
+      ...(includeAutoSubs ? { includeAutoSubs: true } : {}),
+      ...(embedSubs ? { embedSubs: true } : {}),
+      ...(embedChapters ? { embedChapters: true } : {}),
+      ...(embedThumbnail ? { embedThumbnail: true } : {}),
     });
 
     if (output.code !== 0) {
@@ -671,6 +774,8 @@ export const ytdlpClient = {
       const safeThumbnail = typeof data.thumbnail === 'string' && isSafeHttpUrl(data.thumbnail)
         ? data.thumbnail.trim()
         : '';
+      const subtitles = parseSubtitleTracks(data.subtitles, data.automatic_captions);
+      const hasChapters = Array.isArray(data.chapters) && data.chapters.length > 0;
 
       return {
         title: data.title || 'Unknown Video',
@@ -679,7 +784,9 @@ export const ytdlpClient = {
         fileSize,
         duration: data.duration || 0,
         ext,
-        formats: availableFormats
+        formats: availableFormats,
+        ...(subtitles.length > 0 ? { subtitles } : {}),
+        ...(hasChapters ? { hasChapters: true } : {}),
       };
 
     } catch (error) {

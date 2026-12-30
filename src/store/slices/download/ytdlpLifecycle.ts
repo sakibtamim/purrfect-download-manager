@@ -25,10 +25,31 @@ export interface StartYtdlpSidecarParams {
   headers: string[];
   fileSize?: number;
   addedAt: number;
+  subtitleLangs?: string[];
+  includeAutoSubs?: boolean;
+  embedSubs?: boolean;
+  embedChapters?: boolean;
+  embedThumbnail?: boolean;
 }
 
 export async function startYtdlpSidecarDownload(params: StartYtdlpSidecarParams): Promise<void> {
-  const { ctx, gid, url, sourceUrl, outputDir, filename, formatId, headers, fileSize, addedAt } = params;
+  const {
+    ctx,
+    gid,
+    url,
+    sourceUrl,
+    outputDir,
+    filename,
+    formatId,
+    headers,
+    fileSize,
+    addedAt,
+    subtitleLangs,
+    includeAutoSubs,
+    embedSubs,
+    embedChapters,
+    embedThumbnail,
+  } = params;
   const { set, get, bumpMutationGeneration } = ctx;
   const taskId = extractYtdlpTaskId(gid);
   const normDir = outputDir.replace(/\\/g, '/').replace(/\/+$/, '');
@@ -65,6 +86,11 @@ export async function startYtdlpSidecarDownload(params: StartYtdlpSidecarParams)
     sourceUrl,
     downloadUrl: url,
     formatId,
+    ...(subtitleLangs && subtitleLangs.length > 0 ? { subtitleLangs } : {}),
+    ...(includeAutoSubs ? { includeAutoSubs: true } : {}),
+    ...(embedSubs ? { embedSubs: true } : {}),
+    ...(embedChapters ? { embedChapters: true } : {}),
+    ...(embedThumbnail ? { embedThumbnail: true } : {}),
     outputDir,
     filename,
     title: filename,
@@ -113,6 +139,11 @@ export async function startYtdlpSidecarDownload(params: StartYtdlpSidecarParams)
       filename,
       formatId,
       headers: effectiveHeaders,
+      subtitleLangs,
+      includeAutoSubs,
+      embedSubs,
+      embedChapters,
+      embedThumbnail,
       onProgress: (p) => {
         if (!isCurrentYtdlpRunToken(gid, runToken)) return;
         const current = activeYtdlpDownloads.get(gid);

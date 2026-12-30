@@ -9,6 +9,8 @@ import {
   type CachedMeta,
   getMuxAudioTracks,
   getMuxAudioGids,
+  getMuxSubtitleTracks,
+  getMuxSubtitleGids,
   stripMuxMetaFields,
   deleteMuxArtifactPaths,
 } from '../muxRunner';
@@ -58,7 +60,12 @@ export function createDownloadRemovalActions(ctx: DownloadSliceContext) {
     pruneReboundProxyGid(gid);
     const state = get();
     const pendingMuxes = state.pendingMuxes || [];
-    const mux = pendingMuxes.find((m) => m.videoGid === gid || getMuxAudioGids(m).includes(gid));
+    const mux = pendingMuxes.find(
+      (m) =>
+        m.videoGid === gid ||
+        getMuxAudioGids(m).includes(gid) ||
+        getMuxSubtitleGids(m).includes(gid)
+    );
     try {
       await aria2Client.remove(gid);
     } catch (e) {
@@ -66,7 +73,9 @@ export function createDownloadRemovalActions(ctx: DownloadSliceContext) {
         console.warn('Failed to remove video download', e);
       }
     }
-    const companionAudioGids = mux ? getMuxAudioGids(mux).filter((aGid) => aGid !== gid) : [];
+    const companionAudioGids = mux
+      ? [...getMuxAudioGids(mux), ...getMuxSubtitleGids(mux)].filter((cGid) => cGid !== gid)
+      : [];
     for (const aGid of companionAudioGids) {
       pruneReboundProxyGid(aGid);
     }
@@ -132,6 +141,10 @@ export function createDownloadRemovalActions(ctx: DownloadSliceContext) {
           const isoLang = muxTracks[idx].language ? toIso639_2(muxTracks[idx].language) : 'und';
           companionAudioPaths.add(`${normBaseDir}/${baseName}.audio.${idx}.${isoLang}.m4a`);
           companionAudioPaths.add(`${normBaseDir}/${baseName}.audio.${idx}.${isoLang}.webm`);
+        }
+        const subTracks = getMuxSubtitleTracks(mux);
+        for (let idx = 0; idx < subTracks.length; idx++) {
+          companionAudioPaths.add(`${normBaseDir}/${baseName}.sub.${idx}.${subTracks[idx].lang}.${subTracks[idx].ext}`);
         }
       }
 
@@ -228,9 +241,14 @@ export function createDownloadRemovalActions(ctx: DownloadSliceContext) {
     pruneReboundProxyGid(gid);
     const state = get();
     const pendingMuxes = state.pendingMuxes || [];
-    const mux = pendingMuxes.find((m) => m.videoGid === gid || getMuxAudioGids(m).includes(gid));
+    const mux = pendingMuxes.find(
+      (m) =>
+        m.videoGid === gid ||
+        getMuxAudioGids(m).includes(gid) ||
+        getMuxSubtitleGids(m).includes(gid)
+    );
     const companionGids = mux
-      ? [mux.videoGid, ...getMuxAudioGids(mux)].filter(
+      ? [mux.videoGid, ...getMuxAudioGids(mux), ...getMuxSubtitleGids(mux)].filter(
           (id, idx, arr) => id !== gid && arr.indexOf(id) === idx
         )
       : [];
@@ -343,6 +361,10 @@ export function createDownloadRemovalActions(ctx: DownloadSliceContext) {
             pathsToDelete.add(`${normBaseDir}/${baseName}.audio.${idx}.${isoLang}.m4a`);
             pathsToDelete.add(`${normBaseDir}/${baseName}.audio.${idx}.${isoLang}.webm`);
           }
+          const subTracks = getMuxSubtitleTracks(mux);
+          for (let idx = 0; idx < subTracks.length; idx++) {
+            pathsToDelete.add(`${normBaseDir}/${baseName}.sub.${idx}.${subTracks[idx].lang}.${subTracks[idx].ext}`);
+          }
         }
       }
 
@@ -352,9 +374,11 @@ export function createDownloadRemovalActions(ctx: DownloadSliceContext) {
           cachedMeta?.muxFinalFilename ||
           cachedMeta?.companionAudioGid ||
           cachedMeta?.companionAudioTracks?.length ||
+          cachedMeta?.companionSubtitleTracks?.length ||
           cachedMeta?.companionVideoGid ||
           cachedMeta?.companionGid ||
           cachedMeta?.isCompanionAudio ||
+          cachedMeta?.isCompanionSubtitle ||
           companionCachedMetas.some(Boolean)
       );
       if (isConfirmedMux) {

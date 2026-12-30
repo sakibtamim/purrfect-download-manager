@@ -2,6 +2,7 @@ import type { StateCreator } from 'zustand';
 import type { Aria2Download } from '@/lib/aria2Client';
 import type { DetectedChecksum } from '@/lib/utils';
 import type {
+  AddDownloadOptions,
   AudioDownloadInput,
   DownloadMetadata,
   DownloadState,
@@ -10,8 +11,11 @@ import type {
 import {
   type CachedMeta,
   type MuxFfmpegAudioInput,
+  type MuxFfmpegSubtitleInput,
   getMuxAudioTracks,
   getMuxAudioGids,
+  getMuxSubtitleTracks,
+  getMuxSubtitleGids,
   buildMuxFfmpegArgs,
 } from './muxRunner';
 import { isGooglevideoUrl } from './rangeProxyHelpers';
@@ -30,10 +34,12 @@ import { createAddDownloadAction } from './download/addDownloadAction';
 import { createDownloadControlActions } from './download/downloadControlActions';
 import { createDownloadRemovalActions } from './download/downloadRemovalActions';
 
-export type { CachedMeta, MuxFfmpegAudioInput };
+export type { CachedMeta, MuxFfmpegAudioInput, MuxFfmpegSubtitleInput };
 export {
   getMuxAudioTracks,
   getMuxAudioGids,
+  getMuxSubtitleTracks,
+  getMuxSubtitleGids,
   buildMuxFfmpegArgs,
   isGooglevideoUrl,
   BINARY_MEDIA_EXTENSIONS,
@@ -67,11 +73,7 @@ export interface DownloadDataSlice {
     sourceUrl?: string,
     fileSize?: number,
     audioTracks?: AudioDownloadInput[],
-    addOptions?: {
-      skipProgressWindow?: boolean;
-      formatId?: string;
-      streamProtocol?: 'http' | 'hls' | 'dash';
-    }
+    addOptions?: AddDownloadOptions
   ) => Promise<void>;
   pauseDownload: (gid: string) => Promise<void>;
   resumeDownload: (gid: string) => Promise<void>;
