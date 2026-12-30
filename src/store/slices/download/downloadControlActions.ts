@@ -1,13 +1,24 @@
-import { aria2Client } from '@/lib/aria2Client';
+import { aria2Client, type Aria2Download } from '@/lib/aria2Client';
 import {
   decodeFilename,
   isSafeHttpUrl,
   isYouTubePageUrl,
   sanitizeHeaderLines,
 } from '@/lib/utils';
+import type { DownloadMetadata } from '../../types';
 import { type CachedMeta, getMuxAudioGids } from '../muxRunner';
-import { LOOPBACK_RANGE_PROXY_RE, rebindStaleProxyUri } from '../rangeProxyHelpers';
-import { getActiveHeaders } from '../downloadMetaCache';
+import {
+  LOOPBACK_RANGE_PROXY_RE,
+  pruneReboundProxyGid,
+  rebindStaleProxyUri,
+  resolveAria2DownloadUrl,
+} from '../rangeProxyHelpers';
+import {
+  deleteActiveHeaders,
+  getActiveHeaders,
+  setActiveHeaders,
+  stripSensitiveHeaders,
+} from '../downloadMetaCache';
 import {
   getMetaStore,
   isBenignAria2TransitionError,
@@ -15,8 +26,58 @@ import {
   type DownloadSliceContext,
 } from './runtimeState';
 
+function getOriginalNonProxyUrl(
+  dl: Aria2Download,
+  meta?: DownloadMetadata,
+  cached?: CachedMeta | null
+): string | undefined {
+  const candidates = [
+    meta?.downloadUrl,
+    cached?.downloadUrl,
+    dl.files?.[0]?.uris?.find((u) => u.uri && u.uri !== 'Unknown URL' && !LOOPBACK_RANGE_PROXY_RE.test(u.uri))?.uri,
+    cached?.files?.[0]?.uris?.find((u) => u.uri && u.uri !== 'Unknown URL' && !LOOPBACK_RANGE_PROXY_RE.test(u.uri))?.uri,
+  ];
+  return candidates.find(
+    (u): u is string => Boolean(u && u !== 'Unknown URL' && !LOOPBACK_RANGE_PROXY_RE.test(u) && isSafeHttpUrl(u))
+  );
+}
+
+function getOriginOrNull(rawUrl: string | undefined): string | null {
+  if (!rawUrl) return null;
+  try {
+    return new URL(rawUrl).origin;
+  } catch {
+    return null;
+  }
+}
+
+function extractBasename(filePath: string): string | undefined {
+  if (typeof filePath !== 'string') return undefined;
+  const cleaned = filePath.replace(/[\x00-\x1f\x7f]/g, '').trim().replace(/[/\\]+$/, '');
+  if (!cleaned) return undefined;
+  const lastSlash = Math.max(cleaned.lastIndexOf('/'), cleaned.lastIndexOf('\\'));
+  const base = (lastSlash !== -1 ? cleaned.slice(lastSlash + 1) : cleaned).trim();
+  if (!base || base === '.' || base === '..') return undefined;
+  const decoded = decodeFilename(base);
+  if (!decoded || decoded === 'Unknown' || decoded === '.' || decoded === '..') return undefined;
+  return decoded;
+}
+
+function sanitizeOptionalOutName(rawName: string | undefined): string | undefined {
+  if (!rawName || typeof rawName !== 'string') return undefined;
+  return extractBasename(rawName);
+}
+
+function areHeaderListsEqual(a: string[], b: string[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
 export function createDownloadControlActions(ctx: DownloadSliceContext) {
-  const { get } = ctx;
+  const { set, get, bumpMutationGeneration } = ctx;
 
   const pauseDownload = async (gid: string): Promise<void> => {
     const pendingMuxes = get().pendingMuxes || [];
@@ -199,6 +260,216 @@ export function createDownloadControlActions(ctx: DownloadSliceContext) {
     await state.deleteDownload(gid, false);
   };
 
+  const refreshDownloadAddress = async (
+    gid: string,
+    newUrl: string,
+    extraHeaders?: string[]
+  ): Promise<string> => {
+    const trimmed = typeof newUrl === 'string' ? newUrl.trim() : '';
+    if (!trimmed || !isSafeHttpUrl(trimmed)) {
+      throw new Error('Invalid download URL: only HTTP/HTTPS URLs are supported.');
+    }
+    if (LOOPBACK_RANGE_PROXY_RE.test(trimmed)) {
+      throw new Error('Invalid download URL: local range-proxy URLs are not allowed.');
+    }
+
+    const state = get();
+    const allDownloads = [...state.active, ...state.completed, ...state.failed];
+    const dl = allDownloads.find((d) => d.gid === gid);
+    if (!dl) {
+      throw new Error('Download not found.');
+    }
+    if (dl.status === 'muxing' || dl.status === 'complete' || dl.status === 'active') {
+      throw new Error('Cannot refresh address while download is active, muxing, or complete.');
+    }
+
+    const meta = state.downloadMetadata[gid];
+    const metaStore = await getMetaStore();
+    const cached = await metaStore.get<CachedMeta>(gid);
+
+    const previousUrl = getOriginalNonProxyUrl(dl, meta, cached);
+    const previousOrigin = getOriginOrNull(previousUrl);
+    const newOrigin = new URL(trimmed).origin;
+
+    const existingHeaders = sanitizeHeaderLines(getActiveHeaders(gid) ?? cached?.headers ?? []);
+    const candidateHeaders =
+      extraHeaders !== undefined ? sanitizeHeaderLines(extraHeaders) : existingHeaders;
+
+    const isCrossOrigin = previousOrigin !== null && newOrigin !== previousOrigin;
+    const shouldStripCredentials =
+      extraHeaders === undefined && (isCrossOrigin || previousOrigin === null);
+    const scopedHeaders = shouldStripCredentials
+      ? stripSensitiveHeaders(candidateHeaders)
+      : candidateHeaders;
+    const persistedHeaders = stripSensitiveHeaders(scopedHeaders);
+
+    const resolvedNewUrl = await resolveAria2DownloadUrl(trimmed, scopedHeaders);
+
+    if (dl.status === 'paused' || dl.status === 'waiting') {
+      const shouldUpdateHeaders =
+        shouldStripCredentials ||
+        extraHeaders !== undefined ||
+        !areHeaderListsEqual(existingHeaders, scopedHeaders);
+
+      // Update headers BEFORE changeUri so a failed header update never points the task
+      // at the new origin with old credentials still attached.
+      // Note: empirically verified against aria2c — `{ header: [] }` is a no-op, whereas
+      // `{ header: '' }` clears all headers and `{ header: [...] }` replaces them atomically.
+      if (shouldUpdateHeaders) {
+        await aria2Client.changeOption(gid, {
+          header: scopedHeaders.length > 0 ? scopedHeaders : '',
+        });
+      }
+
+      const delUris = (dl.files?.[0]?.uris ?? []).map((u) => u.uri).filter(Boolean);
+      await aria2Client.changeUri(gid, 1, delUris, [resolvedNewUrl]);
+
+      if (scopedHeaders.length > 0) {
+        setActiveHeaders(gid, scopedHeaders);
+      } else {
+        deleteActiveHeaders(gid);
+      }
+      pruneReboundProxyGid(gid);
+
+      const nextMeta: DownloadMetadata = {
+        ...meta,
+        downloadUrl: trimmed,
+      };
+      bumpMutationGeneration();
+      set((s) => ({
+        downloadMetadata: {
+          ...s.downloadMetadata,
+          [gid]: nextMeta,
+        },
+      }));
+
+      try {
+        await metaStore.set(gid, {
+          ...(cached ?? {}),
+          downloadUrl: trimmed,
+          headers: persistedHeaders,
+          ...(cached?.files?.[0]
+            ? {
+                files: [
+                  {
+                    ...cached.files[0],
+                    uris: [{ status: 'used', uri: resolvedNewUrl }],
+                  },
+                  ...cached.files.slice(1),
+                ],
+              }
+            : {}),
+        });
+        await metaStore.save();
+      } catch (err) {
+        console.warn('Failed to persist refreshed download metadata:', err);
+      }
+
+      try {
+        await aria2Client.unpause(gid);
+      } catch (e) {
+        if (!isBenignAria2TransitionError(e)) {
+          throw e;
+        }
+      }
+      await get().fetchDownloads();
+      return gid;
+    }
+
+    // Error / stopped / removed: re-add with resume flags without touching local files or .aria2
+    const rawPath = dl.files?.[0]?.path || cached?.path || '';
+    const dir = dl.dir || cached?.dir || state.defaultDownloadDir || undefined;
+    const out =
+      sanitizeOptionalOutName(rawPath) ||
+      sanitizeOptionalOutName(meta?.title) ||
+      sanitizeOptionalOutName(cached?.title);
+
+    const addOptions: Record<string, string | string[]> = {
+      continue: 'true',
+      'auto-file-renaming': 'false',
+      'allow-overwrite': 'false',
+      ...(dir ? { dir } : {}),
+      ...(out ? { out } : {}),
+      ...(scopedHeaders.length > 0 ? { header: scopedHeaders } : {}),
+    };
+
+    const newGid = await aria2Client.addUri([resolvedNewUrl], addOptions);
+
+    if (scopedHeaders.length > 0) {
+      setActiveHeaders(newGid, scopedHeaders);
+    }
+    deleteActiveHeaders(gid);
+    pruneReboundProxyGid(gid);
+
+    const migratedMeta: DownloadMetadata = {
+      ...meta,
+      downloadUrl: trimmed,
+    };
+    bumpMutationGeneration();
+    set((s) => {
+      const nextDownloadMetadata = { ...s.downloadMetadata };
+      delete nextDownloadMetadata[gid];
+      nextDownloadMetadata[newGid] = migratedMeta;
+
+      const nextPendingMuxes = (s.pendingMuxes || []).map((m) => {
+        const videoMatches = m.videoGid === gid;
+        const audioMatches = m.audioGid === gid;
+        const tracksMatch = m.audioTracks?.some((t) => t.gid === gid) ?? false;
+        if (!videoMatches && !audioMatches && !tracksMatch) {
+          return m;
+        }
+        return {
+          ...m,
+          videoGid: videoMatches ? newGid : m.videoGid,
+          audioGid: audioMatches ? newGid : m.audioGid,
+          ...(m.audioTracks
+            ? {
+                audioTracks: m.audioTracks.map((t) =>
+                  t.gid === gid ? { ...t, gid: newGid } : t
+                ),
+              }
+            : {}),
+        };
+      });
+
+      return {
+        downloadMetadata: nextDownloadMetadata,
+        pendingMuxes: nextPendingMuxes,
+        selectedDownloadId: s.selectedDownloadId === gid ? newGid : s.selectedDownloadId,
+      };
+    });
+
+    try {
+      await metaStore.set(newGid, {
+        ...(cached ?? {}),
+        sourceUrl: meta?.sourceUrl ?? cached?.sourceUrl,
+        title: meta?.title ?? cached?.title ?? out,
+        downloadUrl: trimmed,
+        headers: persistedHeaders,
+        status: 'waiting',
+        ...(dir ? { dir } : {}),
+        ...(rawPath ? { path: rawPath } : {}),
+        totalLength: cached?.totalLength ?? dl.totalLength,
+        completedLength: cached?.completedLength ?? dl.completedLength,
+      });
+      await metaStore.delete(gid);
+      await metaStore.save();
+    } catch (err) {
+      console.warn('Failed to migrate refreshed download metadata:', err);
+    }
+
+    try {
+      await aria2Client.removeDownloadResult(gid);
+    } catch (e) {
+      if (!isBenignAria2TransitionError(e)) {
+        console.warn('Failed to remove old stopped download result:', e);
+      }
+    }
+
+    await get().fetchDownloads();
+    return newGid;
+  };
+
   const setSpeedLimit = async (bytesPerSecond: string): Promise<void> => {
     await aria2Client.changeGlobalOption({ 'max-overall-download-limit': bytesPerSecond });
   };
@@ -209,6 +480,7 @@ export function createDownloadControlActions(ctx: DownloadSliceContext) {
     pauseAllDownloads,
     resumeAllDownloads,
     redownload,
+    refreshDownloadAddress,
     setSpeedLimit,
   };
 }

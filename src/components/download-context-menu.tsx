@@ -9,6 +9,7 @@ import {
   FolderOpen,
   FileText,
   RefreshCw,
+  Link2,
   Copy,
   Info,
   Trash2,
@@ -36,6 +37,7 @@ export interface DownloadContextMenuProps {
   onOpenFile?: (filePath: string) => void;
   onOpenFolder?: (filePath: string) => void;
   onRedownload?: (gid: string) => void;
+  onRefreshAddress?: (gid: string) => void;
   onViewDetails?: (gid: string) => void;
   onOpenProgressWindow?: (gid: string) => void;
   onCopyPath?: (path: string) => void;
@@ -106,6 +108,12 @@ export function getDownloadContextMenuActions(
   const isFailedOrError = download.status === "error" || download.status === "removed";
   const isCorrupted = Boolean(download.fileMissing) || Boolean(download.fileCorrupt);
   const canRedownload = !isMuxing && (hasMissingFile || isFailedOrError || isCorrupted);
+  const canRefreshAddress =
+    !isMuxing &&
+    (download.status === "paused" ||
+      download.status === "waiting" ||
+      download.status === "error" ||
+      download.status === "removed");
 
   const canPause = download.status === "active" && !isMuxing;
   const canResume =
@@ -123,6 +131,7 @@ export function getDownloadContextMenuActions(
     canOpenFile,
     canOpenFolder,
     canRedownload,
+    canRefreshAddress,
     pauseLabel,
     resumeLabel,
     openFileLabel,
@@ -144,6 +153,7 @@ export function DownloadContextMenu({
   onOpenFile,
   onOpenFolder,
   onRedownload,
+  onRefreshAddress,
   onViewDetails,
   onOpenProgressWindow,
   onCopyPath,
@@ -347,7 +357,23 @@ export function DownloadContextMenu({
         <span className="truncate">Open Destination Folder</span>
       </button>
 
-      {/* 5. Redownload */}
+      {/* 5. Refresh Download Address */}
+      {actions.canRefreshAddress && (
+        <button
+          type="button"
+          role="menuitem"
+          className="w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-left text-xs font-medium text-foreground hover:bg-muted/80 focus:bg-muted/80 focus:outline-none transition-colors cursor-pointer"
+          onClick={() => {
+            onRefreshAddress?.(download.gid);
+            onClose();
+          }}
+        >
+          <Link2 className="h-3.5 w-3.5 text-primary shrink-0" />
+          <span className="truncate">Refresh Download Address</span>
+        </button>
+      )}
+
+      {/* 6. Redownload */}
       {actions.canRedownload && (
         <button
           type="button"

@@ -10,10 +10,12 @@ import {
   Play,
   Check,
   RefreshCw,
+  Link2,
   ExternalLink,
 } from "lucide-react";
 import { openProgressWindow } from "@/lib/platform";
 import { DeleteDownloadDialog } from "@/components/delete-download-dialog";
+import { RefreshAddressDialog } from "@/components/refresh-address-dialog";
 import { OverviewTab } from "@/components/download-details/overview-tab";
 import { PiecesTab } from "@/components/download-details/pieces-tab";
 import {
@@ -85,6 +87,7 @@ function DownloadDetailsPanelContent({ selectedDownloadId }: { selectedDownloadI
 
   const [activeTab, setActiveTab] = useState<'overview' | 'pieces' | 'network'>('overview');
   const [isDeleteDialogOpen, setIsDeleteDialogOpen] = useState(false);
+  const [isRefreshAddressOpen, setIsRefreshAddressOpen] = useState(false);
   const [checksumOpt, setChecksumOpt] = useState<string | null>(null);
   const [copiedPath, setCopiedPath] = useState(false);
   const [copiedUrl, setCopiedUrl] = useState(false);
@@ -129,13 +132,13 @@ function DownloadDetailsPanelContent({ selectedDownloadId }: { selectedDownloadI
 
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
+      if (e.key === 'Escape' && !isRefreshAddressOpen && !isDeleteDialogOpen) {
         setSelectedDownload(null);
       }
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [setSelectedDownload]);
+  }, [setSelectedDownload, isRefreshAddressOpen, isDeleteDialogOpen]);
 
   if (!download) {
     return null;
@@ -201,6 +204,12 @@ function DownloadDetailsPanelContent({ selectedDownloadId }: { selectedDownloadI
   });
 
   const isMuxing = download.status === 'muxing';
+  const canRefreshAddress =
+    !isMuxing &&
+    (download.status === 'paused' ||
+      download.status === 'waiting' ||
+      download.status === 'error' ||
+      download.status === 'removed');
   const speed = parseInt(download.downloadSpeed, 10) || 0;
   const connectionsCount = parseInt(download.connections || "0", 10) || 0;
   const activeTransferDisplay = resolveActiveTransferDisplay(
@@ -368,6 +377,17 @@ function DownloadDetailsPanelContent({ selectedDownloadId }: { selectedDownloadI
 
         {/* Quick Action Bar */}
         <div className="flex items-center gap-1.5">
+          {canRefreshAddress && (
+            <button
+              type="button"
+              onClick={() => setIsRefreshAddressOpen(true)}
+              className="px-2.5 py-1 rounded-md text-xs font-medium bg-card hover:bg-muted border border-border text-primary flex items-center gap-1 transition-colors cursor-pointer"
+              title="Refresh Download Address"
+            >
+              <Link2 className="w-3.5 h-3.5" />
+              Refresh Address
+            </button>
+          )}
           {download.status === 'complete' && (
             download.fileMissing ? (
               <button
@@ -430,6 +450,7 @@ function DownloadDetailsPanelContent({ selectedDownloadId }: { selectedDownloadI
             copiedUrl={copiedUrl}
             onCopyPath={handleCopyPath}
             onCopyUrl={handleCopyUrl}
+            onRefreshAddress={canRefreshAddress ? () => setIsRefreshAddressOpen(true) : undefined}
             checksumOpt={checksumOpt}
             isChecksumError={Boolean(isChecksumError)}
             hashAlgo={hashAlgo}
@@ -475,6 +496,12 @@ function DownloadDetailsPanelContent({ selectedDownloadId }: { selectedDownloadI
         onOpenChange={setIsDeleteDialogOpen}
         onConfirm={handleDelete}
         checkboxId="delete-local-panel"
+      />
+
+      <RefreshAddressDialog
+        open={isRefreshAddressOpen}
+        onOpenChange={setIsRefreshAddressOpen}
+        download={download}
       />
     </section>
   );

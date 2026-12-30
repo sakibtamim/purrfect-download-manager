@@ -132,6 +132,18 @@ describe("DownloadContextMenu - getDownloadContextMenuActions", () => {
     expect(actions.canPause).toBe(false);
     expect(actions.canResume).toBe(false);
     expect(actions.canRedownload).toBe(true);
+    expect(actions.canRefreshAddress).toBe(true);
+  });
+
+  it("exposes canRefreshAddress only for non-muxing paused/waiting/error/removed downloads", () => {
+    expect(getDownloadContextMenuActions({ ...baseDownload, status: "paused" }).canRefreshAddress).toBe(true);
+    expect(getDownloadContextMenuActions({ ...baseDownload, status: "waiting" }).canRefreshAddress).toBe(true);
+    expect(getDownloadContextMenuActions({ ...baseDownload, status: "error" }).canRefreshAddress).toBe(true);
+    expect(getDownloadContextMenuActions({ ...baseDownload, status: "removed" }).canRefreshAddress).toBe(true);
+
+    expect(getDownloadContextMenuActions({ ...baseDownload, status: "active" }).canRefreshAddress).toBe(false);
+    expect(getDownloadContextMenuActions({ ...baseDownload, status: "complete" }).canRefreshAddress).toBe(false);
+    expect(getDownloadContextMenuActions({ ...baseDownload, status: "muxing" }).canRefreshAddress).toBe(false);
   });
 });
 

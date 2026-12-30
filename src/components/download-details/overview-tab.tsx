@@ -1,6 +1,6 @@
 "use client";
 
-import { Check, Copy, ExternalLink, FolderOpen } from "lucide-react";
+import { Check, Copy, ExternalLink, FolderOpen, Link2 } from "lucide-react";
 import type { Aria2Download } from "@/lib/aria2Client";
 import { formatBytes } from "@/lib/downloadUiHelpers";
 import { isSafeHttpUrl } from "@/lib/utils";
@@ -20,6 +20,7 @@ export interface OverviewTabProps {
   copiedUrl: boolean;
   onCopyPath: () => void;
   onCopyUrl: () => void;
+  onRefreshAddress?: () => void;
   checksumOpt: string | null;
   isChecksumError: boolean;
   hashAlgo: string;
@@ -41,6 +42,7 @@ export function OverviewTab({
   copiedUrl,
   onCopyPath,
   onCopyUrl,
+  onRefreshAddress,
   checksumOpt,
   isChecksumError,
   hashAlgo,
@@ -161,6 +163,18 @@ export function OverviewTab({
               Origin & Integrity Check
             </span>
             <div className="flex items-center gap-2">
+              {onRefreshAddress && (
+                <button
+                  type="button"
+                  onClick={onRefreshAddress}
+                  title="Refresh Download Address"
+                  aria-label="Refresh download address"
+                  className="text-[10px] text-primary hover:underline flex items-center gap-1 transition-colors cursor-pointer"
+                >
+                  <Link2 className="w-2.5 h-2.5" />
+                  <span>Refresh Address</span>
+                </button>
+              )}
               <button
                 type="button"
                 onClick={onCopyUrl}

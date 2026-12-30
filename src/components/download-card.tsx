@@ -5,6 +5,7 @@ import { useAppStore } from "@/store";
 import { Aria2Download } from "@/lib/aria2Client";
 import { DownloadContextMenu } from "@/components/download-context-menu";
 import { DeleteDownloadDialog } from "@/components/delete-download-dialog";
+import { RefreshAddressDialog } from "@/components/refresh-address-dialog";
 import { Card, CardContent } from "@/components/ui/card";
 import { Progress } from "@/components/ui/progress";
 import { Badge } from "@/components/ui/badge";
@@ -38,6 +39,7 @@ export function DownloadCard({ download }: { download: Aria2Download }) {
   const redownload = useAppStore((state) => state.redownload);
 
   const [isDeleteDialogOpen, setIsDeleteDialogOpen] = useState(false);
+  const [isRefreshAddressOpen, setIsRefreshAddressOpen] = useState(false);
   const [isRedownloading, setIsRedownloading] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
   const isRedownloadingRef = useRef(false);
@@ -287,6 +289,12 @@ export function DownloadCard({ download }: { download: Aria2Download }) {
         checkboxId={`delete-local-${download.gid}`}
       />
 
+      <RefreshAddressDialog
+        open={isRefreshAddressOpen}
+        onOpenChange={setIsRefreshAddressOpen}
+        download={download}
+      />
+
       <DownloadContextMenu
         download={download}
         position={contextMenuPos}
@@ -297,6 +305,7 @@ export function DownloadCard({ download }: { download: Aria2Download }) {
         onOpenFile={(path) => void openDownloadFile(path)}
         onOpenFolder={(path) => void revealDownloadInFolder(path, download.dir)}
         onRedownload={() => void handleRedownload()}
+        onRefreshAddress={() => setIsRefreshAddressOpen(true)}
         onViewDetails={(gid) => setSelectedDownload(gid)}
         onOpenProgressWindow={(gid) => void openProgressWindow(gid)}
         onCopyPath={(path) => void copyTextToClipboard(path)}

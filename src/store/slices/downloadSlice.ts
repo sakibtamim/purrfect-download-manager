@@ -77,6 +77,11 @@ export interface DownloadDataSlice {
   resumeAllDownloads: () => Promise<void>;
   clearCompletedDownloads: () => Promise<void>;
   redownload: (gid: string) => Promise<void>;
+  refreshDownloadAddress: (
+    gid: string,
+    newUrl: string,
+    extraHeaders?: string[]
+  ) => Promise<string>;
   setSpeedLimit: (bytesPerSecond: string) => Promise<void>;
   getUniqueFilename: (name: string, dir?: string) => Promise<string>;
 }
@@ -107,6 +112,7 @@ export const createDownloadSlice: StateCreator<DownloadState, [], [], DownloadDa
     pauseAllDownloads,
     resumeAllDownloads,
     redownload,
+    refreshDownloadAddress,
     setSpeedLimit,
   } = createDownloadControlActions(ctx);
   const { cancelDownload, deleteDownload, clearCompletedDownloads } =
@@ -141,6 +147,7 @@ export const createDownloadSlice: StateCreator<DownloadState, [], [], DownloadDa
     resumeAllDownloads,
     clearCompletedDownloads,
     redownload,
+    refreshDownloadAddress,
     setSpeedLimit,
 
     getUniqueFilename: async (name: string, dir?: string): Promise<string> => {

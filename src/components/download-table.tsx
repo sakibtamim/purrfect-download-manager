@@ -5,6 +5,7 @@ import { useAppStore } from "@/store";
 import { Aria2Download } from "@/lib/aria2Client";
 import { DownloadContextMenu } from "@/components/download-context-menu";
 import { DeleteDownloadDialog } from "@/components/delete-download-dialog";
+import { RefreshAddressDialog } from "@/components/refresh-address-dialog";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Progress } from "@/components/ui/progress";
@@ -41,6 +42,7 @@ export function DownloadTable({ downloads }: DownloadTableProps) {
   const redownload = useAppStore((state) => state.redownload);
 
   const [deleteTargetGid, setDeleteTargetGid] = useState<string | null>(null);
+  const [refreshTargetGid, setRefreshTargetGid] = useState<string | null>(null);
   const [pendingRedownloads, setPendingRedownloads] = useState<Record<string, boolean>>({});
   const [actionError, setActionError] = useState<string | null>(null);
   const pendingRedownloadSetRef = useRef<Set<string>>(new Set());
@@ -55,6 +57,11 @@ export function DownloadTable({ downloads }: DownloadTableProps) {
     if (!contextMenu) return null;
     return uniqueDownloads.find((d) => d.gid === contextMenu.gid) ?? null;
   }, [contextMenu, uniqueDownloads]);
+
+  const refreshTargetDownload = useMemo(() => {
+    if (!refreshTargetGid) return null;
+    return uniqueDownloads.find((d) => d.gid === refreshTargetGid) ?? null;
+  }, [refreshTargetGid, uniqueDownloads]);
 
   const handleCloseContextMenu = useCallback(() => {
     setContextMenu(null);
@@ -355,6 +362,16 @@ export function DownloadTable({ downloads }: DownloadTableProps) {
         checkboxId="delete-local-table"
       />
 
+      <RefreshAddressDialog
+        open={!!refreshTargetDownload}
+        onOpenChange={(openState) => {
+          if (!openState) {
+            setRefreshTargetGid(null);
+          }
+        }}
+        download={refreshTargetDownload}
+      />
+
       <DownloadContextMenu
         download={contextMenuDownload}
         position={contextMenu?.position ?? null}
@@ -379,6 +396,7 @@ export function DownloadTable({ downloads }: DownloadTableProps) {
         onOpenFile={(path) => void openDownloadFile(path)}
         onOpenFolder={(path) => void revealDownloadInFolder(path, contextMenuDownload?.dir)}
         onRedownload={(gid) => void handleRedownload(gid)}
+        onRefreshAddress={(gid) => setRefreshTargetGid(gid)}
         onViewDetails={(gid) => setSelectedDownload(gid)}
         onOpenProgressWindow={(gid) => void openProgressWindow(gid)}
         onCopyPath={(path) => void copyTextToClipboard(path)}
