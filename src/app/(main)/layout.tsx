@@ -7,6 +7,8 @@ import { BatchDownloadModal } from "@/components/batch-download-modal";
 import { PlaylistDownloadModal } from "@/components/playlist-download-modal";
 import { PostQueueCountdown } from "@/components/post-queue-countdown";
 import { DownloadDetailsPanel } from "@/components/download-details-panel";
+import { KeyboardShortcuts } from "@/components/keyboard-shortcuts";
+import { CommandPalette } from "@/components/command-palette";
 
 export default function MainLayout({
   children,
@@ -16,6 +18,8 @@ export default function MainLayout({
   return (
     <>
       <AppInitializer />
+      <KeyboardShortcuts />
+      <CommandPalette />
       <ConfirmDownloadModal />
       <BatchDownloadModal />
       <PlaylistDownloadModal />

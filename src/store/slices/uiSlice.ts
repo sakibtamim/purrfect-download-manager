@@ -111,12 +111,19 @@ export interface UISlice extends PostQueueSnapshot {
   selectedDownloadId: string | null;
   viewMode: ViewMode;
   isAddDownloadOpen: boolean;
+  isCommandPaletteOpen: boolean;
+  deleteRequestGid: string | null;
+  isClearCompletedOpen: boolean;
   stagedBatch: BatchDownloadPayload | null;
   stagedPlaylist: YtDlpPlaylistInfo | null;
   togglePlayfulMode: () => void;
   setSelectedDownload: (gid: string | null) => void;
   setViewMode: (mode: ViewMode) => void;
   setAddDownloadOpen: (open: boolean) => void;
+  setCommandPaletteOpen: (open: boolean) => void;
+  requestDeleteDownload: (gid: string) => void;
+  clearDeleteRequest: () => void;
+  setClearCompletedOpen: (open: boolean) => void;
   stageBatch: (payload: BatchDownloadPayload) => void;
   clearStagedBatch: () => void;
   stagePlaylist: (payload: YtDlpPlaylistInfo) => void;
@@ -132,6 +139,9 @@ export const createUISlice: StateCreator<DownloadState, [], [], UISlice> = (set)
   selectedDownloadId: null,
   viewMode: 'table',
   isAddDownloadOpen: false,
+  isCommandPaletteOpen: false,
+  deleteRequestGid: null,
+  isClearCompletedOpen: false,
   stagedBatch: null,
   stagedPlaylist: null,
   postQueueAction: 'none',
@@ -139,9 +149,17 @@ export const createUISlice: StateCreator<DownloadState, [], [], UISlice> = (set)
   postQueueSawError: false,
   pendingPostQueueAction: null,
   togglePlayfulMode: () => set((state) => ({ isPlayfulMode: !state.isPlayfulMode })),
-  setSelectedDownload: (gid) => set({ selectedDownloadId: gid }),
+  setSelectedDownload: (gid) =>
+    set((state) => ({
+      selectedDownloadId: gid,
+      deleteRequestGid: state.deleteRequestGid === gid ? state.deleteRequestGid : null,
+    })),
   setViewMode: (mode) => set({ viewMode: mode }),
   setAddDownloadOpen: (open) => set({ isAddDownloadOpen: open }),
+  setCommandPaletteOpen: (open) => set({ isCommandPaletteOpen: open }),
+  requestDeleteDownload: (gid) => set({ deleteRequestGid: gid }),
+  clearDeleteRequest: () => set({ deleteRequestGid: null }),
+  setClearCompletedOpen: (open) => set({ isClearCompletedOpen: open }),
   stageBatch: (payload) => set({ stagedBatch: payload }),
   clearStagedBatch: () => set({ stagedBatch: null }),
   stagePlaylist: (payload) => set({ stagedPlaylist: payload }),

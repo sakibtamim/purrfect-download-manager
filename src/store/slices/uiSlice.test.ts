@@ -262,3 +262,29 @@ describe('uiSlice post-queue actions', () => {
     expect(useAppStore.getState().postQueueSawError).toBe(false);
   });
 });
+
+describe('uiSlice deleteRequestGid lifecycle', () => {
+  beforeEach(() => {
+    useAppStore.getState().clearDeleteRequest();
+    useAppStore.getState().setSelectedDownload(null);
+  });
+
+  it('clears deleteRequestGid when selection is cleared or switches to another download', () => {
+    useAppStore.getState().setSelectedDownload('gid-1');
+    useAppStore.getState().requestDeleteDownload('gid-1');
+    expect(useAppStore.getState().deleteRequestGid).toBe('gid-1');
+
+    // Re-selecting the same download preserves the active request.
+    useAppStore.getState().setSelectedDownload('gid-1');
+    expect(useAppStore.getState().deleteRequestGid).toBe('gid-1');
+
+    // Switching selection clears the stale delete request.
+    useAppStore.getState().setSelectedDownload('gid-2');
+    expect(useAppStore.getState().deleteRequestGid).toBeNull();
+
+    // Clearing selection clears the stale delete request.
+    useAppStore.getState().requestDeleteDownload('gid-2');
+    useAppStore.getState().setSelectedDownload(null);
+    expect(useAppStore.getState().deleteRequestGid).toBeNull();
+  });
+});

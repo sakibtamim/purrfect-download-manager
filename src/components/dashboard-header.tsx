@@ -68,6 +68,8 @@ export function DashboardHeader() {
   const engineStatus = useAppStore((state) => state.engineStatus);
   const engineError = useAppStore((state) => state.engineError);
   const setAddDownloadOpen = useAppStore((state) => state.setAddDownloadOpen);
+  const confirmClearOpen = useAppStore((state) => state.isClearCompletedOpen);
+  const setConfirmClearOpen = useAppStore((state) => state.setClearCompletedOpen);
   const stageBatch = useAppStore((state) => state.stageBatch);
   const postQueueAction = useAppStore((state) => state.postQueueAction);
   const setPostQueueAction = useAppStore((state) => state.setPostQueueAction);
@@ -78,7 +80,6 @@ export function DashboardHeader() {
 
   const [limitInput, setLimitInput] = useState("");
   const [schedulerStatus, setSchedulerStatus] = useState<SchedulerStatus | null>(null);
-  const [confirmClearOpen, setConfirmClearOpen] = useState(false);
   const [isClearing, setIsClearing] = useState(false);
   const [clearError, setClearError] = useState("");
   const [queueMenuOpen, setQueueMenuOpen] = useState(false);
@@ -578,7 +579,13 @@ export function DashboardHeader() {
         </div>
       )}
 
-      <Dialog open={confirmClearOpen} onOpenChange={setConfirmClearOpen}>
+      <Dialog
+        open={confirmClearOpen}
+        onOpenChange={(open) => {
+          setClearError("");
+          setConfirmClearOpen(open);
+        }}
+      >
         <DialogContent>
           <DialogHeader>
             <DialogTitle>Clear Completed Downloads</DialogTitle>
@@ -592,7 +599,14 @@ export function DashboardHeader() {
             </p>
           )}
           <DialogFooter>
-            <Button variant="outline" onClick={() => setConfirmClearOpen(false)} disabled={isClearing}>
+            <Button
+              variant="outline"
+              onClick={() => {
+                setClearError("");
+                setConfirmClearOpen(false);
+              }}
+              disabled={isClearing}
+            >
               Cancel
             </Button>
             <Button variant="destructive" onClick={() => void handleConfirmClear()} disabled={isClearing}>

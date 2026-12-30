@@ -181,16 +181,6 @@ function DownloadDetailsPanelContent({ selectedDownloadId }: { selectedDownloadI
     return () => { isMounted = false; };
   }, [selectedDownloadId, showConnections]);
 
-  useEffect(() => {
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !isRefreshAddressOpen && !isDeleteDialogOpen) {
-        setSelectedDownload(null);
-      }
-    };
-    window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [setSelectedDownload, isRefreshAddressOpen, isDeleteDialogOpen]);
-
   if (!download) {
     return null;
   }

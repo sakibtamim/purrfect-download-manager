@@ -71,6 +71,7 @@ export function DownloadListView({
             <Search className="w-3.5 h-3.5 text-muted-foreground mr-1.5 shrink-0" />
             <input
               type="text"
+              data-pdm-search-input=""
               placeholder="Filter downloads..."
               aria-label="Filter downloads"
               value={searchQuery}
