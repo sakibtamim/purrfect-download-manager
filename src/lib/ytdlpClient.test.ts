@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { ytdlpClient, downloadMediaStream, cancelSidecarTask, isDirectHttp, getStreamProtocol, parseYtdlpProgressLine, groupAudioTracksByLanguage, RawFormat } from './ytdlpClient';
+import { ytdlpClient, extractPlaylistInfo, downloadMediaStream, cancelSidecarTask, isDirectHttp, getStreamProtocol, parseYtdlpProgressLine, groupAudioTracksByLanguage, RawFormat } from './ytdlpClient';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 
@@ -731,5 +731,117 @@ describe('multi-language audio track discovery & grouping', () => {
       label: 'Hindi',
       isDefault: true,
     });
+  });
+});
+
+describe('extractPlaylistInfo', () => {
+  beforeEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('parses playlist entries, filters unsafe/private URLs, and resolves YouTube IDs', async () => {
+    vi.mocked(invoke).mockResolvedValue(
+      JSON.stringify({
+        title: 'My Mix',
+        entries: [
+          {
+            id: 'dQw4w9WgXcQ',
+            title: 'Track One',
+            url: 'dQw4w9WgXcQ',
+            duration: 212,
+            thumbnail: 'https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg',
+          },
+          {
+            id: 'direct-1',
+            title: 'Direct Entry',
+            url: 'https://www.youtube.com/watch?v=abc12345678',
+          },
+          {
+            id: 'unsafe-js',
+            title: 'Bad JS',
+            url: 'javascript:alert(1)',
+          },
+          {
+            id: 'private-ip',
+            title: 'Internal',
+            url: 'http://127.0.0.1:8080/secret',
+          },
+        ],
+      })
+    );
+
+    const res = await extractPlaylistInfo('https://www.youtube.com/playlist?list=PL123', {
+      maxItems: 4,
+    });
+
+    expect(invoke).toHaveBeenCalledWith('ytdlp_extract_playlist', {
+      url: 'https://www.youtube.com/playlist?list=PL123',
+      maxItems: 4,
+    });
+    expect(res.title).toBe('My Mix');
+    expect(res.truncated).toBe(true);
+    expect(res.entries).toEqual([
+      {
+        id: 'dQw4w9WgXcQ',
+        title: 'Track One',
+        url: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+        duration: 212,
+        thumbnail: 'https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg',
+      },
+      {
+        id: 'direct-1',
+        title: 'Direct Entry',
+        url: 'https://www.youtube.com/watch?v=abc12345678',
+      },
+    ]);
+  });
+
+  it('deduplicates repeated entry IDs uniquely', async () => {
+    vi.mocked(invoke).mockResolvedValue(
+      JSON.stringify({
+        title: 'Dupes',
+        entries: [
+          { id: 'dup-id', title: 'First', url: 'https://example.com/1' },
+          { id: 'dup-id', title: 'Second', url: 'https://example.com/2' },
+        ],
+      })
+    );
+
+    const res = await extractPlaylistInfo('https://example.com/playlist');
+    expect(res.entries.map((e) => e.id)).toEqual(['dup-id', 'dup-id-1']);
+  });
+
+  it('never rewrites 11-char IDs to youtube.com for non-YouTube playlists', async () => {
+    vi.mocked(invoke).mockResolvedValue(
+      JSON.stringify({
+        title: 'SoundCloud Set',
+        entries: [
+          { id: 'abcdefghijk', title: 'Bare ID', url: 'abcdefghijk' },
+          { id: 'ok-1', title: 'Valid URL', url: 'https://soundcloud.com/a/b' },
+        ],
+      })
+    );
+
+    const res = await extractPlaylistInfo('https://soundcloud.com/artist/sets/mix');
+    expect(res.entries).toEqual([
+      { id: 'ok-1', title: 'Valid URL', url: 'https://soundcloud.com/a/b' },
+    ]);
+  });
+
+  it('rejects non-public playlist URLs and out-of-range or non-integer maxItems', async () => {
+    await expect(extractPlaylistInfo('http://127.0.0.1/playlist')).rejects.toThrow(/HTTP\/HTTPS/i);
+    await expect(
+      extractPlaylistInfo('https://www.youtube.com/playlist?list=PL123', { maxItems: 0 })
+    ).rejects.toThrow(/maxItems/i);
+    await expect(
+      extractPlaylistInfo('https://www.youtube.com/playlist?list=PL123', { maxItems: 201 })
+    ).rejects.toThrow(/maxItems/i);
+    await expect(
+      extractPlaylistInfo('https://www.youtube.com/playlist?list=PL123', { maxItems: 1.5 })
+    ).rejects.toThrow(/maxItems/i);
+    await expect(
+      extractPlaylistInfo('https://www.youtube.com/playlist?list=PL123', { maxItems: Number.NaN })
+    ).rejects.toThrow(/maxItems/i);
+    expect(invoke).not.toHaveBeenCalled();
   });
 });

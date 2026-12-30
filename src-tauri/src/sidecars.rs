@@ -21,6 +21,8 @@ const MAX_TASK_ID_LEN: usize = 64;
 const MAX_FORMAT_ID_LEN: usize = 64;
 const MAX_COOKIE_HEADER_BYTES: usize = 32 * 1024;
 const MAX_EXTRACT_HEADER_VALUE_BYTES: usize = 1024;
+const DEFAULT_PLAYLIST_MAX_ITEMS: u32 = 50;
+const MAX_PLAYLIST_MAX_ITEMS: u32 = 200;
 const YTDLP_PROGRESS_TEMPLATE: &str = "download:PDM_PROGRESS:%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s|%(progress._percent_str)s";
 
 struct RegisteredSidecarChild {
@@ -875,6 +877,53 @@ pub(crate) fn build_ytdlp_extract_args_with_options(
     args.push("--".to_string());
     args.push(validated_url.to_string());
     args
+}
+
+pub(crate) fn validate_playlist_max_items(max_items: Option<u32>) -> Result<u32, String> {
+    match max_items {
+        None => Ok(DEFAULT_PLAYLIST_MAX_ITEMS),
+        Some(n) if (1..=MAX_PLAYLIST_MAX_ITEMS).contains(&n) => Ok(n),
+        Some(_) => Err(format!(
+            "maxItems must be between 1 and {}",
+            MAX_PLAYLIST_MAX_ITEMS
+        )),
+    }
+}
+
+pub(crate) fn build_ytdlp_playlist_args_with_options(
+    validated_url: &str,
+    max_items: Option<u32>,
+    include_node_runtime: bool,
+    options: &YtdlpExtractOptions<'_>,
+) -> Result<Vec<String>, String> {
+    let cap = validate_playlist_max_items(max_items)?;
+    let mut args = vec![
+        "--flat-playlist".to_string(),
+        "--dump-single-json".to_string(),
+        "--no-warnings".to_string(),
+        "--no-exec".to_string(),
+        "--playlist-end".to_string(),
+        cap.to_string(),
+    ];
+    if include_node_runtime {
+        args.push("--js-runtimes".to_string());
+        args.push("node".to_string());
+    }
+    if let Some(cookie_path) = options.cookies_path {
+        args.push("--cookies".to_string());
+        args.push(path_for_cli(cookie_path));
+    }
+    if let Some(ua) = sanitize_extract_header_value(options.user_agent) {
+        args.push("--user-agent".to_string());
+        args.push(ua);
+    }
+    if let Some(referer) = sanitize_extract_header_value(options.referrer) {
+        args.push("--referer".to_string());
+        args.push(referer);
+    }
+    args.push("--".to_string());
+    args.push(validated_url.to_string());
+    Ok(args)
 }
 
 #[cfg(test)]
@@ -1896,6 +1945,40 @@ pub async fn ytdlp_extract_info(
         referrer: referrer.as_deref(),
     };
     let args = build_ytdlp_extract_args_with_options(parsed.as_str(), has_node_on_path(), &options);
+    let output = run_ytdlp_with_fallback(&app, &args, None).await;
+    drop(cookie_file);
+    Ok(output?.stdout)
+}
+
+#[tauri::command]
+pub async fn ytdlp_extract_playlist(
+    app: tauri::AppHandle,
+    url: String,
+    max_items: Option<u32>,
+    cookies: Option<String>,
+    user_agent: Option<String>,
+    referer: Option<String>,
+) -> Result<String, String> {
+    let validated_cap = validate_playlist_max_items(max_items)?;
+    let parsed = validate_public_http_url_with_dns(&url).await?;
+    let cookie_file = match cookies.as_deref() {
+        Some(raw) => match format_netscape_cookies(raw, &parsed)? {
+            Some(jar) => Some(TempCookieFile::create_for_app(&app, jar.as_bytes())?),
+            None => None,
+        },
+        None => None,
+    };
+    let options = YtdlpExtractOptions {
+        cookies_path: cookie_file.as_ref().map(TempCookieFile::path),
+        user_agent: user_agent.as_deref(),
+        referrer: referer.as_deref(),
+    };
+    let args = build_ytdlp_playlist_args_with_options(
+        parsed.as_str(),
+        Some(validated_cap),
+        has_node_on_path(),
+        &options,
+    )?;
     let output = run_ytdlp_with_fallback(&app, &args, None).await;
     drop(cookie_file);
     Ok(output?.stdout)
@@ -2969,5 +3052,85 @@ mod tests {
         assert!(!args
             .iter()
             .any(|a| a.to_ascii_lowercase().contains("cookie:")));
+    }
+
+    #[test]
+    fn test_build_ytdlp_playlist_args_with_options_and_cap_validation() {
+        let cookie_path = Path::new("/tmp/pdm-ytdlp-cookies-pl.txt");
+        let opts = YtdlpExtractOptions {
+            cookies_path: Some(cookie_path),
+            user_agent: Some("PlaylistUA/1.0\r\nBad: 1"),
+            referrer: Some("https://www.youtube.com/playlist?list=PL123"),
+        };
+
+        // Default cap is 50
+        let default_args = build_ytdlp_playlist_args_with_options(
+            "https://www.youtube.com/playlist?list=PL123",
+            None,
+            false,
+            &YtdlpExtractOptions::default(),
+        )
+        .expect("default playlist args");
+        assert!(default_args
+            .windows(2)
+            .any(|w| w == ["--playlist-end", "50"]));
+        assert!(default_args.iter().any(|a| a == "--flat-playlist"));
+        assert!(default_args.iter().any(|a| a == "--dump-single-json"));
+        assert!(default_args.iter().any(|a| a == "--no-warnings"));
+        assert!(default_args.iter().any(|a| a == "--no-exec"));
+        assert!(!default_args.iter().any(|a| a == "--js-runtimes"));
+        assert!(!default_args.iter().any(|a| a == "--cookies"));
+        assert!(default_args.ends_with(&[
+            "--".to_string(),
+            "https://www.youtube.com/playlist?list=PL123".to_string()
+        ]));
+
+        // Explicit cap with options and cookie file hygiene
+        let args = build_ytdlp_playlist_args_with_options(
+            "https://www.youtube.com/playlist?list=PL123",
+            Some(200),
+            true,
+            &opts,
+        )
+        .expect("valid playlist args");
+        let dash_dash = args.iter().position(|a| a == "--").unwrap();
+        let cookies_pos = args.iter().position(|a| a == "--cookies").unwrap();
+        let ua_pos = args.iter().position(|a| a == "--user-agent").unwrap();
+        let ref_pos = args.iter().position(|a| a == "--referer").unwrap();
+        let end_pos = args.iter().position(|a| a == "--playlist-end").unwrap();
+        assert!(end_pos < dash_dash);
+        assert_eq!(args[end_pos + 1], "200");
+        assert!(cookies_pos < dash_dash);
+        assert_eq!(args[cookies_pos + 1], path_for_cli(cookie_path));
+        assert!(ua_pos < dash_dash);
+        assert_eq!(args[ua_pos + 1], "PlaylistUA/1.0Bad: 1");
+        assert!(ref_pos < dash_dash);
+        assert!(args.windows(2).any(|w| w == ["--js-runtimes", "node"]));
+        assert!(!args
+            .iter()
+            .any(|a| a.to_ascii_lowercase().contains("cookie:")));
+
+        // Boundary rejections
+        assert!(build_ytdlp_playlist_args_with_options(
+            "https://www.youtube.com/playlist?list=PL123",
+            Some(0),
+            false,
+            &YtdlpExtractOptions::default(),
+        )
+        .is_err());
+        assert!(build_ytdlp_playlist_args_with_options(
+            "https://www.youtube.com/playlist?list=PL123",
+            Some(201),
+            false,
+            &YtdlpExtractOptions::default(),
+        )
+        .is_err());
+        assert!(build_ytdlp_playlist_args_with_options(
+            "https://www.youtube.com/playlist?list=PL123",
+            Some(1),
+            false,
+            &YtdlpExtractOptions::default(),
+        )
+        .is_ok());
     }
 }

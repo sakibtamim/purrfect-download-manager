@@ -400,6 +400,33 @@ export function isMediaPageUrl(rawUrl: string): boolean {
   }
 }
 
+/**
+ * Returns true when rawUrl is an HTTP(S) URL that looks like a playlist, channel,
+ * set, or album page suitable for opt-in flat playlist extraction.
+ */
+export function isPlaylistLikeUrl(rawUrl: string): boolean {
+  if (!isSafeHttpUrl(rawUrl)) return false;
+  try {
+    const parsed = new URL(rawUrl.trim());
+    if (parsed.searchParams.get('list')?.trim()) {
+      return true;
+    }
+    const path = parsed.pathname.toLowerCase();
+    if (path === '/playlist' || path.startsWith('/playlist/')) {
+      return true;
+    }
+    if (path.includes('/channel/') || path.includes('/sets/') || path.includes('/album/')) {
+      return true;
+    }
+    if (path.startsWith('/@') || path.includes('/@')) {
+      return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
 const MANIFEST_EXT_RE = /\.(?:m3u8|mpd)$/i;
 
 /**

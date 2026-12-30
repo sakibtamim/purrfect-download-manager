@@ -2,7 +2,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { getLanguageLabel, normalizeLanguageBase, toIso639_2 } from './audioLanguages';
 import { isTauri, redactUrlForLog } from './platform';
-import { decodeFilename, isManifestUrl, isPublicHttpUrl, isSafeHttpUrl, sanitizeHeaderRecord } from './utils';
+import { decodeFilename, isManifestUrl, isPublicHttpUrl, isSafeHttpUrl, isYouTubePageUrl, sanitizeHeaderRecord } from './utils';
 
 export type StreamProtocol = 'http' | 'hls' | 'dash';
 
@@ -622,6 +622,156 @@ function buildExtractInvokePayload(
   return payload;
 }
 
+export interface YtDlpPlaylistEntry {
+  id: string;
+  title: string;
+  url: string;
+  duration?: number;
+  thumbnail?: string;
+}
+
+export interface YtDlpPlaylistInfo {
+  title: string;
+  entries: YtDlpPlaylistEntry[];
+  truncated: boolean;
+}
+
+export interface ExtractPlaylistInfoOptions {
+  maxItems?: number;
+  cookies?: string;
+  userAgent?: string;
+  referer?: string;
+}
+
+const DEFAULT_PLAYLIST_MAX_ITEMS = 50;
+const MAX_PLAYLIST_MAX_ITEMS = 200;
+const YOUTUBE_VIDEO_ID_RE = /^[\w-]{11}$/;
+
+function resolvePlaylistEntryUrl(rawEntry: Record<string, unknown>, playlistUrl: string): string | null {
+  const rawUrl = typeof rawEntry.url === 'string' ? rawEntry.url.trim() : '';
+  if (rawUrl && isSafeHttpUrl(rawUrl) && isPublicHttpUrl(rawUrl)) {
+    return rawUrl;
+  }
+  const rawWebpageUrl = typeof rawEntry.webpage_url === 'string' ? rawEntry.webpage_url.trim() : '';
+  if (rawWebpageUrl && isSafeHttpUrl(rawWebpageUrl) && isPublicHttpUrl(rawWebpageUrl)) {
+    return rawWebpageUrl;
+  }
+  if (isYouTubePageUrl(playlistUrl)) {
+    const candidateId =
+      (rawUrl && YOUTUBE_VIDEO_ID_RE.test(rawUrl) ? rawUrl : '') ||
+      (typeof rawEntry.id === 'string' && YOUTUBE_VIDEO_ID_RE.test(rawEntry.id.trim())
+        ? rawEntry.id.trim()
+        : '');
+    if (candidateId) {
+      return `https://www.youtube.com/watch?v=${candidateId}`;
+    }
+  }
+  return null;
+}
+
+export async function extractPlaylistInfo(
+  playlistUrl: string,
+  options?: ExtractPlaylistInfoOptions
+): Promise<YtDlpPlaylistInfo> {
+  if (!isPublicHttpUrl(playlistUrl)) {
+    throw new Error('Invalid playlist URL: only public HTTP/HTTPS URLs are supported.');
+  }
+  assertTauriRuntime();
+
+  const rawMaxItems = options?.maxItems;
+  if (rawMaxItems !== undefined) {
+    if (typeof rawMaxItems !== 'number' || !Number.isInteger(rawMaxItems)) {
+      throw new Error(`Invalid maxItems: must be an integer between 1 and ${MAX_PLAYLIST_MAX_ITEMS}.`);
+    }
+  }
+  const maxItems = rawMaxItems ?? DEFAULT_PLAYLIST_MAX_ITEMS;
+  if (maxItems < 1 || maxItems > MAX_PLAYLIST_MAX_ITEMS) {
+    throw new Error(`Invalid maxItems: must be an integer between 1 and ${MAX_PLAYLIST_MAX_ITEMS}.`);
+  }
+
+  const payload: {
+    url: string;
+    maxItems: number;
+    cookies?: string;
+    userAgent?: string;
+    referer?: string;
+  } = {
+    url: playlistUrl.trim(),
+    maxItems,
+  };
+
+  if (options?.cookies) {
+    const cleaned = stripControlChars(options.cookies);
+    if (cleaned) payload.cookies = cleaned.slice(0, MAX_COOKIES_LENGTH);
+  }
+  if (options?.userAgent) {
+    const cleaned = stripControlChars(options.userAgent);
+    if (cleaned) payload.userAgent = cleaned.slice(0, MAX_HEADER_FIELD_LENGTH);
+  }
+  if (options?.referer) {
+    const cleaned = stripControlChars(options.referer).slice(0, MAX_HEADER_FIELD_LENGTH);
+    if (cleaned && isSafeHttpUrl(cleaned)) payload.referer = cleaned;
+  }
+
+  const stdout = await invoke<string>('ytdlp_extract_playlist', payload);
+  let data: Record<string, unknown>;
+  try {
+    const parsed = JSON.parse(stdout);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error('Unexpected playlist JSON payload');
+    }
+    data = parsed as Record<string, unknown>;
+  } catch (err) {
+    throw new Error(
+      `Failed to parse yt-dlp playlist output: ${err instanceof Error ? err.message : String(err)}`
+    );
+  }
+
+  const rawEntries = Array.isArray(data.entries) ? data.entries : [];
+  const entries: YtDlpPlaylistEntry[] = [];
+  const seenIds = new Set<string>();
+  for (let i = 0; i < rawEntries.length; i++) {
+    const item = rawEntries[i];
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const rawEntry = item as Record<string, unknown>;
+    const resolvedUrl = resolvePlaylistEntryUrl(rawEntry, playlistUrl);
+    if (!resolvedUrl) continue;
+    const baseId =
+      typeof rawEntry.id === 'string' && rawEntry.id.trim()
+        ? rawEntry.id.trim()
+        : `${i}-${resolvedUrl}`;
+    const id = seenIds.has(baseId) ? `${baseId}-${i}` : baseId;
+    seenIds.add(id);
+    const title =
+      typeof rawEntry.title === 'string' && rawEntry.title.trim()
+        ? rawEntry.title.trim()
+        : `Item ${i + 1}`;
+    const duration =
+      typeof rawEntry.duration === 'number' && Number.isFinite(rawEntry.duration) && rawEntry.duration > 0
+        ? rawEntry.duration
+        : undefined;
+    const rawThumb = typeof rawEntry.thumbnail === 'string' ? rawEntry.thumbnail.trim() : '';
+    const thumbnail = rawThumb && isSafeHttpUrl(rawThumb) ? rawThumb : undefined;
+    entries.push({
+      id,
+      title,
+      url: resolvedUrl,
+      ...(duration !== undefined ? { duration } : {}),
+      ...(thumbnail !== undefined ? { thumbnail } : {}),
+    });
+  }
+
+  const title =
+    typeof data.title === 'string' && data.title.trim() ? data.title.trim() : 'Playlist';
+  const truncated = rawEntries.length >= maxItems;
+
+  return {
+    title,
+    entries,
+    truncated,
+  };
+}
+
 export const ytdlpClient = {
   /**
    * Extracts direct video stream URLs and metadata from a given URL using yt-dlp.
@@ -794,6 +944,7 @@ export const ytdlpClient = {
       throw error;
     }
   },
+  extractPlaylistInfo,
   downloadMediaStream,
   cancelSidecarTask
 };

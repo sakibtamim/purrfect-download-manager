@@ -226,6 +226,7 @@ pub fn run() {
             drives::get_system_drives,
             register_range_proxy_target,
             sidecars::ytdlp_extract_info,
+            sidecars::ytdlp_extract_playlist,
             sidecars::ytdlp_download_media_stream,
             sidecars::cancel_sidecar_task,
             sidecars::ffmpeg_mux

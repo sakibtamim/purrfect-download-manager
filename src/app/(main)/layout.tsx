@@ -4,6 +4,7 @@ import { DashboardHeader } from "@/components/dashboard-header";
 import { AppInitializer } from "@/components/app-initializer";
 import { ConfirmDownloadModal } from "@/components/confirm-download-modal";
 import { BatchDownloadModal } from "@/components/batch-download-modal";
+import { PlaylistDownloadModal } from "@/components/playlist-download-modal";
 import { PostQueueCountdown } from "@/components/post-queue-countdown";
 import { DownloadDetailsPanel } from "@/components/download-details-panel";
 
@@ -17,6 +18,7 @@ export default function MainLayout({
       <AppInitializer />
       <ConfirmDownloadModal />
       <BatchDownloadModal />
+      <PlaylistDownloadModal />
       <PostQueueCountdown />
       <TitleBar />
       <div className="flex-1 flex overflow-hidden min-h-0">

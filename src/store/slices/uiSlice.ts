@@ -1,4 +1,5 @@
 import type { StateCreator } from 'zustand';
+import type { YtDlpPlaylistInfo } from '@/lib/ytdlpClient';
 import type { BatchDownloadPayload, DownloadState } from '../types';
 
 export type ViewMode = 'table' | 'cards';
@@ -111,12 +112,15 @@ export interface UISlice extends PostQueueSnapshot {
   viewMode: ViewMode;
   isAddDownloadOpen: boolean;
   stagedBatch: BatchDownloadPayload | null;
+  stagedPlaylist: YtDlpPlaylistInfo | null;
   togglePlayfulMode: () => void;
   setSelectedDownload: (gid: string | null) => void;
   setViewMode: (mode: ViewMode) => void;
   setAddDownloadOpen: (open: boolean) => void;
   stageBatch: (payload: BatchDownloadPayload) => void;
   clearStagedBatch: () => void;
+  stagePlaylist: (payload: YtDlpPlaylistInfo) => void;
+  clearStagedPlaylist: () => void;
   setPostQueueAction: (action: PostQueueAction) => void;
   setPostQueueState: (patch: Partial<PostQueueSnapshot>) => void;
   cancelPostQueueCountdown: () => void;
@@ -129,6 +133,7 @@ export const createUISlice: StateCreator<DownloadState, [], [], UISlice> = (set)
   viewMode: 'table',
   isAddDownloadOpen: false,
   stagedBatch: null,
+  stagedPlaylist: null,
   postQueueAction: 'none',
   postQueueArmed: false,
   postQueueSawError: false,
@@ -139,6 +144,8 @@ export const createUISlice: StateCreator<DownloadState, [], [], UISlice> = (set)
   setAddDownloadOpen: (open) => set({ isAddDownloadOpen: open }),
   stageBatch: (payload) => set({ stagedBatch: payload }),
   clearStagedBatch: () => set({ stagedBatch: null }),
+  stagePlaylist: (payload) => set({ stagedPlaylist: payload }),
+  clearStagedPlaylist: () => set({ stagedPlaylist: null }),
   setPostQueueAction: (action) =>
     set({
       postQueueAction: action,

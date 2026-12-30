@@ -1,7 +1,7 @@
 "use client";
 
 import { useState, useEffect, useMemo } from "react";
-import { ChevronDown, AlertCircle, Film, Loader2, Upload, List } from "lucide-react";
+import { ChevronDown, AlertCircle, Film, ListVideo, Loader2, Upload, List } from "lucide-react";
 import { useAppStore } from "@/store";
 import { isTauri } from "@/lib/platform";
 import { ytdlpClient } from "@/lib/ytdlpClient";
@@ -25,6 +25,7 @@ import {
   type ChecksumAlgorithm,
   type DetectedChecksum,
   isMediaPageUrl,
+  isPlaylistLikeUrl,
   isSafeHttpUrl,
   validateChecksum,
 } from "@/lib/utils";
@@ -37,6 +38,7 @@ export function AddDownloadModal() {
   const addDownload = useAppStore((state) => state.addDownload);
   const stageDownload = useAppStore((state) => state.stageDownload);
   const stageBatch = useAppStore((state) => state.stageBatch);
+  const stagePlaylist = useAppStore((state) => state.stagePlaylist);
 
   const [mode, setMode] = useState<AddDownloadMode>("single");
   const [url, setUrl] = useState("");
@@ -46,8 +48,10 @@ export function AddDownloadModal() {
   const [formError, setFormError] = useState("");
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [isExtracting, setIsExtracting] = useState(false);
+  const [isExtractingPlaylist, setIsExtractingPlaylist] = useState(false);
   const [isImporting, setIsImporting] = useState(false);
   const looksLikeMedia = mode === "single" && isMediaPageUrl(url);
+  const looksLikePlaylist = mode === "single" && isPlaylistLikeUrl(url);
 
   const parsedMulti = useMemo(() => parsePlainTextUrls(multiUrlText), [multiUrlText]);
 
@@ -95,7 +99,7 @@ export function AddDownloadModal() {
     };
   }, []);
 
-  const isBusy = isSubmitting || isExtracting || isImporting;
+  const isBusy = isSubmitting || isExtracting || isExtractingPlaylist || isImporting;
 
   const resetForm = () => {
     setMode("single");
@@ -238,6 +242,31 @@ export function AddDownloadModal() {
       setFormError(error instanceof Error ? error.message : "Failed to extract media info.");
     } finally {
       setIsExtracting(false);
+    }
+  };
+
+  const handleExtractPlaylist = async () => {
+    const trimmedUrl = url.trim();
+    if (!trimmedUrl) {
+      setFormError("Please enter a playlist URL.");
+      return;
+    }
+    if (!isSafeHttpUrl(trimmedUrl)) {
+      setFormError("Only HTTP and HTTPS URLs are supported.");
+      return;
+    }
+
+    setIsExtractingPlaylist(true);
+    setFormError("");
+    try {
+      const playlist = await ytdlpClient.extractPlaylistInfo(trimmedUrl);
+      stagePlaylist(playlist);
+      resetForm();
+      setOpen(false);
+    } catch (error) {
+      setFormError(error instanceof Error ? error.message : "Failed to extract playlist info.");
+    } finally {
+      setIsExtractingPlaylist(false);
     }
   };
 
@@ -394,22 +423,40 @@ export function AddDownloadModal() {
               </p>
             )}
           </div>
-          <DialogFooter className="gap-2 sm:justify-between">
+          <DialogFooter className="gap-2 sm:justify-between flex-wrap">
             {mode === "single" ? (
-              <Button
-                type="button"
-                variant={looksLikeMedia ? "default" : "outline"}
-                onClick={() => void handleExtractMedia()}
-                disabled={isBusy || !url.trim()}
-                className="gap-1.5"
-              >
-                {isExtracting ? (
-                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                ) : (
-                  <Film className="w-3.5 h-3.5" />
+              <div className="flex items-center gap-2 flex-wrap">
+                <Button
+                  type="button"
+                  variant={looksLikeMedia ? "default" : "outline"}
+                  onClick={() => void handleExtractMedia()}
+                  disabled={isBusy || !url.trim()}
+                  className="gap-1.5"
+                >
+                  {isExtracting ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Film className="w-3.5 h-3.5" />
+                  )}
+                  {isExtracting ? "Extracting..." : "Extract Media"}
+                </Button>
+                {looksLikePlaylist && (
+                  <Button
+                    type="button"
+                    variant="secondary"
+                    onClick={() => void handleExtractPlaylist()}
+                    disabled={isBusy || !url.trim()}
+                    className="gap-1.5"
+                  >
+                    {isExtractingPlaylist ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <ListVideo className="w-3.5 h-3.5" />
+                    )}
+                    {isExtractingPlaylist ? "Loading..." : "Extract Playlist"}
+                  </Button>
                 )}
-                {isExtracting ? "Extracting..." : "Extract Media"}
-              </Button>
+              </div>
             ) : (
               <Button
                 type="button"

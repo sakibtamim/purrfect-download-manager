@@ -11,6 +11,7 @@ import {
   isSafeHttpUrl,
   isPublicHttpUrl,
   isYouTubePageUrl,
+  isPlaylistLikeUrl,
   isDirectMediaUrl,
   isManifestUrl,
   sanitizeHeaderLines,
@@ -313,6 +314,25 @@ describe('isYouTubePageUrl', () => {
     expect(isYouTubePageUrl('https://evil.com/?next=youtube.com')).toBe(false);
     expect(isYouTubePageUrl('https://notyoutube.com/watch?v=123')).toBe(false);
     expect(isYouTubePageUrl('javascript://youtube.com/%0aalert(1)')).toBe(false);
+  });
+});
+
+describe('isPlaylistLikeUrl', () => {
+  it('detects playlist, list param, channel, @handle, sets, and album URLs', () => {
+    expect(isPlaylistLikeUrl('https://www.youtube.com/playlist?list=PL12345')).toBe(true);
+    expect(isPlaylistLikeUrl('https://www.youtube.com/watch?v=abc12345678&list=PL12345')).toBe(true);
+    expect(isPlaylistLikeUrl('https://www.youtube.com/channel/UC123456789')).toBe(true);
+    expect(isPlaylistLikeUrl('https://www.youtube.com/@SomeCreator/videos')).toBe(true);
+    expect(isPlaylistLikeUrl('https://soundcloud.com/artist/sets/my-mix')).toBe(true);
+    expect(isPlaylistLikeUrl('https://bandcamp.example/album/cool-record')).toBe(true);
+  });
+
+  it('rejects normal videos, empty list param, and unsafe schemes', () => {
+    expect(isPlaylistLikeUrl('https://www.youtube.com/watch?v=abc12345678')).toBe(false);
+    expect(isPlaylistLikeUrl('https://www.youtube.com/watch?v=abc12345678&list=')).toBe(false);
+    expect(isPlaylistLikeUrl('https://example.com/my-playlist-notes')).toBe(false);
+    expect(isPlaylistLikeUrl('file:///playlist')).toBe(false);
+    expect(isPlaylistLikeUrl('javascript:alert(1)')).toBe(false);
   });
 });
 
