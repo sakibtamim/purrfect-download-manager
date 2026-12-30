@@ -15,6 +15,7 @@ import { FolderOpen, AlertCircle, Check } from "lucide-react";
 import { type DetectedChecksum, type SystemDrive, parseContentDispositionFilename, isPublicHttpUrl, isSafeHttpUrl, sanitizeHeaderLines } from "@/lib/utils";
 import { formatBytes } from "@/lib/downloadUiHelpers";
 import { loadSystemDrives } from "@/lib/drivePicker";
+import { resolveTargetDownloadDir } from "@/lib/folderRouting";
 import { fetchPublicUrl } from "@/lib/platform";
 import { type YtDlpFormat } from "@/lib/ytdlpClient";
 import {
@@ -58,6 +59,9 @@ function ConfirmDownloadDialogContent({ stagedDownload, onClose }: ConfirmDownlo
   const addDownload = useAppStore((state) => state.addDownload);
   const deleteDownload = useAppStore((state) => state.deleteDownload);
   const defaultDownloadDir = useAppStore((state) => state.defaultDownloadDir);
+  const autoRouteByCategory = useAppStore((state) => state.autoRouteByCategory);
+  const categoryFolders = useAppStore((state) => state.categoryFolders);
+  const folderRules = useAppStore((state) => state.folderRules);
 
   const { selectedFormatId: initialFormatId, displaySize: initialSize } = resolveInitialDownloadSelection(stagedDownload);
   const initialName = getInitialFilename(stagedDownload);
@@ -66,9 +70,19 @@ function ConfirmDownloadDialogContent({ stagedDownload, onClose }: ConfirmDownlo
       ? stagedDownload.checksum
       : undefined;
 
-  const [saveDir, setSaveDir] = useState<string>("");
+  const [manualSaveDir, setManualSaveDir] = useState<string | null>(null);
   const [drives, setDrives] = useState<SystemDrive[]>([]);
   const [rawFilename, setRawFilename] = useState<string>(initialName);
+  const saveDir =
+    manualSaveDir ??
+    resolveTargetDownloadDir({
+      url: stagedDownload.sourceUrl || stagedDownload.url,
+      filename: rawFilename,
+      autoRouteByCategory,
+      categoryFolders,
+      folderRules,
+      defaultDownloadDir,
+    });
   const [displayFilename, setDisplayFilename] = useState<string>(initialName);
   const [isUserEditedFilename, setIsUserEditedFilename] = useState(false);
   const [displaySize, setDisplaySize] = useState<string>(initialSize);
@@ -238,7 +252,7 @@ function ConfirmDownloadDialogContent({ stagedDownload, onClose }: ConfirmDownlo
         defaultPath,
       });
       if (selectedPath && typeof selectedPath === 'string') {
-        setSaveDir(selectedPath);
+        setManualSaveDir(selectedPath);
       }
     } catch (e) {
       console.error("Failed to open dialog", e);
@@ -252,7 +266,8 @@ function ConfirmDownloadDialogContent({ stagedDownload, onClose }: ConfirmDownlo
 
     const currentFormat = stagedDownload.mediaFormats?.find(f => f.format_id === selectedFormatId);
     const urlToDownload = currentFormat?.url || stagedDownload.url;
-    const finalDir = saveDir || "";
+    const clearedExplicitly = manualSaveDir !== null && manualSaveDir.trim() === "";
+    const finalDir = clearedExplicitly ? "" : saveDir || "";
 
     isSubmittingRef.current = true;
     setIsSubmitting(true);
@@ -272,7 +287,8 @@ function ConfirmDownloadDialogContent({ stagedDownload, onClose }: ConfirmDownlo
           selectedSubtitles.length > 0 ||
           (showEmbedChapters && embedChapters) ||
           (showEmbedThumbnail && embedThumbnail) ||
-          currentFormat.streamProtocol
+          currentFormat.streamProtocol ||
+          clearedExplicitly
             ? {
                 ...(currentFormat.format_id ? { formatId: currentFormat.format_id } : {}),
                 ...(currentFormat.streamProtocol
@@ -283,6 +299,7 @@ function ConfirmDownloadDialogContent({ stagedDownload, onClose }: ConfirmDownlo
                   : {}),
                 ...(showEmbedChapters && embedChapters ? { embedChapters: true } : {}),
                 ...(showEmbedThumbnail && embedThumbnail ? { embedThumbnail: true } : {}),
+                ...(clearedExplicitly ? { skipAutoRoute: true } : {}),
               }
             : undefined;
         await addDownload(
@@ -298,6 +315,9 @@ function ConfirmDownloadDialogContent({ stagedDownload, onClose }: ConfirmDownlo
           addOptions
         );
       } else {
+        const plainOptions: AddDownloadOptions | undefined = clearedExplicitly
+          ? { skipAutoRoute: true }
+          : undefined;
         await addDownload(
           urlToDownload,
           sanitizeHeaderLines(stagedDownload.headers || []),
@@ -306,7 +326,9 @@ function ConfirmDownloadDialogContent({ stagedDownload, onClose }: ConfirmDownlo
           undefined,
           detectedChecksum,
           stagedDownload.sourceUrl,
-          stagedDownload.fileSize
+          stagedDownload.fileSize,
+          undefined,
+          plainOptions
         );
       }
       if (stagedDownload.replaceGid) {
@@ -405,7 +427,9 @@ function ConfirmDownloadDialogContent({ stagedDownload, onClose }: ConfirmDownlo
             <Input
               id="staged-savedir"
               value={saveDir}
-              onChange={(e) => setSaveDir(e.target.value)}
+              onChange={(e) => {
+                setManualSaveDir(e.target.value);
+              }}
               placeholder="Default Downloads Folder"
               className="bg-background border-border text-foreground text-sm h-9"
             />
@@ -418,7 +442,9 @@ function ConfirmDownloadDialogContent({ stagedDownload, onClose }: ConfirmDownlo
             drives={drives}
             selectedPath={saveDir}
             fallbackDefaultDir={defaultDownloadDir}
-            onSelect={(targetPath) => setSaveDir(targetPath)}
+            onSelect={(targetPath) => {
+              setManualSaveDir(targetPath);
+            }}
           />
         </div>
       </div>

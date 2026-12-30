@@ -13,6 +13,7 @@ import {
 } from '@/lib/utils';
 import { calculateOptimalSplit } from '@/lib/networkOptimizer';
 import { toIso639_2 } from '@/lib/audioLanguages';
+import { resolveTargetDownloadDir } from '@/lib/folderRouting';
 import type {
   AddDownloadOptions,
   AudioDownloadInput,
@@ -161,8 +162,20 @@ export function createAddDownloadAction(ctx: DownloadSliceContext) {
     if (effectiveHeaders.length > 0) {
       options['header'] = effectiveHeaders;
     }
-    if (dir) {
-      options['dir'] = dir;
+    const sanitizedFilename = filename ? decodeFilename(filename) : undefined;
+    const routedDir = addOptions?.skipAutoRoute
+      ? dir?.trim() || get().defaultDownloadDir || ''
+      : resolveTargetDownloadDir({
+          url: safeSourceUrl || cleanUrl,
+          filename: sanitizedFilename,
+          explicitDir: dir,
+          autoRouteByCategory: get().autoRouteByCategory,
+          categoryFolders: get().categoryFolders,
+          folderRules: get().folderRules,
+          defaultDownloadDir: get().defaultDownloadDir,
+        });
+    if (routedDir) {
+      options['dir'] = routedDir;
     }
     if (checksum) {
       const formatted = formatChecksum(checksum);
@@ -171,7 +184,7 @@ export function createAddDownloadAction(ctx: DownloadSliceContext) {
       }
     }
 
-    let targetDir = dir || get().defaultDownloadDir;
+    let targetDir = routedDir;
     if (!targetDir) {
       try {
         const globalOpts = await aria2Client.getGlobalOption();
@@ -181,7 +194,6 @@ export function createAddDownloadAction(ctx: DownloadSliceContext) {
       }
     }
 
-    const sanitizedFilename = filename ? decodeFilename(filename) : undefined;
     if (isManifestStream) {
       let manifestFilename = sanitizedFilename;
       if (manifestFilename && isTauri()) {
@@ -550,6 +562,7 @@ export function createAddDownloadAction(ctx: DownloadSliceContext) {
         }
       } else {
         let finalFilename = sanitizedFilename;
+        let resolvedHeadUrl = cleanUrl;
 
         if (!finalFilename && isTauri()) {
           if (isPublicHttpUrl(cleanUrl)) {
@@ -566,6 +579,7 @@ export function createAddDownloadAction(ctx: DownloadSliceContext) {
                 signal: headController?.signal,
               });
               if (res.ok) {
+                resolvedHeadUrl = res.finalUrl || cleanUrl;
                 const cl = res.headers['content-length'];
                 if (cl && !resolvedFileSize) {
                   const parsed = parseSafeInt(cl);
@@ -618,6 +632,21 @@ export function createAddDownloadAction(ctx: DownloadSliceContext) {
               finalFilename = fallback ? decodeFilename(fallback) : undefined;
             } catch (err) {
               console.warn('Failed to parse non-public URL for filename', err);
+            }
+          }
+
+          if (!dir && !addOptions?.skipAutoRoute) {
+            const reRoutedDir = resolveTargetDownloadDir({
+              url: safeSourceUrl || resolvedHeadUrl,
+              filename: finalFilename,
+              autoRouteByCategory: get().autoRouteByCategory,
+              categoryFolders: get().categoryFolders,
+              folderRules: get().folderRules,
+              defaultDownloadDir: get().defaultDownloadDir,
+            });
+            if (reRoutedDir) {
+              targetDir = reRoutedDir;
+              options['dir'] = reRoutedDir;
             }
           }
         }

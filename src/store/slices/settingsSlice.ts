@@ -17,6 +17,12 @@ import {
   type ProxyConfig,
   type ProxyConfigStatus,
 } from '@/lib/proxyConfig';
+import {
+  normalizeCategoryFolders,
+  normalizeFolderRules,
+  type CategoryFolders,
+  type FolderRule,
+} from '@/lib/folderRouting';
 import type { SpeedUnit } from '@/lib/utils';
 import type { DownloadState } from '../types';
 
@@ -44,6 +50,9 @@ export interface SettingsSlice {
   showCompletionDialog: boolean;
   bandwidthSchedule: BandwidthScheduleConfig;
   proxyConfig: ProxyConfig;
+  autoRouteByCategory: boolean;
+  categoryFolders: CategoryFolders;
+  folderRules: FolderRule[];
 
   initSettings: () => Promise<void>;
   setDefaultDownloadDir: (dir: string) => Promise<void>;
@@ -60,6 +69,9 @@ export interface SettingsSlice {
   setShowCompletionDialog: (enabled: boolean) => Promise<void>;
   setBandwidthSchedule: (config: BandwidthScheduleConfig) => Promise<void>;
   setProxyConfig: (config: ProxyConfig) => Promise<void>;
+  setAutoRouteByCategory: (enabled: boolean) => Promise<void>;
+  setCategoryFolder: (category: keyof CategoryFolders, dir: string) => Promise<void>;
+  setFolderRules: (rules: FolderRule[]) => Promise<void>;
 }
 
 export const createSettingsSlice: StateCreator<DownloadState, [], [], SettingsSlice> = (set, get) => ({
@@ -77,6 +89,9 @@ export const createSettingsSlice: StateCreator<DownloadState, [], [], SettingsSl
   showCompletionDialog: true,
   bandwidthSchedule: DEFAULT_BANDWIDTH_SCHEDULE,
   proxyConfig: DEFAULT_PROXY_CONFIG,
+  autoRouteByCategory: false,
+  categoryFolders: {},
+  folderRules: [],
 
   initSettings: async () => {
     if (initSettingsInFlight) {
@@ -113,6 +128,12 @@ export const createSettingsSlice: StateCreator<DownloadState, [], [], SettingsSl
       const bandwidthSchedule = normalizeBandwidthSchedule(storedSchedule);
       const storedProxyConfig = await store.get<unknown>('proxyConfig');
       const proxyConfig = normalizeProxyConfig(storedProxyConfig);
+      const storedAutoRoute = await store.get<boolean>('autoRouteByCategory');
+      const autoRouteByCategory = storedAutoRoute === true;
+      const storedCategoryFolders = await store.get<unknown>('categoryFolders');
+      const categoryFolders = normalizeCategoryFolders(storedCategoryFolders);
+      const storedFolderRules = await store.get<unknown>('folderRules');
+      const folderRules = normalizeFolderRules(storedFolderRules);
 
       const shouldSyncAutostart = isMainTauriWindow();
       let autoStartEnabled = get().autoStart;
@@ -140,6 +161,9 @@ export const createSettingsSlice: StateCreator<DownloadState, [], [], SettingsSl
         showCompletionDialog,
         bandwidthSchedule,
         proxyConfig,
+        autoRouteByCategory,
+        categoryFolders,
+        folderRules,
       });
 
       if (shouldSyncAutostart) {
@@ -323,5 +347,34 @@ export const createSettingsSlice: StateCreator<DownloadState, [], [], SettingsSl
     await store.set('proxyConfig', persisted);
     await store.save();
     set({ proxyConfig: nextConfig });
+  },
+
+  setAutoRouteByCategory: async (enabled: boolean) => {
+    const store = await getSettingsStore();
+    await store.set('autoRouteByCategory', enabled);
+    await store.save();
+    set({ autoRouteByCategory: enabled });
+  },
+
+  setCategoryFolder: async (category: keyof CategoryFolders, dir: string) => {
+    const trimmed = dir.trim();
+    const next: CategoryFolders = { ...get().categoryFolders };
+    if (trimmed) {
+      next[category] = trimmed;
+    } else {
+      delete next[category];
+    }
+    const store = await getSettingsStore();
+    await store.set('categoryFolders', next);
+    await store.save();
+    set({ categoryFolders: next });
+  },
+
+  setFolderRules: async (rules: FolderRule[]) => {
+    const normalized = normalizeFolderRules(rules);
+    const store = await getSettingsStore();
+    await store.set('folderRules', normalized);
+    await store.save();
+    set({ folderRules: normalized });
   },
 });

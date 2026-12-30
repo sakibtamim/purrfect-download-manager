@@ -54,4 +54,105 @@ describe('addDownloadAction - fail-closed proxy resolution', () => {
     ).rejects.toThrow(/Proxy forwarder failed/);
     expect(aria2Client.addUri).not.toHaveBeenCalled();
   });
+
+  it('respects skipAutoRoute and falls back to defaultDownloadDir instead of routing rules', async () => {
+    vi.mocked(coreApi.invoke).mockImplementation(async (cmd) => {
+      if (cmd === 'resolve_aria2_proxy_options') return {};
+      return undefined;
+    });
+
+    const ctx = {
+      set: vi.fn(),
+      get: () => ({
+        defaultDownloadDir: '/downloads/default',
+        autoRouteByCategory: true,
+        categoryFolders: { archives: '/downloads/archives' },
+        folderRules: [
+          {
+            id: 'r1',
+            matchType: 'domain',
+            pattern: 'example.com',
+            targetDir: '/downloads/example',
+            enabled: true,
+          },
+        ],
+        splitConnections: 16,
+        dynamicConnections: false,
+        autoOpenProgressWindow: false,
+        fetchDownloads: vi.fn().mockResolvedValue(undefined),
+      }),
+      bumpMutationGeneration: vi.fn(),
+      reservedFilenames: new Set<string>(),
+      resolveUniqueFilename: vi.fn(async (name: string) => ({ uniqueName: name })),
+    } as unknown as DownloadSliceContext;
+
+    const addDownload = createAddDownloadAction(ctx);
+    await addDownload(
+      'https://example.com/archive.zip',
+      [],
+      '',
+      'archive.zip',
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      { skipAutoRoute: true }
+    );
+
+    expect(aria2Client.addUri).toHaveBeenCalledWith(
+      ['https://example.com/archive.zip'],
+      expect.objectContaining({ dir: '/downloads/default' })
+    );
+  });
+
+  it('re-evaluates target directory after HEAD resolves Content-Disposition filename', async () => {
+    vi.mocked(coreApi.invoke).mockImplementation(async (cmd) => {
+      if (cmd === 'resolve_aria2_proxy_options') return {};
+      if (cmd === 'fetch_public_url') {
+        return {
+          ok: true,
+          status: 200,
+          finalUrl: 'https://cdn.redirected.org/blob',
+          headers: {
+            'content-disposition': 'attachment; filename="installer.tar.gz"',
+          },
+        };
+      }
+      return undefined;
+    });
+
+    const ctx = {
+      set: vi.fn(),
+      get: () => ({
+        defaultDownloadDir: '/downloads/default',
+        autoRouteByCategory: true,
+        categoryFolders: { archives: '/downloads/archives' },
+        folderRules: [
+          {
+            id: 'r-targz',
+            matchType: 'extension',
+            pattern: 'tar.gz',
+            targetDir: '/downloads/tarballs',
+            enabled: true,
+          },
+        ],
+        splitConnections: 16,
+        dynamicConnections: false,
+        autoOpenProgressWindow: false,
+        fetchDownloads: vi.fn().mockResolvedValue(undefined),
+      }),
+      bumpMutationGeneration: vi.fn(),
+      reservedFilenames: new Set<string>(),
+      resolveUniqueFilename: vi.fn(async (name: string) => ({ uniqueName: name })),
+    } as unknown as DownloadSliceContext;
+
+    const addDownload = createAddDownloadAction(ctx);
+    await addDownload('https://example.com/download?id=42', []);
+
+    expect(aria2Client.addUri).toHaveBeenCalledWith(
+      ['https://example.com/download?id=42'],
+      expect.objectContaining({ dir: '/downloads/tarballs', out: 'installer.tar.gz' })
+    );
+  });
 });

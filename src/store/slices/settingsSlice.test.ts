@@ -291,4 +291,62 @@ describe('settingsSlice - autostart sync', () => {
     );
     expect(saveMock).toHaveBeenCalled();
   });
+
+  it('defaults, hydrates, and persists autoRouteByCategory, categoryFolders, and folderRules', async () => {
+    (globalThis as unknown as { window: unknown }).window = { __TAURI_INTERNALS__: {} };
+    const storedCategoryFolders = { media: '/dl/media', archives: '/dl/archives' };
+    const storedFolderRules = [
+      { id: 'r1', matchType: 'domain' as const, pattern: '*.github.com', targetDir: '/dl/gh', enabled: true },
+    ];
+    const setMock = vi.fn().mockResolvedValue(undefined);
+    const saveMock = vi.fn().mockResolvedValue(undefined);
+    const storePlugin = await import('@tauri-apps/plugin-store');
+    vi.mocked(storePlugin.load).mockResolvedValueOnce({
+      get: vi.fn().mockImplementation(async (key: string) => {
+        if (key === 'autoRouteByCategory') return true;
+        if (key === 'categoryFolders') return storedCategoryFolders;
+        if (key === 'folderRules') return storedFolderRules;
+        return null;
+      }),
+      set: setMock,
+      save: saveMock,
+    } as unknown as Awaited<ReturnType<typeof storePlugin.load>>);
+
+    const useTestStore = create<SettingsSlice>()((set, get, api) =>
+      createSettingsSlice(set, get as () => DownloadState, api as unknown as StoreApi<DownloadState>)
+    );
+
+    expect(useTestStore.getState().autoRouteByCategory).toBe(false);
+    expect(useTestStore.getState().categoryFolders).toEqual({});
+    expect(useTestStore.getState().folderRules).toEqual([]);
+
+    await useTestStore.getState().initSettings();
+    expect(useTestStore.getState().autoRouteByCategory).toBe(true);
+    expect(useTestStore.getState().categoryFolders).toEqual(storedCategoryFolders);
+    expect(useTestStore.getState().folderRules).toEqual(storedFolderRules);
+
+    await useTestStore.getState().setAutoRouteByCategory(false);
+    expect(useTestStore.getState().autoRouteByCategory).toBe(false);
+    expect(setMock).toHaveBeenCalledWith('autoRouteByCategory', false);
+
+    await useTestStore.getState().setCategoryFolder('documents', '/dl/docs');
+    expect(useTestStore.getState().categoryFolders).toEqual({
+      ...storedCategoryFolders,
+      documents: '/dl/docs',
+    });
+
+    await useTestStore.getState().setCategoryFolder('media', '   ');
+    expect(useTestStore.getState().categoryFolders).toEqual({
+      archives: '/dl/archives',
+      documents: '/dl/docs',
+    });
+
+    const nextRules = [
+      { id: 'r2', matchType: 'extension' as const, pattern: 'iso', targetDir: '/dl/isos', enabled: true },
+    ];
+    await useTestStore.getState().setFolderRules(nextRules);
+    expect(useTestStore.getState().folderRules).toEqual(nextRules);
+    expect(setMock).toHaveBeenCalledWith('folderRules', nextRules);
+    expect(saveMock).toHaveBeenCalled();
+  });
 });

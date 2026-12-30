@@ -246,6 +246,7 @@ pub fn run() {
             fs_ops::reveal_in_folder,
             fs_ops::import_queue_file,
             fs_ops::export_queue_file,
+            fs_ops::validate_download_folder,
             desktop::raise_window,
             desktop::open_progress_window,
             desktop::execute_post_queue_action,

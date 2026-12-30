@@ -121,6 +121,7 @@ fn validate_and_delete_path(
     app_data_dir: Option<&std::path::Path>,
     configured_dir: Option<&std::path::Path>,
     custom_target_dir: Option<&std::path::Path>,
+    allowed_roots: &[std::path::PathBuf],
     home_dir: Option<&std::path::Path>,
 ) -> Result<(), String> {
     let is_in_download = download_dir.map(|d| target.starts_with(d)).unwrap_or(false);
@@ -144,7 +145,8 @@ fn validate_and_delete_path(
         let is_root_dir = download_dir.map(|d| target == d).unwrap_or(false)
             || app_data_dir.map(|d| target == d).unwrap_or(false)
             || configured_dir.map(|d| target == d).unwrap_or(false)
-            || custom_target_dir.map(|d| target == d).unwrap_or(false);
+            || custom_target_dir.map(|d| target == d).unwrap_or(false)
+            || allowed_roots.iter().any(|r| r.starts_with(target));
 
         if is_root_dir {
             return Err("Cannot remove root download directory".to_string());
@@ -245,10 +247,15 @@ pub(crate) fn is_forbidden_download_root(
     is_forbidden_root_or_system_dir(dir, home_dir) || is_sensitive_home_dotdir(dir, home_dir)
 }
 
+fn is_in_app_data_dirs(dir: &std::path::Path, app_dirs: &[std::path::PathBuf]) -> bool {
+    app_dirs.iter().any(|d| is_path_inside_dir(dir, d))
+}
+
 fn push_unique_allowed_root(
     roots: &mut Vec<std::path::PathBuf>,
     candidate: &std::path::Path,
     home_dir: Option<&std::path::Path>,
+    app_dirs: &[std::path::PathBuf],
 ) {
     if candidate.as_os_str().is_empty() {
         return;
@@ -256,6 +263,7 @@ fn push_unique_allowed_root(
     if let Ok(canon) = candidate.canonicalize() {
         if canon.is_dir()
             && !is_forbidden_download_root(&canon, home_dir)
+            && !is_in_app_data_dirs(&canon, app_dirs)
             && !roots.contains(&canon)
         {
             roots.push(canon);
@@ -293,30 +301,102 @@ fn extract_meta_dir_candidate(val: &Value) -> Option<&std::path::Path> {
 fn collect_persisted_meta_dirs(
     entries: &[(String, Value)],
     home_dir: Option<&std::path::Path>,
+    app_dirs: &[std::path::PathBuf],
 ) -> Vec<std::path::PathBuf> {
     let mut dirs = Vec::new();
     for (_key, val) in entries {
         if let Some(candidate) = extract_meta_dir_candidate(val) {
-            push_unique_allowed_root(&mut dirs, candidate, home_dir);
+            push_unique_allowed_root(&mut dirs, candidate, home_dir, app_dirs);
         }
     }
     dirs
 }
 
+fn collect_configured_routing_dirs(
+    category_folders: Option<&Value>,
+    folder_rules: Option<&Value>,
+    roots: &mut Vec<std::path::PathBuf>,
+    home_dir: Option<&std::path::Path>,
+    app_dirs: &[std::path::PathBuf],
+) {
+    if let Some(Value::Object(map)) = category_folders {
+        for val in map.values() {
+            if let Some(dir_str) = val.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                push_unique_allowed_root(roots, std::path::Path::new(dir_str), home_dir, app_dirs);
+            }
+        }
+    }
+    if let Some(Value::Array(rules)) = folder_rules {
+        for rule in rules {
+            if let Some(dir_str) = rule
+                .get("targetDir")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                push_unique_allowed_root(roots, std::path::Path::new(dir_str), home_dir, app_dirs);
+            }
+        }
+    }
+}
+
+fn validate_download_folder_with_home(
+    raw_path: &str,
+    home_dir: Option<&std::path::Path>,
+    app_dirs: &[std::path::PathBuf],
+) -> Result<String, String> {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() {
+        return Err("Folder path cannot be empty.".to_string());
+    }
+    let canon = std::path::Path::new(trimmed)
+        .canonicalize()
+        .map_err(|e| format!("Folder does not exist or cannot be accessed: {}", e))?;
+    if !canon.is_dir() {
+        return Err("Selected path is not a directory.".to_string());
+    }
+    if is_forbidden_download_root(&canon, home_dir) || is_in_app_data_dirs(&canon, app_dirs) {
+        return Err("Selected folder is a protected system or application directory.".to_string());
+    }
+    Ok(canon.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+pub async fn validate_download_folder(
+    app: tauri::AppHandle,
+    path: String,
+) -> Result<String, String> {
+    let home_dir = app
+        .path()
+        .home_dir()
+        .ok()
+        .and_then(|h| h.canonicalize().ok());
+    let app_dirs = collect_app_data_dirs(&app);
+    tauri::async_runtime::spawn_blocking(move || {
+        validate_download_folder_with_home(&path, home_dir.as_deref(), &app_dirs)
+    })
+    .await
+    .map_err(|e| format!("Folder validation task failed: {}", e))?
+}
+
 fn resolve_allowed_download_roots_from_parts(
     download_dir: Option<&std::path::Path>,
     configured_dir: Option<&std::path::Path>,
+    category_folders: Option<&Value>,
+    folder_rules: Option<&Value>,
     meta_entries: &[(String, Value)],
     home_dir: Option<&std::path::Path>,
+    app_dirs: &[std::path::PathBuf],
 ) -> Vec<std::path::PathBuf> {
     let mut roots = Vec::new();
     if let Some(dd) = download_dir {
-        push_unique_allowed_root(&mut roots, dd, home_dir);
+        push_unique_allowed_root(&mut roots, dd, home_dir, app_dirs);
     }
     if let Some(cd) = configured_dir {
-        push_unique_allowed_root(&mut roots, cd, home_dir);
+        push_unique_allowed_root(&mut roots, cd, home_dir, app_dirs);
     }
-    for dir in collect_persisted_meta_dirs(meta_entries, home_dir) {
+    collect_configured_routing_dirs(category_folders, folder_rules, &mut roots, home_dir, app_dirs);
+    for dir in collect_persisted_meta_dirs(meta_entries, home_dir, app_dirs) {
         if !roots.contains(&dir) {
             roots.push(dir);
         }
@@ -330,16 +410,22 @@ pub(crate) fn resolve_allowed_download_roots(app: &tauri::AppHandle) -> Vec<std:
         .home_dir()
         .ok()
         .and_then(|h| h.canonicalize().ok());
+    let app_dirs = collect_app_data_dirs(app);
     let download_dir = app.path().download_dir().ok();
-    let configured_dir = app
+    let (configured_dir, category_folders, folder_rules) = app
         .store("settings.json")
         .ok()
-        .and_then(|store| store.get("defaultDownloadDir"))
-        .and_then(|v| {
-            v.as_str()
-                .filter(|s| !s.trim().is_empty())
-                .map(std::path::PathBuf::from)
-        });
+        .map(|store| {
+            let cd = store.get("defaultDownloadDir").and_then(|v| {
+                v.as_str()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(std::path::PathBuf::from)
+            });
+            let cf = store.get("categoryFolders");
+            let fr = store.get("folderRules");
+            (cd, cf, fr)
+        })
+        .unwrap_or((None, None, None));
     let meta_entries = app
         .store("download-meta.json")
         .ok()
@@ -349,8 +435,11 @@ pub(crate) fn resolve_allowed_download_roots(app: &tauri::AppHandle) -> Vec<std:
     resolve_allowed_download_roots_from_parts(
         download_dir.as_deref(),
         configured_dir.as_deref(),
+        category_folders.as_ref(),
+        folder_rules.as_ref(),
         &meta_entries,
         home_dir.as_deref(),
+        &app_dirs,
     )
 }
 
@@ -588,7 +677,8 @@ pub fn delete_downloaded_file(
 
     let matched_allowed_root = allowed_roots
         .iter()
-        .find(|r| target.starts_with(r))
+        .find(|r| target == r.as_path())
+        .or_else(|| allowed_roots.iter().find(|r| target.starts_with(r)))
         .map(|r| r.as_path());
     let effective_custom_dir = safe_custom_dir.as_deref().or(matched_allowed_root);
 
@@ -598,6 +688,7 @@ pub fn delete_downloaded_file(
         app_data_dir.as_deref(),
         safe_configured_dir.as_deref(), // agyis: no-mutant
         effective_custom_dir,           // agyis: no-mutant
+        &allowed_roots,
         home_dir.as_deref(),
     )
 }
@@ -1237,7 +1328,7 @@ mod tests {
         let target = test_file.canonicalize().unwrap();
         let allowed = temp_dir.canonicalize().unwrap();
 
-        let res = validate_and_delete_path(&target, None, None, None, Some(&allowed), None);
+        let res = validate_and_delete_path(&target, None, None, None, Some(&allowed), &[], None);
         assert!(res.is_ok());
         assert!(!target.exists());
 
@@ -1259,7 +1350,7 @@ mod tests {
         let target = test_file.canonicalize().unwrap();
         let allowed = temp_dir.canonicalize().unwrap();
 
-        let res = validate_and_delete_path(&target, None, None, None, Some(&allowed), None);
+        let res = validate_and_delete_path(&target, None, None, None, Some(&allowed), &[], None);
         assert!(res.is_err());
         assert!(res.unwrap_err().contains("Permission denied"));
         assert!(target.exists());
@@ -1278,7 +1369,7 @@ mod tests {
         let target = sub_dir.canonicalize().unwrap();
         let allowed = temp_dir.canonicalize().unwrap();
 
-        let res = validate_and_delete_path(&target, None, None, None, Some(&allowed), None);
+        let res = validate_and_delete_path(&target, None, None, None, Some(&allowed), &[], None);
         assert!(res.is_ok());
         assert!(!target.exists());
         assert!(allowed.exists());
@@ -1294,7 +1385,7 @@ mod tests {
         let allowed = temp_dir.canonicalize().unwrap();
         let target = allowed.clone();
 
-        let res = validate_and_delete_path(&target, None, None, None, Some(&allowed), None);
+        let res = validate_and_delete_path(&target, None, None, None, Some(&allowed), &[], None);
         assert!(res.is_err());
         assert!(res
             .unwrap_err()
@@ -1320,6 +1411,7 @@ mod tests {
             None,
             None,
             Some(&allowed),
+            &[],
             Some(&home_target),
         );
         assert!(res.is_err());
@@ -1348,6 +1440,7 @@ mod tests {
             None,
             None,
             Some(&allowed),
+            &[],
             Some(&home_canon),
         );
         assert!(res.is_err()); // agyis: no-mutant
@@ -1579,8 +1672,11 @@ mod tests {
         let allowed_roots = resolve_allowed_download_roots_from_parts(
             Some(&downloads),
             None,
+            None,
+            None,
             &meta_entries,
             Some(&home_canon),
+            &[],
         );
         assert!(allowed_roots.contains(&downloads.canonicalize().unwrap()));
         assert!(allowed_roots.contains(&secondary_drive.canonicalize().unwrap()));
@@ -1943,6 +2039,172 @@ mod tests {
         assert!(!fmt_file.exists());
         assert!(!fmt_part.exists());
         assert!(unrelated.exists());
+    }
+
+    #[test]
+    fn test_resolve_allowed_roots_includes_category_and_rule_dirs_and_rejects_forbidden() {
+        let tmp = TempTestDir::new("routing_roots");
+        let home = tmp.0.join("home");
+        let downloads = home.join("Downloads");
+        let work = downloads.join("Work");
+        let videos = work.join("Videos");
+        let archives = tmp.0.join("Archives");
+        let rule_dir = tmp.0.join("RuleTarget");
+        let ssh_dir = home.join(".ssh");
+        let app_data = home.join("AppData").join("Local").join("PDM");
+        fs::create_dir_all(&videos).unwrap();
+        fs::create_dir_all(&archives).unwrap();
+        fs::create_dir_all(&rule_dir).unwrap();
+        fs::create_dir_all(&ssh_dir).unwrap();
+        fs::create_dir_all(&app_data).unwrap();
+        let home_canon = home.canonicalize().unwrap();
+        let dl_canon = downloads.canonicalize().unwrap();
+        let work_canon = work.canonicalize().unwrap();
+        let videos_canon = videos.canonicalize().unwrap();
+        let archives_canon = archives.canonicalize().unwrap();
+        let rule_canon = rule_dir.canonicalize().unwrap();
+        let ssh_canon = ssh_dir.canonicalize().unwrap();
+        let app_data_canon = app_data.canonicalize().unwrap();
+        let app_dirs = vec![app_data_canon.clone()];
+
+        let category_folders = serde_json::json!({
+            "media": videos,
+            "archives": archives,
+            "software": ssh_dir,
+            "documents": app_data,
+            "other": "",
+        });
+        let folder_rules = serde_json::json!([
+            { "id": "r1", "matchType": "domain", "pattern": "example.com", "targetDir": rule_dir, "enabled": true },
+            { "id": "r2", "matchType": "extension", "pattern": "key", "targetDir": ssh_dir, "enabled": true },
+            { "id": "r3", "matchType": "extension", "pattern": "bin", "targetDir": tmp.0.join("missing_dir"), "enabled": true },
+            { "id": "r4", "matchType": "extension", "pattern": "cfg", "targetDir": app_data, "enabled": true }
+        ]);
+
+        let allowed_roots = resolve_allowed_download_roots_from_parts(
+            Some(&downloads),
+            None,
+            Some(&category_folders),
+            Some(&folder_rules),
+            &[],
+            Some(&home_canon),
+            &app_dirs,
+        );
+
+        assert!(allowed_roots.contains(&dl_canon));
+        assert!(allowed_roots.contains(&videos_canon));
+        assert!(allowed_roots.contains(&archives_canon));
+        assert!(allowed_roots.contains(&rule_canon));
+        assert!(!allowed_roots.contains(&ssh_canon));
+        assert!(!allowed_roots.contains(&app_data_canon));
+
+        // Subfolder root guard: deleting ~/Downloads/Work/Videos must be rejected
+        let res = validate_and_delete_path(
+            &videos_canon,
+            Some(&dl_canon),
+            None,
+            None,
+            Some(&dl_canon),
+            &allowed_roots,
+            Some(&home_canon),
+        );
+        assert!(res.is_err());
+        assert!(res
+            .unwrap_err()
+            .contains("Cannot remove root download directory"));
+        assert!(videos_canon.exists());
+
+        // Intermediate ancestor guard: deleting ~/Downloads/Work must also be rejected
+        let ancestor_res = validate_and_delete_path(
+            &work_canon,
+            Some(&dl_canon),
+            None,
+            None,
+            Some(&dl_canon),
+            &allowed_roots,
+            Some(&home_canon),
+        );
+        assert!(ancestor_res.is_err());
+        assert!(ancestor_res
+            .unwrap_err()
+            .contains("Cannot remove root download directory"));
+        assert!(work_canon.exists());
+    }
+
+    #[test]
+    fn test_validate_download_folder_command_helper() {
+        let tmp = TempTestDir::new("validate_dl_folder");
+        let home = tmp.0.join("home");
+        let valid_dir = home.join("Downloads").join("Media");
+        let ssh_dir = home.join(".ssh");
+        let app_config_dir = home.join("AppConfig").join("PDM");
+        let app_config_sub = app_config_dir.join("nested");
+        let regular_file = tmp.0.join("not_a_dir.txt");
+        fs::create_dir_all(&valid_dir).unwrap();
+        fs::create_dir_all(&ssh_dir).unwrap();
+        fs::create_dir_all(&app_config_sub).unwrap();
+        fs::write(&regular_file, "hello").unwrap();
+        let home_canon = home.canonicalize().unwrap();
+        let app_dirs = vec![app_config_dir.canonicalize().unwrap()];
+
+        assert!(validate_download_folder_with_home("", Some(&home_canon), &app_dirs).is_err());
+        assert!(validate_download_folder_with_home(
+            tmp.0.join("does_not_exist").to_str().unwrap(),
+            Some(&home_canon),
+            &app_dirs
+        )
+        .is_err());
+        assert!(validate_download_folder_with_home(
+            regular_file.to_str().unwrap(),
+            Some(&home_canon),
+            &app_dirs
+        )
+        .is_err());
+        assert!(validate_download_folder_with_home(
+            ssh_dir.to_str().unwrap(),
+            Some(&home_canon),
+            &app_dirs
+        )
+        .is_err());
+        assert!(validate_download_folder_with_home(
+            home.to_str().unwrap(),
+            Some(&home_canon),
+            &app_dirs
+        )
+        .is_err());
+        assert!(validate_download_folder_with_home(
+            app_config_dir.to_str().unwrap(),
+            Some(&home_canon),
+            &app_dirs
+        )
+        .is_err());
+        assert!(validate_download_folder_with_home(
+            app_config_sub.to_str().unwrap(),
+            Some(&home_canon),
+            &app_dirs
+        )
+        .is_err());
+
+        let validated = validate_download_folder_with_home(
+            valid_dir.to_str().unwrap(),
+            Some(&home_canon),
+            &app_dirs,
+        )
+        .unwrap();
+        assert_eq!(validated, valid_dir.canonicalize().unwrap().to_string_lossy());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let evil_link = tmp.0.join("link_to_ssh");
+            symlink(&ssh_dir, &evil_link).unwrap();
+            assert!(validate_download_folder_with_home(
+                evil_link.to_str().unwrap(),
+                Some(&home_canon),
+                &app_dirs
+            )
+            .is_err());
+        }
     }
 
     #[cfg(unix)]
