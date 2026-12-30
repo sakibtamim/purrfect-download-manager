@@ -9,6 +9,14 @@ import {
   validateBandwidthSchedule,
   type BandwidthScheduleConfig,
 } from '@/lib/bandwidthSchedule';
+import {
+  DEFAULT_PROXY_CONFIG,
+  normalizeProxyConfig,
+  stripProxySecretsForPersistence,
+  validateProxyConfig,
+  type ProxyConfig,
+  type ProxyConfigStatus,
+} from '@/lib/proxyConfig';
 import type { SpeedUnit } from '@/lib/utils';
 import type { DownloadState } from '../types';
 
@@ -35,6 +43,7 @@ export interface SettingsSlice {
   autoOpenProgressWindow: boolean;
   showCompletionDialog: boolean;
   bandwidthSchedule: BandwidthScheduleConfig;
+  proxyConfig: ProxyConfig;
 
   initSettings: () => Promise<void>;
   setDefaultDownloadDir: (dir: string) => Promise<void>;
@@ -50,6 +59,7 @@ export interface SettingsSlice {
   setAutoOpenProgressWindow: (enabled: boolean) => Promise<void>;
   setShowCompletionDialog: (enabled: boolean) => Promise<void>;
   setBandwidthSchedule: (config: BandwidthScheduleConfig) => Promise<void>;
+  setProxyConfig: (config: ProxyConfig) => Promise<void>;
 }
 
 export const createSettingsSlice: StateCreator<DownloadState, [], [], SettingsSlice> = (set, get) => ({
@@ -66,6 +76,7 @@ export const createSettingsSlice: StateCreator<DownloadState, [], [], SettingsSl
   autoOpenProgressWindow: true,
   showCompletionDialog: true,
   bandwidthSchedule: DEFAULT_BANDWIDTH_SCHEDULE,
+  proxyConfig: DEFAULT_PROXY_CONFIG,
 
   initSettings: async () => {
     if (initSettingsInFlight) {
@@ -100,6 +111,8 @@ export const createSettingsSlice: StateCreator<DownloadState, [], [], SettingsSl
         storedShowCompletionDialog !== null && storedShowCompletionDialog !== undefined ? storedShowCompletionDialog : true;
       const storedSchedule = await store.get<unknown>('bandwidthSchedule');
       const bandwidthSchedule = normalizeBandwidthSchedule(storedSchedule);
+      const storedProxyConfig = await store.get<unknown>('proxyConfig');
+      const proxyConfig = normalizeProxyConfig(storedProxyConfig);
 
       const shouldSyncAutostart = isMainTauriWindow();
       let autoStartEnabled = get().autoStart;
@@ -126,12 +139,20 @@ export const createSettingsSlice: StateCreator<DownloadState, [], [], SettingsSl
         autoOpenProgressWindow,
         showCompletionDialog,
         bandwidthSchedule,
+        proxyConfig,
       });
 
       if (shouldSyncAutostart) {
         import('@tauri-apps/api/core').then(({ invoke }) => {
           invoke('sync_tray_autostart', { enabled: autoStartEnabled }).catch(console.warn);
           invoke('update_bandwidth_schedule', { config: bandwidthSchedule }).catch(console.warn);
+          invoke<ProxyConfigStatus>('get_proxy_config_status')
+            .then((status) => {
+              if (status?.config) {
+                set({ proxyConfig: status.config });
+              }
+            })
+            .catch(console.warn);
         }).catch(console.warn);
       }
 
@@ -282,5 +303,25 @@ export const createSettingsSlice: StateCreator<DownloadState, [], [], SettingsSl
     await store.set('bandwidthSchedule', config);
     await store.save();
     set({ bandwidthSchedule: config });
+  },
+
+  setProxyConfig: async (config: ProxyConfig) => {
+    const validationError = validateProxyConfig(config);
+    if (validationError) {
+      throw new Error(validationError);
+    }
+    const persisted = stripProxySecretsForPersistence(config);
+    let nextConfig = config;
+    if (isTauri()) {
+      const { invoke } = await import('@tauri-apps/api/core');
+      const status = await invoke<ProxyConfigStatus>('update_proxy_config', { config: persisted });
+      if (status?.config) {
+        nextConfig = status.config;
+      }
+    }
+    const store = await getSettingsStore();
+    await store.set('proxyConfig', persisted);
+    await store.save();
+    set({ proxyConfig: nextConfig });
   },
 });

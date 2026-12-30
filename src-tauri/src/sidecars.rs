@@ -566,8 +566,82 @@ fn has_node_on_path() -> bool {
 #[derive(Default)]
 pub(crate) struct YtdlpExtractOptions<'a> {
     pub(crate) cookies_path: Option<&'a Path>,
+    pub(crate) proxy_config_path: Option<&'a Path>,
     pub(crate) user_agent: Option<&'a str>,
     pub(crate) referrer: Option<&'a str>,
+}
+
+/// Ephemeral `0600` yt-dlp config file carrying `--proxy <url>` so credentials
+/// never appear in `/proc/<pid>/cmdline`. Removed automatically on `Drop`.
+struct TempProxyConfigFile(PathBuf);
+
+impl TempProxyConfigFile {
+    fn create_for_proxy(
+        app: Option<&tauri::AppHandle>,
+        proxy: &crate::proxy::ResolvedProxy,
+    ) -> Result<Self, String> {
+        let token = crate::bridge::generate_ephemeral_token()?;
+        let file_name = format!("pdm-ytdlp-proxy-{}.conf", token);
+        let contents = format!("--proxy {}\n", proxy.url_with_credentials());
+        let path = app
+            .and_then(|a| a.path().app_local_data_dir().ok())
+            .map(|base| {
+                let dir = base.join("proxy-tmp");
+                if fs::create_dir_all(&dir).is_ok() {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+                    }
+                    dir.join(&file_name)
+                } else {
+                    std::env::temp_dir().join(&file_name)
+                }
+            })
+            .unwrap_or_else(|| std::env::temp_dir().join(&file_name));
+        Self::create_at(path, contents.as_bytes())
+    }
+
+    fn create_at(path: PathBuf, contents: &[u8]) -> Result<Self, String> {
+        use std::io::Write;
+        let mut open_opts = fs::OpenOptions::new();
+        open_opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            open_opts.mode(0o600);
+        }
+        let mut file = open_opts
+            .open(&path)
+            .map_err(|_| "Failed to create ephemeral proxy config file".to_string())?;
+        let guard = Self(path);
+        if file
+            .write_all(contents)
+            .and_then(|()| file.sync_all())
+            .is_err()
+        {
+            return Err("Failed to write ephemeral proxy config file".to_string());
+        }
+        drop(file);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if fs::set_permissions(&guard.0, fs::Permissions::from_mode(0o600)).is_err() {
+                return Err("Failed to secure ephemeral proxy config file permissions".to_string());
+            }
+        }
+        Ok(guard)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempProxyConfigFile {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
 }
 
 struct TempCookieFile(PathBuf);
@@ -866,6 +940,10 @@ pub(crate) fn build_ytdlp_extract_args_with_options(
         args.push("--cookies".to_string());
         args.push(path_for_cli(cookie_path));
     }
+    if let Some(proxy_cfg) = options.proxy_config_path {
+        args.push("--config-location".to_string());
+        args.push(path_for_cli(proxy_cfg));
+    }
     if let Some(ua) = sanitize_extract_header_value(options.user_agent) {
         args.push("--user-agent".to_string());
         args.push(ua);
@@ -913,6 +991,10 @@ pub(crate) fn build_ytdlp_playlist_args_with_options(
         args.push("--cookies".to_string());
         args.push(path_for_cli(cookie_path));
     }
+    if let Some(proxy_cfg) = options.proxy_config_path {
+        args.push("--config-location".to_string());
+        args.push(path_for_cli(proxy_cfg));
+    }
     if let Some(ua) = sanitize_extract_header_value(options.user_agent) {
         args.push("--user-agent".to_string());
         args.push(ua);
@@ -946,6 +1028,7 @@ pub(crate) fn build_ytdlp_extract_args(validated_url: &str) -> Vec<String> {
 #[derive(Default)]
 pub(crate) struct YtdlpDownloadOptions<'a> {
     pub(crate) cookies_path: Option<&'a Path>,
+    pub(crate) proxy_config_path: Option<&'a Path>,
     pub(crate) user_agent: Option<&'a str>,
     pub(crate) referrer: Option<&'a str>,
     pub(crate) ffmpeg_location: Option<&'a Path>,
@@ -989,6 +1072,10 @@ pub(crate) fn build_ytdlp_download_args_with_options(
     if let Some(cookie_path) = options.cookies_path {
         args.push("--cookies".to_string());
         args.push(path_for_cli(cookie_path));
+    }
+    if let Some(proxy_cfg) = options.proxy_config_path {
+        args.push("--config-location".to_string());
+        args.push(path_for_cli(proxy_cfg));
     }
     if let Some(ua) = sanitize_extract_header_value(options.user_agent) {
         args.push("--user-agent".to_string());
@@ -1926,12 +2013,33 @@ async fn run_sidecar_streaming(
 #[tauri::command]
 pub async fn ytdlp_extract_info(
     app: tauri::AppHandle,
+    proxy_state: tauri::State<'_, Arc<crate::proxy::ProxyRouterState>>,
     video_url: String,
     cookies: Option<String>,
     user_agent: Option<String>,
     referrer: Option<String>,
 ) -> Result<String, String> {
-    let parsed = validate_public_http_url_with_dns(&video_url).await?;
+    let parsed_syntax = validate_public_url_syntax(&video_url)?;
+    let resolved_proxy = proxy_state.resolve_for_url(parsed_syntax.as_str())?;
+    let parsed = if resolved_proxy.is_none() {
+        validate_public_http_url_with_dns(&video_url).await?
+    } else {
+        parsed_syntax
+    };
+    let proxy_config_file = match resolved_proxy.as_ref() {
+        Some(p) => {
+            let host = p.host.clone();
+            let port = p.port;
+            let allow_local = p.allow_local_proxy;
+            tauri::async_runtime::spawn_blocking(move || {
+                crate::proxy::resolve_checked_upstream_addrs(&host, port, allow_local)
+            })
+            .await
+            .map_err(|e| format!("Proxy DNS validation task failed: {}", e))??;
+            Some(TempProxyConfigFile::create_for_proxy(Some(&app), p)?)
+        }
+        None => None,
+    };
     let cookie_file = match cookies.as_deref() {
         Some(raw) => match format_netscape_cookies(raw, &parsed)? {
             Some(jar) => Some(TempCookieFile::create_for_app(&app, jar.as_bytes())?),
@@ -1941,18 +2049,23 @@ pub async fn ytdlp_extract_info(
     };
     let options = YtdlpExtractOptions {
         cookies_path: cookie_file.as_ref().map(TempCookieFile::path),
+        proxy_config_path: proxy_config_file.as_ref().map(TempProxyConfigFile::path),
         user_agent: user_agent.as_deref(),
         referrer: referrer.as_deref(),
     };
     let args = build_ytdlp_extract_args_with_options(parsed.as_str(), has_node_on_path(), &options);
     let output = run_ytdlp_with_fallback(&app, &args, None).await;
     drop(cookie_file);
-    Ok(output?.stdout)
+    drop(proxy_config_file);
+    Ok(output
+        .map_err(|e| crate::proxy::redact_proxy_userinfo(&e))?
+        .stdout)
 }
 
 #[tauri::command]
 pub async fn ytdlp_extract_playlist(
     app: tauri::AppHandle,
+    proxy_state: tauri::State<'_, Arc<crate::proxy::ProxyRouterState>>,
     url: String,
     max_items: Option<u32>,
     cookies: Option<String>,
@@ -1960,7 +2073,27 @@ pub async fn ytdlp_extract_playlist(
     referer: Option<String>,
 ) -> Result<String, String> {
     let validated_cap = validate_playlist_max_items(max_items)?;
-    let parsed = validate_public_http_url_with_dns(&url).await?;
+    let parsed_syntax = validate_public_url_syntax(&url)?;
+    let resolved_proxy = proxy_state.resolve_for_url(parsed_syntax.as_str())?;
+    let parsed = if resolved_proxy.is_none() {
+        validate_public_http_url_with_dns(&url).await?
+    } else {
+        parsed_syntax
+    };
+    let proxy_config_file = match resolved_proxy.as_ref() {
+        Some(p) => {
+            let host = p.host.clone();
+            let port = p.port;
+            let allow_local = p.allow_local_proxy;
+            tauri::async_runtime::spawn_blocking(move || {
+                crate::proxy::resolve_checked_upstream_addrs(&host, port, allow_local)
+            })
+            .await
+            .map_err(|e| format!("Proxy DNS validation task failed: {}", e))??;
+            Some(TempProxyConfigFile::create_for_proxy(Some(&app), p)?)
+        }
+        None => None,
+    };
     let cookie_file = match cookies.as_deref() {
         Some(raw) => match format_netscape_cookies(raw, &parsed)? {
             Some(jar) => Some(TempCookieFile::create_for_app(&app, jar.as_bytes())?),
@@ -1970,6 +2103,7 @@ pub async fn ytdlp_extract_playlist(
     };
     let options = YtdlpExtractOptions {
         cookies_path: cookie_file.as_ref().map(TempCookieFile::path),
+        proxy_config_path: proxy_config_file.as_ref().map(TempProxyConfigFile::path),
         user_agent: user_agent.as_deref(),
         referrer: referer.as_deref(),
     };
@@ -1981,7 +2115,10 @@ pub async fn ytdlp_extract_playlist(
     )?;
     let output = run_ytdlp_with_fallback(&app, &args, None).await;
     drop(cookie_file);
-    Ok(output?.stdout)
+    drop(proxy_config_file);
+    Ok(output
+        .map_err(|e| crate::proxy::redact_proxy_userinfo(&e))?
+        .stdout)
 }
 
 #[tauri::command]
@@ -1998,6 +2135,7 @@ pub fn cancel_sidecar_task(
 pub async fn ytdlp_download_media_stream(
     app: tauri::AppHandle,
     range_proxy: tauri::State<'_, Arc<RangeProxyState>>,
+    proxy_state: tauri::State<'_, Arc<crate::proxy::ProxyRouterState>>,
     registry: tauri::State<'_, SidecarProcessRegistry>,
     task_id: String,
     stream_url: String,
@@ -2017,17 +2155,36 @@ pub async fn ytdlp_download_media_stream(
     let validated_task_id = validate_task_id(&task_id)?;
     let validated_url =
         validate_ytdlp_stream_url(&stream_url, range_proxy_target.as_deref(), &range_proxy)?;
-    if range_proxy_target
+    let using_range_proxy = range_proxy_target
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .is_none()
-    {
+        .is_some();
+    let resolved_proxy = if using_range_proxy {
+        None
+    } else {
+        proxy_state.resolve_for_url(validated_url.as_str())?
+    };
+    if !using_range_proxy && resolved_proxy.is_none() {
         let parsed_for_dns = validated_url.clone();
         tauri::async_runtime::spawn_blocking(move || validate_public_url_dns(&parsed_for_dns))
             .await
             .map_err(|e| format!("DNS validation task failed: {}", e))??;
     }
+    let proxy_config_file = match resolved_proxy.as_ref() {
+        Some(p) => {
+            let host = p.host.clone();
+            let port = p.port;
+            let allow_local = p.allow_local_proxy;
+            tauri::async_runtime::spawn_blocking(move || {
+                crate::proxy::resolve_checked_upstream_addrs(&host, port, allow_local)
+            })
+            .await
+            .map_err(|e| format!("Proxy DNS validation task failed: {}", e))??;
+            Some(TempProxyConfigFile::create_for_proxy(Some(&app), p)?)
+        }
+        None => None,
+    };
     let allowed_roots = crate::fs_ops::resolve_allowed_download_roots(&app);
     let resolved_output_dir = match output_dir
         .as_deref()
@@ -2079,6 +2236,7 @@ pub async fn ytdlp_download_media_stream(
 
     let options = YtdlpDownloadOptions {
         cookies_path: cookie_file.as_ref().map(TempCookieFile::path),
+        proxy_config_path: proxy_config_file.as_ref().map(TempProxyConfigFile::path),
         user_agent: user_agent.as_deref(),
         referrer: referrer.as_deref(),
         ffmpeg_location: ffmpeg_location.as_deref(),
@@ -2109,6 +2267,7 @@ pub async fn ytdlp_download_media_stream(
     )
     .await;
     drop(cookie_file);
+    drop(proxy_config_file);
 
     let resolved_path = if filename.as_deref().map(str::trim).is_some_and(|s| !s.is_empty()) {
         Some(path_for_cli(&canon_dir.join(&safe_filename)))
@@ -2118,6 +2277,7 @@ pub async fn ytdlp_download_media_stream(
 
     match res {
         Ok(out) => {
+            let safe_stderr = crate::proxy::redact_proxy_userinfo(&out.stderr);
             let status = if out.code == 0 { "complete" } else { "error" };
             let _ = app.emit(
                 "ytdlp-download-terminal",
@@ -2128,19 +2288,20 @@ pub async fn ytdlp_download_media_stream(
                     error: if out.code == 0 {
                         None
                     } else {
-                        Some(concise_stderr(&out.stderr))
+                        Some(concise_stderr(&safe_stderr))
                     },
                 },
             );
             Ok(YtdlpDownloadResult {
                 code: out.code,
                 stdout: out.stdout,
-                stderr: out.stderr,
+                stderr: safe_stderr,
                 path: resolved_path,
             })
         }
         Err(err) => {
-            let status = if err.to_ascii_lowercase().contains("cancelled") {
+            let safe_err = crate::proxy::redact_proxy_userinfo(&err);
+            let status = if safe_err.to_ascii_lowercase().contains("cancelled") {
                 "cancelled"
             } else {
                 "error"
@@ -2151,10 +2312,10 @@ pub async fn ytdlp_download_media_stream(
                     task_id: validated_task_id,
                     status,
                     code: None,
-                    error: Some(err.clone()),
+                    error: Some(safe_err.clone()),
                 },
             );
-            Err(err)
+            Err(safe_err)
         }
     }
 }
@@ -2281,6 +2442,34 @@ mod tests {
         assert!(validate_format_id("-exec").is_err());
         assert!(validate_format_id("137;rm -rf /").is_err());
         assert!(validate_format_id(&"a".repeat(65)).is_err());
+    }
+
+    #[test]
+    fn test_temp_proxy_config_file_permissions_and_drop() {
+        let proxy = crate::proxy::ResolvedProxy {
+            id: "test-p".to_string(),
+            protocol: crate::proxy::ProxyProtocol::Http,
+            host: "1.2.3.4".to_string(),
+            port: 8080,
+            username: Some("alice".to_string()),
+            password: Some("s3cr3t".to_string()),
+            allow_local_proxy: false,
+        };
+        let path = {
+            let tmp = TempProxyConfigFile::create_for_proxy(None, &proxy).expect("create temp cfg");
+            let p = tmp.path().to_path_buf();
+            assert!(p.exists());
+            let content = fs::read_to_string(&p).expect("read temp cfg");
+            assert!(content.contains("--proxy http://alice:s3cr3t@1.2.3.4:8080"));
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = fs::metadata(&p).unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode, 0o600);
+            }
+            p
+        };
+        assert!(!path.exists(), "TempProxyConfigFile must be removed on Drop");
     }
 
     #[test]
@@ -2865,6 +3054,7 @@ mod tests {
         let cookie_path = Path::new("/tmp/pdm-ytdlp-cookies-test.txt");
         let opts = YtdlpExtractOptions {
             cookies_path: Some(cookie_path),
+            proxy_config_path: None,
             user_agent: Some("MyBrowser/1.0\r\nX-Injected: bad\0"),
             referrer: Some("https://x.com/user/status/1\r\nEvil: 1"),
         };
@@ -2897,6 +3087,7 @@ mod tests {
         // Leading-dash header values are omitted to prevent flag injection
         let bad_opts = YtdlpExtractOptions {
             cookies_path: None,
+            proxy_config_path: None,
             user_agent: Some("--exec=bad"),
             referrer: Some("-flag"),
         };
@@ -3059,6 +3250,7 @@ mod tests {
         let cookie_path = Path::new("/tmp/pdm-ytdlp-cookies-pl.txt");
         let opts = YtdlpExtractOptions {
             cookies_path: Some(cookie_path),
+            proxy_config_path: None,
             user_agent: Some("PlaylistUA/1.0\r\nBad: 1"),
             referrer: Some("https://www.youtube.com/playlist?list=PL123"),
         };

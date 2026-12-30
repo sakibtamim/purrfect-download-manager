@@ -223,4 +223,72 @@ describe('settingsSlice - autostart sync', () => {
       })
     ).rejects.toThrow(/at least one day/i);
   });
+
+  it('hydrates, validates, strips hasPassword, and persists proxyConfig', async () => {
+    (globalThis as unknown as { window: unknown }).window = { __TAURI_INTERNALS__: {} };
+    const storedProxyConfig = {
+      enabled: true,
+      allowLocalProxy: true,
+      defaultMode: 'direct' as const,
+      proxies: [
+        {
+          id: 'p1',
+          name: 'Local Clash',
+          protocol: 'http' as const,
+          host: '127.0.0.1',
+          port: 7890,
+          hasPassword: false,
+          enabled: true,
+          priority: 1,
+        },
+      ],
+      rules: [
+        { id: 'r1', pattern: '*.example.com', target: 'p1', enabled: true },
+      ],
+    };
+    const setMock = vi.fn().mockResolvedValue(undefined);
+    const saveMock = vi.fn().mockResolvedValue(undefined);
+    const storePlugin = await import('@tauri-apps/plugin-store');
+    vi.mocked(storePlugin.load).mockResolvedValueOnce({
+      get: vi.fn().mockImplementation(async (key: string) => {
+        if (key === 'proxyConfig') return storedProxyConfig;
+        return null;
+      }),
+      set: setMock,
+      save: saveMock,
+    } as unknown as Awaited<ReturnType<typeof storePlugin.load>>);
+
+    vi.mocked(coreApi.invoke).mockImplementation(async (cmd) => {
+      if (cmd === 'get_proxy_config_status' || cmd === 'update_proxy_config') {
+        return { config: storedProxyConfig, revision: 2, credentialBackend: 'file-0600' };
+      }
+      return undefined;
+    });
+
+    const useTestStore = create<SettingsSlice>()((set, get, api) =>
+      createSettingsSlice(set, get as () => DownloadState, api as unknown as StoreApi<DownloadState>)
+    );
+
+    await useTestStore.getState().initSettings();
+    expect(useTestStore.getState().proxyConfig).toEqual(storedProxyConfig);
+
+    await expect(
+      useTestStore.getState().setProxyConfig({
+        ...storedProxyConfig,
+        allowLocalProxy: false,
+      })
+    ).rejects.toThrow(/Allow local\/LAN proxy/i);
+
+    await useTestStore.getState().setProxyConfig({
+      ...storedProxyConfig,
+      proxies: [{ ...storedProxyConfig.proxies[0], hasPassword: true }],
+    });
+    expect(setMock).toHaveBeenCalledWith(
+      'proxyConfig',
+      expect.objectContaining({
+        proxies: [expect.objectContaining({ hasPassword: false })],
+      })
+    );
+    expect(saveMock).toHaveBeenCalled();
+  });
 });

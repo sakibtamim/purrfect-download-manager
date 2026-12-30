@@ -10,6 +10,7 @@ mod drives;
 mod fs_ops;
 pub mod native_messaging;
 mod net_security;
+mod proxy;
 mod range_proxy;
 mod scheduler;
 mod sidecars;
@@ -51,6 +52,10 @@ pub fn run() {
     let sidecar_registry = sidecars::SidecarProcessRegistry::default();
     let sidecar_registry_for_exit = sidecar_registry.clone();
     let sidecar_registry_for_cleanup = sidecar_registry.clone();
+    let proxy_router_state = Arc::new(proxy::ProxyRouterState::default());
+    let proxy_router_for_setup = Arc::clone(&proxy_router_state);
+    let proxy_router_for_exit = Arc::clone(&proxy_router_state);
+    let proxy_router_for_cleanup = Arc::clone(&proxy_router_state);
 
     tauri::Builder::default()
         .plugin(tauri_plugin_autostart::Builder::new().build())
@@ -181,10 +186,23 @@ pub fn run() {
             let error_state = aria2::Aria2ErrorState::default();
             app.manage(error_state.clone());
 
-            let range_proxy_state = range_proxy::RangeProxyState::start().map_err(|err| {
-                log::error!("Failed to start local HTTP range proxy: {}", err);
-                std::io::Error::other(err)
-            })?;
+            let initial_proxy_config = app
+                .store("settings.json")
+                .ok()
+                .and_then(|store| store.get("proxyConfig"))
+                .and_then(|v| proxy::parse_and_validate_proxy_config_json(&v).ok())
+                .unwrap_or_default();
+            if let Ok(cred_path) = proxy::resolve_credentials_path(app.handle()) {
+                proxy_router_for_setup.init_with_config(initial_proxy_config, cred_path);
+            }
+            app.manage(Arc::clone(&proxy_router_for_setup));
+
+            let range_proxy_state =
+                range_proxy::RangeProxyState::start_with_proxy(Arc::clone(&proxy_router_for_setup))
+                    .map_err(|err| {
+                        log::error!("Failed to start local HTTP range proxy: {}", err);
+                        std::io::Error::other(err)
+                    })?;
             app.manage(range_proxy_state);
             app.manage(sidecar_registry.clone());
 
@@ -252,13 +270,19 @@ pub fn run() {
             scheduler::update_bandwidth_schedule,
             scheduler::get_scheduler_status,
             scheduler::set_scheduler_override,
-            scheduler::clear_scheduler_override
+            scheduler::clear_scheduler_override,
+            proxy::update_proxy_config,
+            proxy::get_proxy_config_status,
+            proxy::set_proxy_credential,
+            proxy::delete_proxy_credential,
+            proxy::resolve_aria2_proxy_options
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
         .run(move |_app_handle, event| {
             if let tauri::RunEvent::Exit = event {
                 sidecar_registry_for_exit.kill_all();
+                proxy_router_for_exit.shutdown_all_forwarders();
                 aria2_lifecycle_for_exit.shutdown_and_kill();
                 if let Ok(mut conf_opt) = aria2_conf_for_exit.lock() {
                     if let Some(conf_path) = conf_opt.take() {
@@ -274,6 +298,7 @@ pub fn run() {
             }
         });
     sidecar_registry_for_cleanup.kill_all();
+    proxy_router_for_cleanup.shutdown_all_forwarders();
     aria2_lifecycle.shutdown_and_kill();
     if let Ok(mut conf_opt) = aria2_conf_cleanup.lock() {
         if let Some(conf_path) = conf_opt.take() {

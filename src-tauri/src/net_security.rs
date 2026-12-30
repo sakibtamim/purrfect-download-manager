@@ -140,9 +140,18 @@ impl reqwest::dns::Resolve for PublicIpOnlyResolver {
     }
 }
 
+#[allow(dead_code)]
 pub(crate) fn build_public_reqwest_client(
     timeout: Duration,
     max_redirects: usize,
+) -> Result<reqwest::Client, String> {
+    build_reqwest_client_with_proxy(timeout, max_redirects, None)
+}
+
+pub(crate) fn build_reqwest_client_with_proxy(
+    timeout: Duration,
+    max_redirects: usize,
+    proxy: Option<&crate::proxy::ResolvedProxy>,
 ) -> Result<reqwest::Client, String> {
     let redirect_policy = reqwest::redirect::Policy::custom(move |attempt| {
         if attempt.previous().len() >= max_redirects {
@@ -155,14 +164,30 @@ pub(crate) fn build_public_reqwest_client(
         }
     });
 
-    reqwest::Client::builder()
+    let mut builder = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(10))
         .timeout(timeout)
-        .no_proxy()
-        .redirect(redirect_policy)
-        .dns_resolver(Arc::new(PublicIpOnlyResolver))
+        .redirect(redirect_policy);
+
+    if let Some(resolved_proxy) = proxy {
+        builder = builder.proxy(resolved_proxy.to_reqwest_proxy()?);
+        if !resolved_proxy.allow_local_proxy {
+            builder = builder.dns_resolver(Arc::new(PublicIpOnlyResolver));
+        }
+    } else {
+        builder = builder
+            .no_proxy()
+            .dns_resolver(Arc::new(PublicIpOnlyResolver));
+    }
+
+    builder
         .build()
-        .map_err(|e| format!("Failed to build public HTTP client: {}", e))
+        .map_err(|e| {
+            format!(
+                "Failed to build public HTTP client: {}",
+                crate::proxy::redact_proxy_userinfo(&e.to_string())
+            )
+        })
 }
 
 pub(crate) fn validate_public_url_syntax(raw_url: &str) -> Result<reqwest::Url, String> {
@@ -372,6 +397,7 @@ fn sanitize_fetch_headers(
 
 #[tauri::command]
 pub async fn fetch_public_url(
+    proxy_state: tauri::State<'_, Arc<crate::proxy::ProxyRouterState>>,
     url: String,
     method: Option<String>,
     headers: Option<std::collections::HashMap<String, String>>,
@@ -394,12 +420,19 @@ pub async fn fetch_public_url(
         }
     }
 
-    let url_for_dns = parsed_url.clone();
-    tauri::async_runtime::spawn_blocking(move || validate_public_url_dns(&url_for_dns))
-        .await
-        .map_err(|e| format!("DNS validation task failed: {}", e))??;
+    let resolved_proxy = proxy_state.resolve_for_url(parsed_url.as_str())?;
+    if resolved_proxy.is_none() {
+        let url_for_dns = parsed_url.clone();
+        tauri::async_runtime::spawn_blocking(move || validate_public_url_dns(&url_for_dns))
+            .await
+            .map_err(|e| format!("DNS validation task failed: {}", e))??;
+    }
 
-    let client = build_public_reqwest_client(std::time::Duration::from_secs(15), 10)?;
+    let client = build_reqwest_client_with_proxy(
+        std::time::Duration::from_secs(15),
+        10,
+        resolved_proxy.as_ref(),
+    )?;
 
     let mut req = client.request(req_method, parsed_url);
     for (hn, hv) in sanitized_headers {
@@ -409,10 +442,12 @@ pub async fn fetch_public_url(
         req = req.body(b);
     }
 
-    let mut resp = req
-        .send()
-        .await
-        .map_err(|e| format!("Public URL request failed: {}", e))?;
+    let mut resp = req.send().await.map_err(|e| {
+        format!(
+            "Public URL request failed: {}",
+            crate::proxy::redact_proxy_userinfo(&e.to_string())
+        )
+    })?;
 
     let status = resp.status();
     let final_url = resp.url().to_string();

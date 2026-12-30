@@ -1,4 +1,5 @@
 import { aria2Client, type Aria2Download } from '@/lib/aria2Client';
+import { isTauri } from '@/lib/platform';
 import { ytdlpClient } from '@/lib/ytdlpClient';
 import {
   decodeFilename,
@@ -467,6 +468,16 @@ export function createDownloadControlActions(ctx: DownloadSliceContext) {
       sanitizeOptionalOutName(cached?.title);
 
     const preservedLimit = meta?.maxDownloadLimit ?? cached?.maxDownloadLimit;
+    let proxyOpts: Record<string, string> = {};
+    if (isTauri() && !LOOPBACK_RANGE_PROXY_RE.test(resolvedNewUrl)) {
+      const { invoke } = await import('@tauri-apps/api/core');
+      const resolved = await invoke<Record<string, string> | null>('resolve_aria2_proxy_options', {
+        targetUrl: resolvedNewUrl,
+      });
+      if (resolved && typeof resolved === 'object') {
+        proxyOpts = resolved;
+      }
+    }
     const addOptions: Record<string, string | string[]> = {
       continue: 'true',
       'auto-file-renaming': 'false',
@@ -475,6 +486,7 @@ export function createDownloadControlActions(ctx: DownloadSliceContext) {
       ...(out ? { out } : {}),
       ...(scopedHeaders.length > 0 ? { header: scopedHeaders } : {}),
       ...(preservedLimit && preservedLimit !== '0' ? { 'max-download-limit': preservedLimit } : {}),
+      ...proxyOpts,
     };
 
     const newGid = await aria2Client.addUri([resolvedNewUrl], addOptions);

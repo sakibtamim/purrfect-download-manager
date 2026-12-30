@@ -11,6 +11,7 @@ import { Button } from "@/components/ui/button";
 import { Label } from "@/components/ui/label";
 import { DriveQuickPicker } from "@/components/drive-quick-picker";
 import { BandwidthScheduleCard } from "@/components/settings/bandwidth-schedule-card";
+import { ProxyRoutingCard } from "@/components/settings/proxy-routing-card";
 import { ExtensionBridgeCard } from "@/components/settings/extension-bridge-card";
 import {
   FolderOpen,
@@ -330,6 +331,9 @@ export default function SettingsPage() {
 
         {/* Section 2b: Time-of-Day Bandwidth Scheduler */}
         <BandwidthScheduleCard />
+
+        {/* Section 2c: Proxy Routing & Rules */}
+        <ProxyRoutingCard />
 
         {/* Section 3: System Tray & Taskbar */}
         <section className="bg-card/70 border border-border rounded-xl p-3.5 space-y-3">

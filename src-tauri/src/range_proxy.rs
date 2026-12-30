@@ -12,7 +12,7 @@ use crate::net_security::{
     is_allowed_loopback_host, is_allowed_sec_fetch_site, is_public_ip, PublicIpOnlyResolver,
 };
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use tauri_plugin_http::reqwest;
 use tauri_plugin_http::reqwest::header::{HeaderName, HeaderValue};
@@ -125,7 +125,10 @@ type DedupIndex = HashMap<(String, Vec<String>), String>;
 pub struct RangeProxyState {
     port: u16,
     server: Arc<Server>,
-    client: reqwest::Client,
+    client_cache: RwLock<HashMap<Option<String>, reqwest::Client>>,
+    client_cache_rev: AtomicU64,
+    proxy_router: Option<Arc<crate::proxy::ProxyRouterState>>,
+    enforce_public_dns: bool,
     runtime: Arc<tauri::async_runtime::TokioRuntime>,
     targets: Arc<Mutex<HashMap<String, Arc<ProxyTarget>>>>,
     dedup_index: Arc<Mutex<DedupIndex>>,
@@ -229,23 +232,30 @@ fn validate_and_sanitize_forwarded_headers(
 }
 
 impl RangeProxyState {
+    #[allow(dead_code)]
     pub fn start() -> Result<Arc<Self>, String> {
-        Self::start_with_dns_mode(true)
+        Self::start_with_options(true, None)
+    }
+
+    pub fn start_with_proxy(
+        proxy_router: Arc<crate::proxy::ProxyRouterState>,
+    ) -> Result<Arc<Self>, String> {
+        Self::start_with_options(true, Some(proxy_router))
     }
 
     #[cfg(test)]
     pub fn start_for_mock_tests() -> Result<Arc<Self>, String> {
-        Self::start_with_dns_mode(false)
+        Self::start_with_options(false, None)
     }
 
-    fn start_with_dns_mode(enforce_public_dns: bool) -> Result<Arc<Self>, String> {
-        let runtime = tauri::async_runtime::TokioRuntime::new()
-            .map_err(|e| format!("Failed to initialize Tokio runtime for range proxy: {}", e))?;
-
+    fn build_reqwest_client(
+        runtime: &tauri::async_runtime::TokioRuntime,
+        enforce_public_dns: bool,
+        proxy: Option<&crate::proxy::ResolvedProxy>,
+        #[cfg(test)] test_allowed_redirect_origins: &Arc<Mutex<HashSet<String>>>,
+    ) -> Result<reqwest::Client, String> {
         #[cfg(test)]
-        let test_allowed_redirect_origins = Arc::new(Mutex::new(HashSet::<String>::new()));
-        #[cfg(test)]
-        let test_allowed_for_policy = Arc::clone(&test_allowed_redirect_origins);
+        let test_allowed_for_policy = Arc::clone(test_allowed_redirect_origins);
 
         let redirect_policy = reqwest::redirect::Policy::custom(move |attempt| {
             if attempt.previous().len() >= 10 {
@@ -272,20 +282,59 @@ impl RangeProxyState {
             attempt.error("Blocked redirect to disallowed host")
         });
 
-        let client = runtime
+        let reqwest_proxy = match proxy {
+            Some(p) => Some(p.to_reqwest_proxy()?),
+            None => None,
+        };
+
+        runtime
             .block_on(async {
                 let mut builder = reqwest::Client::builder()
                     .pool_max_idle_per_host(32)
                     .connect_timeout(Duration::from_secs(15))
                     .read_timeout(Duration::from_secs(30))
-                    .no_proxy()
                     .redirect(redirect_policy);
-                if enforce_public_dns {
-                    builder = builder.dns_resolver(Arc::new(PublicIpOnlyResolver));
+                if let Some(rp) = reqwest_proxy {
+                    builder = builder.proxy(rp);
+                    if enforce_public_dns && proxy.is_some_and(|p| !p.allow_local_proxy) {
+                        builder = builder.dns_resolver(Arc::new(PublicIpOnlyResolver));
+                    }
+                } else {
+                    builder = builder.no_proxy();
+                    if enforce_public_dns {
+                        builder = builder.dns_resolver(Arc::new(PublicIpOnlyResolver));
+                    }
                 }
                 builder.build()
             })
-            .map_err(|e| format!("Failed to build reqwest client for range proxy: {}", e))?;
+            .map_err(|e| {
+                format!(
+                    "Failed to build reqwest client for range proxy: {}",
+                    crate::proxy::redact_proxy_userinfo(&e.to_string())
+                )
+            })
+    }
+
+    fn start_with_options(
+        enforce_public_dns: bool,
+        proxy_router: Option<Arc<crate::proxy::ProxyRouterState>>,
+    ) -> Result<Arc<Self>, String> {
+        let runtime = tauri::async_runtime::TokioRuntime::new()
+            .map_err(|e| format!("Failed to initialize Tokio runtime for range proxy: {}", e))?;
+
+        #[cfg(test)]
+        let test_allowed_redirect_origins = Arc::new(Mutex::new(HashSet::<String>::new()));
+
+        let initial_client = Self::build_reqwest_client(
+            &runtime,
+            enforce_public_dns,
+            None,
+            #[cfg(test)]
+            &test_allowed_redirect_origins,
+        )?;
+        let mut initial_map = HashMap::new();
+        initial_map.insert(None, initial_client);
+        let initial_rev = proxy_router.as_ref().map(|r| r.revision()).unwrap_or(0);
 
         let server = Arc::new(
             Server::http("127.0.0.1:0")
@@ -302,7 +351,10 @@ impl RangeProxyState {
         let state = Arc::new(Self {
             port,
             server: Arc::clone(&server),
-            client,
+            client_cache: RwLock::new(initial_map),
+            client_cache_rev: AtomicU64::new(initial_rev),
+            proxy_router,
+            enforce_public_dns,
             runtime: Arc::new(runtime),
             targets: Arc::new(Mutex::new(HashMap::new())),
             dedup_index: Arc::new(Mutex::new(HashMap::new())),
@@ -510,6 +562,45 @@ impl RangeProxyState {
         Some(target)
     }
 
+    fn get_client_for_url(&self, target_url: &str) -> Result<reqwest::Client, String> {
+        let (resolved_proxy, rev) = match self.proxy_router {
+            Some(ref router) => router.resolve_for_url_with_rev(target_url)?,
+            None => (None, 0),
+        };
+        let cache_key = resolved_proxy.as_ref().map(|p| p.id.clone());
+
+        if self.client_cache_rev.load(Ordering::Acquire) == rev {
+            if let Ok(guard) = self.client_cache.read() {
+                if let Some(existing) = guard.get(&cache_key) {
+                    return Ok(existing.clone());
+                }
+            }
+        }
+
+        let built = Self::build_reqwest_client(
+            &self.runtime,
+            self.enforce_public_dns,
+            resolved_proxy.as_ref(),
+            #[cfg(test)]
+            &self.test_allowed_redirect_origins,
+        )?;
+
+        if let Ok(mut guard) = self.client_cache.write() {
+            let cur = self.client_cache_rev.load(Ordering::Acquire);
+            if rev < cur {
+                // Stale resolution — do not downgrade a newer cache.
+                return Ok(built);
+            }
+            if rev > cur {
+                guard.clear();
+                self.client_cache_rev.store(rev, Ordering::Release);
+            }
+            guard.insert(cache_key, built.clone());
+        }
+
+        Ok(built)
+    }
+
     fn fetch_upstream_range(
         &self,
         target: &ProxyTarget,
@@ -528,7 +619,8 @@ impl RangeProxyState {
             }
         }
 
-        let mut req = self.client.get(&target.url);
+        let client = self.get_client_for_url(&target.url)?;
+        let mut req = client.get(&target.url);
         for (hn, hv) in &target.headers {
             req = req.header(hn, hv);
         }
@@ -539,7 +631,12 @@ impl RangeProxyState {
 
         self.runtime
             .block_on(async move { req.send().await })
-            .map_err(|e| format!("Upstream request failed: {}", e))
+            .map_err(|e| {
+                format!(
+                    "Upstream request failed: {}",
+                    crate::proxy::redact_proxy_userinfo(&e.to_string())
+                )
+            })
     }
 
     fn fetch_upstream_range_with_initial_retry(
@@ -3448,5 +3545,60 @@ mod tests {
         wc_reader.current_resp = None;
         let wc_err = wc_reader.open_next_chunk().unwrap_err();
         assert_eq!(wc_err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn test_range_proxy_client_cache_invalidation_on_revision_bump() {
+        let router = Arc::new(crate::proxy::ProxyRouterState::default());
+        let state = RangeProxyState::start_with_options(false, Some(Arc::clone(&router)))
+            .expect("start range proxy with router");
+
+        let rev_before = state.client_cache_rev.load(Ordering::Acquire);
+        let _ = state
+            .get_client_for_url("https://rr1---sn-test.googlevideo.com/videoplayback")
+            .expect("initial direct client");
+        assert_eq!(state.client_cache.read().unwrap().len(), 1);
+
+        let cfg = crate::proxy::ProxyConfig {
+            enabled: true,
+            allow_local_proxy: true,
+            default_mode: crate::proxy::ProxyDefaultMode::Direct,
+            default_proxy_id: None,
+            proxies: vec![crate::proxy::ProxyEntry {
+                id: "p1".to_string(),
+                name: "P1".to_string(),
+                protocol: crate::proxy::ProxyProtocol::Http,
+                host: "127.0.0.1".to_string(),
+                port: 8888,
+                username: None,
+                has_password: false,
+                enabled: true,
+                priority: 1,
+            }],
+            rules: vec![crate::proxy::ProxyRule {
+                id: "r1".to_string(),
+                pattern: "*.googlevideo.com".to_string(),
+                target: "p1".to_string(),
+                enabled: true,
+            }],
+        };
+        router.set_config(cfg).expect("update config");
+        let _ = state
+            .get_client_for_url("https://rr1---sn-test.googlevideo.com/videoplayback")
+            .expect("proxied client after rev bump");
+
+        let rev_after = state.client_cache_rev.load(Ordering::Acquire);
+        assert!(rev_after > rev_before);
+        let cache = state.client_cache.read().unwrap();
+        assert_eq!(cache.len(), 1, "stale direct client must be evicted on revision bump");
+        assert!(cache.contains_key(&Some("p1".to_string())));
+        drop(cache);
+
+        // Ensure stale revision never downgrades cache.
+        state.client_cache_rev.store(rev_after + 5, Ordering::Release);
+        let _ = state
+            .get_client_for_url("https://rr1---sn-test.googlevideo.com/videoplayback")
+            .expect("call with older router rev");
+        assert_eq!(state.client_cache_rev.load(Ordering::Acquire), rev_after + 5);
     }
 }
