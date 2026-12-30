@@ -25,6 +25,12 @@ import {
 import type { Aria2Download } from "@/lib/aria2Client";
 import { getDownloadFileName } from "@/lib/downloadUiHelpers";
 import type { SchedulerStatus } from "@/lib/bandwidthSchedule";
+import {
+  DEFAULT_SHORTCUT_BINDINGS,
+  formatShortcutLabel,
+  isMacPlatform,
+  type KeyboardShortcutBindings,
+} from "@/lib/keyboardShortcuts";
 import { isTauri } from "@/lib/platform";
 import { cn } from "@/lib/utils";
 import { useAppStore } from "@/store";
@@ -60,6 +66,8 @@ export interface CommandPaletteActionContext {
   completedCount: number;
   resolvedTheme: "dark" | "light";
   isPlayfulMode: boolean;
+  shortcutBindings?: KeyboardShortcutBindings;
+  isMac?: boolean;
   onAddDownload: () => void;
   onPauseAll: () => void | Promise<void>;
   onResumeAll: () => void | Promise<void>;
@@ -171,6 +179,7 @@ export function getNextCommandIndex(
 export function buildCommandPaletteActions(
   ctx: CommandPaletteActionContext
 ): CommandPaletteAction[] {
+  const bindings = ctx.shortcutBindings ?? DEFAULT_SHORTCUT_BINDINGS;
   const actions: CommandPaletteAction[] = [];
 
   if (ctx.selectedDownload) {
@@ -183,7 +192,7 @@ export function buildCommandPaletteActions(
         group: "Selected Download",
         label: "Pause Selected Download",
         description: fileName,
-        shortcut: "Space",
+        shortcut: formatShortcutLabel(bindings.togglePauseResume, ctx.isMac),
         keywords: ["stop", "hold", "selected"],
         run: () => ctx.onPauseDownload(selected.gid),
       });
@@ -193,7 +202,7 @@ export function buildCommandPaletteActions(
         group: "Selected Download",
         label: "Resume Selected Download",
         description: fileName,
-        shortcut: "Space",
+        shortcut: formatShortcutLabel(bindings.togglePauseResume, ctx.isMac),
         keywords: ["start", "continue", "selected"],
         run: () => ctx.onResumeDownload(selected.gid),
       });
@@ -213,7 +222,7 @@ export function buildCommandPaletteActions(
         group: "Selected Download",
         label: "Delete Selected Download",
         description: fileName,
-        shortcut: "Del",
+        shortcut: formatShortcutLabel(bindings.deleteSelected, ctx.isMac),
         keywords: ["remove", "trash", "selected"],
         run: () => ctx.onDeleteDownload(selected.gid),
       }
@@ -226,7 +235,7 @@ export function buildCommandPaletteActions(
       group: "Downloads",
       label: "Add Download",
       description: "Open the new download modal",
-      shortcut: "Ctrl+N",
+      shortcut: formatShortcutLabel(bindings.newDownload, ctx.isMac),
       keywords: ["new", "url", "create"],
       run: ctx.onAddDownload,
     },
@@ -263,7 +272,7 @@ export function buildCommandPaletteActions(
       group: "Downloads",
       label: "Focus Search",
       description: "Jump to the downloads filter input",
-      shortcut: "Ctrl+F",
+      shortcut: formatShortcutLabel(bindings.focusSearch, ctx.isMac),
       keywords: ["filter", "find"],
       run: ctx.onFocusSearch,
     },
@@ -418,6 +427,7 @@ function CommandPaletteBody({ onClose }: CommandPaletteBodyProps) {
   const selectedDownloadId = useAppStore((state) => state.selectedDownloadId);
   const isPlayfulMode = useAppStore((state) => state.isPlayfulMode);
   const bandwidthScheduleEnabled = useAppStore((state) => state.bandwidthSchedule.enabled);
+  const keyboardShortcuts = useAppStore((state) => state.keyboardShortcuts);
   const setAddDownloadOpen = useAppStore((state) => state.setAddDownloadOpen);
   const pauseAllDownloads = useAppStore((state) => state.pauseAllDownloads);
   const resumeAllDownloads = useAppStore((state) => state.resumeAllDownloads);
@@ -430,6 +440,7 @@ function CommandPaletteBody({ onClose }: CommandPaletteBodyProps) {
 
   const resolvedTheme = useThemeStore((state) => state.resolvedTheme);
   const setTheme = useThemeStore((state) => state.setTheme);
+  const isMac = useMemo(() => isMacPlatform(), []);
 
   const [query, setQuery] = useState("");
   const [activeIndex, setActiveIndex] = useState(0);
@@ -447,6 +458,8 @@ function CommandPaletteBody({ onClose }: CommandPaletteBodyProps) {
         completedCount: completed.length,
         resolvedTheme,
         isPlayfulMode,
+        shortcutBindings: keyboardShortcuts,
+        isMac,
         onAddDownload: () => setAddDownloadOpen(true),
         onPauseAll: () => void pauseAllDownloads().catch(console.warn),
         onResumeAll: () => {
@@ -490,6 +503,8 @@ function CommandPaletteBody({ onClose }: CommandPaletteBodyProps) {
       completed.length,
       resolvedTheme,
       isPlayfulMode,
+      keyboardShortcuts,
+      isMac,
       bandwidthScheduleEnabled,
       setAddDownloadOpen,
       pauseAllDownloads,
@@ -679,7 +694,7 @@ function CommandPaletteBody({ onClose }: CommandPaletteBodyProps) {
 
       <div className="flex items-center justify-between border-t border-border bg-muted/40 px-3 py-1.5 text-[10px] text-muted-foreground shrink-0">
         <span>↑↓ Navigate · Enter Run · Esc Close</span>
-        <span>Ctrl/Cmd+K</span>
+        <span>{formatShortcutLabel(keyboardShortcuts.commandPalette, isMac)}</span>
       </div>
     </DialogContent>
   );

@@ -15,6 +15,7 @@ import { FolderRoutingCard } from "@/components/settings/folder-routing-card";
 import { ProxyRoutingCard } from "@/components/settings/proxy-routing-card";
 import { ExtensionBridgeCard } from "@/components/settings/extension-bridge-card";
 import { DiagnosticsCard } from "@/components/settings/diagnostics-card";
+import { KeyboardShortcutsCard } from "@/components/settings/keyboard-shortcuts-card";
 import {
   DEFAULT_SETTINGS_TAB,
   SETTINGS_TABS,
@@ -378,6 +379,9 @@ export default function SettingsPage() {
                 </div>
               </div>
             </section>
+
+            {/* Keyboard Shortcuts */}
+            <KeyboardShortcutsCard />
           </>
         )}
 

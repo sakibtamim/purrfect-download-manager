@@ -349,4 +349,65 @@ describe('settingsSlice - autostart sync', () => {
     expect(setMock).toHaveBeenCalledWith('folderRules', nextRules);
     expect(saveMock).toHaveBeenCalled();
   });
+
+  it('hydrates keyboardShortcuts with fallback for corrupt entries and persists updates', async () => {
+    (globalThis as unknown as { window: unknown }).window = { __TAURI_INTERNALS__: {} };
+    const setMock = vi.fn().mockResolvedValue(undefined);
+    const saveMock = vi.fn().mockResolvedValue(undefined);
+    const storePlugin = await import('@tauri-apps/plugin-store');
+    vi.mocked(storePlugin.load).mockResolvedValueOnce({
+      get: vi.fn().mockImplementation(async (key: string) => {
+        if (key === 'keyboardShortcuts') {
+          return {
+            commandPalette: 'ctrl+p',
+            newDownload: 'Tab',
+            focusSearch: 'Escape',
+            togglePauseResume: 'P',
+            deleteSelected: 123,
+          };
+        }
+        return null;
+      }),
+      set: setMock,
+      save: saveMock,
+    } as unknown as Awaited<ReturnType<typeof storePlugin.load>>);
+
+    const useTestStore = create<SettingsSlice>()((set, get, api) =>
+      createSettingsSlice(set, get as () => DownloadState, api as unknown as StoreApi<DownloadState>)
+    );
+
+    await useTestStore.getState().initSettings();
+    expect(useTestStore.getState().keyboardShortcuts).toEqual({
+      commandPalette: 'Mod+P',
+      newDownload: 'Mod+N',
+      focusSearch: 'Mod+F',
+      togglePauseResume: 'P',
+      deleteSelected: 'Delete',
+    });
+
+    await expect(
+      useTestStore.getState().setKeyboardShortcut('newDownload', 'Tab')
+    ).rejects.toThrow(/Invalid shortcut binding/i);
+
+    await expect(
+      useTestStore.getState().setKeyboardShortcut('newDownload', 'Mod+P')
+    ).rejects.toThrow(/already assigned/i);
+
+    await useTestStore.getState().setKeyboardShortcut('newDownload', 'alt+n');
+    expect(useTestStore.getState().keyboardShortcuts.newDownload).toBe('Alt+N');
+    expect(setMock).toHaveBeenCalledWith(
+      'keyboardShortcuts',
+      expect.objectContaining({ commandPalette: 'Mod+P', newDownload: 'Alt+N' })
+    );
+
+    await useTestStore.getState().resetKeyboardShortcuts();
+    expect(useTestStore.getState().keyboardShortcuts).toEqual({
+      commandPalette: 'Mod+K',
+      newDownload: 'Mod+N',
+      focusSearch: 'Mod+F',
+      togglePauseResume: 'Space',
+      deleteSelected: 'Delete',
+    });
+    expect(saveMock).toHaveBeenCalled();
+  });
 });

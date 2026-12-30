@@ -266,4 +266,112 @@ describe("keyboard-shortcuts - classifyShortcut", () => {
     expect(resolveDeleteRequestDownload("gid-missing", downloads)).toBeNull();
     expect(resolveDeleteRequestDownload("gid-1", downloads)?.gid).toBe("gid-1");
   });
+
+  it("respects custom shortcut bindings and enforces exact modifier matching", () => {
+    const customBindings = {
+      commandPalette: "Mod+P",
+      newDownload: "Alt+N",
+      focusSearch: "Mod+Shift+F",
+      togglePauseResume: "P",
+      deleteSelected: "Mod+Backspace",
+    };
+
+    expect(classifyShortcut({ key: "k", ctrlKey: true }, makeContext(), customBindings)).toBeNull();
+    expect(classifyShortcut({ key: "p", ctrlKey: true }, makeContext(), customBindings)).toBe(
+      "toggle-command-palette"
+    );
+    expect(
+      classifyShortcut({ key: "p", ctrlKey: true, shiftKey: true }, makeContext(), customBindings)
+    ).toBeNull();
+    expect(classifyShortcut({ key: "n", altKey: true }, makeContext(), customBindings)).toBe(
+      "open-add-download"
+    );
+    expect(
+      classifyShortcut({ key: "f", ctrlKey: true, shiftKey: true }, makeContext(), customBindings)
+    ).toBe("focus-search");
+    expect(classifyShortcut({ key: "f", ctrlKey: true }, makeContext(), customBindings)).toBeNull();
+    expect(
+      classifyShortcut(
+        { key: "p", target: { tagName: "DIV" } },
+        makeContext({ selectedDownloadId: "gid-1" }),
+        customBindings
+      )
+    ).toBe("toggle-pause-selected");
+    expect(
+      classifyShortcut(
+        { key: "Backspace", ctrlKey: true, target: { tagName: "DIV" } },
+        makeContext({ selectedDownloadId: "gid-1" }),
+        customBindings
+      )
+    ).toBe("request-delete-selected");
+    expect(
+      classifyShortcut(
+        { key: "Backspace", ctrlKey: true, target: { tagName: "INPUT" } },
+        makeContext({ selectedDownloadId: "gid-1" }),
+        customBindings
+      )
+    ).toBeNull();
+  });
+
+  it("blocks bare-key and shift-only commandPalette bindings inside editable inputs", () => {
+    const input = { tagName: "INPUT" };
+    const barePalette = {
+      commandPalette: "K",
+      newDownload: "Mod+N",
+      focusSearch: "Mod+F",
+      togglePauseResume: "Space",
+      deleteSelected: "Delete",
+    };
+    const shiftPalette = { ...barePalette, commandPalette: "Shift+K" };
+
+    expect(classifyShortcut({ key: "k", target: input }, makeContext(), barePalette)).toBeNull();
+    expect(
+      classifyShortcut({ key: "k", target: { tagName: "DIV" } }, makeContext(), barePalette)
+    ).toBe("toggle-command-palette");
+    expect(
+      classifyShortcut({ key: "K", shiftKey: true, target: input }, makeContext(), shiftPalette)
+    ).toBeNull();
+  });
+
+  it("blocks bare Enter/Space shortcuts on interactive elements like buttons and links", () => {
+    const button = { tagName: "BUTTON" };
+    const link = { tagName: "A" };
+    const custom = {
+      commandPalette: "Enter",
+      newDownload: "Space",
+      focusSearch: "Enter",
+      togglePauseResume: "P",
+      deleteSelected: "Delete",
+    };
+
+    expect(classifyShortcut({ key: "Enter", target: button }, makeContext(), custom)).toBeNull();
+    expect(classifyShortcut({ key: "Enter", target: link }, makeContext(), custom)).toBeNull();
+    expect(classifyShortcut({ key: " ", target: button }, makeContext(), custom)).toBeNull();
+    expect(
+      classifyShortcut(
+        { key: "Enter", target: button },
+        makeContext(),
+        { ...custom, commandPalette: "Mod+K", newDownload: "Mod+N" }
+      )
+    ).toBeNull();
+    expect(
+      classifyShortcut(
+        { key: "Enter", target: { tagName: "DIV" } },
+        makeContext(),
+        { ...custom, commandPalette: "Mod+K", newDownload: "Mod+N" }
+      )
+    ).toBe("focus-search");
+  });
+
+  it("suppresses all global shortcuts while recording a shortcut", () => {
+    const ctx = makeContext({
+      selectedDownloadId: "gid-1",
+      isRecordingShortcut: true,
+    });
+    expect(classifyShortcut({ key: "k", ctrlKey: true }, ctx)).toBeNull();
+    expect(classifyShortcut({ key: "n", ctrlKey: true }, ctx)).toBeNull();
+    expect(classifyShortcut({ key: " ", target: { tagName: "DIV" } }, ctx)).toBeNull();
+    expect(classifyShortcut({ key: "Delete", target: { tagName: "DIV" } }, ctx)).toBeNull();
+    expect(classifyShortcut({ key: "Escape" }, ctx)).toBeNull();
+  });
 });

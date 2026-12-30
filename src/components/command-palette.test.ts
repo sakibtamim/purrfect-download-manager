@@ -196,4 +196,40 @@ describe("command-palette - buildCommandPaletteActions", () => {
     playfulAction?.run();
     expect(onTogglePlayfulMode).toHaveBeenCalledTimes(1);
   });
+
+  it("renders formatted custom shortcut labels for actions", () => {
+    const actions = buildCommandPaletteActions(
+      makeActionContext({
+        selectedDownload: makeDownload("active", "gid-active"),
+        isMac: false,
+        shortcutBindings: {
+          commandPalette: "Mod+P",
+          newDownload: "Alt+N",
+          focusSearch: "Mod+Shift+F",
+          togglePauseResume: "P",
+          deleteSelected: "Mod+Backspace",
+        },
+      })
+    );
+
+    expect(actions.find((a) => a.id === "download-add")?.shortcut).toBe("Alt+N");
+    expect(actions.find((a) => a.id === "download-focus-search")?.shortcut).toBe("Ctrl+Shift+F");
+    expect(actions.find((a) => a.id === "selected-pause")?.shortcut).toBe("P");
+    expect(actions.find((a) => a.id === "selected-delete")?.shortcut).toBe("Ctrl+Backspace");
+
+    const macActions = buildCommandPaletteActions(
+      makeActionContext({
+        isMac: true,
+        shortcutBindings: {
+          commandPalette: "Mod+P",
+          newDownload: "Mod+N",
+          focusSearch: "Mod+F",
+          togglePauseResume: "Space",
+          deleteSelected: "Delete",
+        },
+      })
+    );
+    expect(macActions.find((a) => a.id === "download-add")?.shortcut).toBe("⌘N");
+    expect(macActions.find((a) => a.id === "download-focus-search")?.shortcut).toBe("⌘F");
+  });
 });

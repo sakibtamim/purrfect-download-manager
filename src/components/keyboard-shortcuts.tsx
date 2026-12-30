@@ -3,11 +3,18 @@
 import { useEffect, useMemo, useRef } from "react";
 import type { Aria2Download } from "@/lib/aria2Client";
 import { DeleteDownloadDialog } from "@/components/delete-download-dialog";
+import {
+  DEFAULT_SHORTCUT_BINDINGS,
+  bindingHasModifier,
+  matchesShortcutBinding,
+  type KeyboardShortcutBindings,
+} from "@/lib/keyboardShortcuts";
 import { useAppStore } from "@/store";
 import type { DownloadState } from "@/store/types";
 
 export const COMMAND_PALETTE_SELECTOR = "[data-pdm-command-palette]";
 export const SEARCH_INPUT_SELECTOR = "[data-pdm-search-input]";
+export const SHORTCUT_RECORDER_SELECTOR = "[data-pdm-shortcut-recorder]";
 const DIALOG_SELECTOR = '[role="dialog"], [aria-modal="true"]';
 const OTHER_DIALOG_SELECTOR =
   '[role="dialog"]:not([data-pdm-command-palette]), [aria-modal="true"]:not([data-pdm-command-palette])';
@@ -52,6 +59,7 @@ export interface ShortcutContext extends ModalStateFlags {
   hasSearchInput: boolean;
   hasOtherDialogOpen: boolean;
   hasFloatingMenuOpen?: boolean;
+  isRecordingShortcut?: boolean;
 }
 
 export type ShortcutAction =
@@ -168,11 +176,27 @@ export function hasOtherOpenDialog(
   return false;
 }
 
+function isShortcutRecorderTarget(
+  doc?: Pick<Document, "activeElement"> | null,
+  eventTarget?: EventTarget | TargetLike | null
+): boolean {
+  const activeEl = asTargetLike(doc?.activeElement ?? null);
+  if (typeof activeEl?.closest === "function" && activeEl.closest(SHORTCUT_RECORDER_SELECTOR)) {
+    return true;
+  }
+  const targetEl = asTargetLike(eventTarget ?? null);
+  if (typeof targetEl?.closest === "function" && targetEl.closest(SHORTCUT_RECORDER_SELECTOR)) {
+    return true;
+  }
+  return false;
+}
+
 export function classifyShortcut(
   event: ShortcutKeyEvent,
-  ctx: ShortcutContext
+  ctx: ShortcutContext,
+  bindings: KeyboardShortcutBindings = DEFAULT_SHORTCUT_BINDINGS
 ): ShortcutAction {
-  if (event.defaultPrevented) {
+  if (event.defaultPrevented || ctx.isRecordingShortcut) {
     return null;
   }
 
@@ -200,28 +224,37 @@ export function classifyShortcut(
     return null;
   }
 
-  if (mod && !alt && !shift && key === "k") {
-    if (otherDialogOpen) {
+  if (matchesShortcutBinding(event, bindings.commandPalette)) {
+    if (event.repeat || otherDialogOpen) {
+      return null;
+    }
+    if (!bindingHasModifier(bindings.commandPalette) && isInteractiveTarget(event.target)) {
       return null;
     }
     return "toggle-command-palette";
   }
 
-  if (mod && !alt && !shift && key === "n") {
-    if (anyDialogOpen) {
+  if (matchesShortcutBinding(event, bindings.newDownload)) {
+    if (event.repeat || anyDialogOpen) {
+      return null;
+    }
+    if (!bindingHasModifier(bindings.newDownload) && isInteractiveTarget(event.target)) {
       return null;
     }
     return "open-add-download";
   }
 
-  if (mod && !alt && !shift && key === "f") {
-    if (anyDialogOpen || !ctx.hasSearchInput) {
+  if (matchesShortcutBinding(event, bindings.focusSearch)) {
+    if (event.repeat || anyDialogOpen || !ctx.hasSearchInput) {
+      return null;
+    }
+    if (!bindingHasModifier(bindings.focusSearch) && isInteractiveTarget(event.target)) {
       return null;
     }
     return "focus-search";
   }
 
-  if (!mod && !alt && !shift && (event.key === " " || event.code === "Space")) {
+  if (matchesShortcutBinding(event, bindings.togglePauseResume)) {
     if (event.repeat || anyDialogOpen || !ctx.selectedDownloadId) {
       return null;
     }
@@ -231,7 +264,7 @@ export function classifyShortcut(
     return "toggle-pause-selected";
   }
 
-  if (!mod && !alt && !shift && event.key === "Delete") {
+  if (matchesShortcutBinding(event, bindings.deleteSelected)) {
     if (event.repeat || anyDialogOpen || !ctx.selectedDownloadId) {
       return null;
     }
@@ -318,6 +351,10 @@ export function KeyboardShortcuts() {
   useEffect(() => {
     const handleCaptureKeyDown = (e: KeyboardEvent) => {
       if (e.key !== "Escape") return;
+      if (isShortcutRecorderTarget(document, e.target)) {
+        escapeBlockedByOverlayRef.current = false;
+        return;
+      }
       const state = useAppStore.getState();
       const flags = getModalFlagsFromState(state);
       escapeBlockedByOverlayRef.current =
@@ -325,6 +362,12 @@ export function KeyboardShortcuts() {
     };
 
     const handleKeyDown = (e: KeyboardEvent) => {
+      const recording = isShortcutRecorderTarget(document, e.target);
+      if (recording) {
+        escapeBlockedByOverlayRef.current = false;
+        return;
+      }
+
       const state = useAppStore.getState();
       const flags = getModalFlagsFromState(state);
       const isEscape = e.key === "Escape";
@@ -338,13 +381,18 @@ export function KeyboardShortcuts() {
         return;
       }
 
-      const action = classifyShortcut(e, {
-        ...flags,
-        selectedDownloadId: state.selectedDownloadId,
-        hasSearchInput: Boolean(document.querySelector(SEARCH_INPUT_SELECTOR)),
-        hasOtherDialogOpen: hasOtherOpenDialog(document, flags),
-        hasFloatingMenuOpen: Boolean(document.querySelector(FLOATING_MENU_SELECTOR)),
-      });
+      const action = classifyShortcut(
+        e,
+        {
+          ...flags,
+          selectedDownloadId: state.selectedDownloadId,
+          hasSearchInput: Boolean(document.querySelector(SEARCH_INPUT_SELECTOR)),
+          hasOtherDialogOpen: hasOtherOpenDialog(document, flags),
+          hasFloatingMenuOpen: Boolean(document.querySelector(FLOATING_MENU_SELECTOR)),
+          isRecordingShortcut: recording,
+        },
+        state.keyboardShortcuts
+      );
 
       if (!action) return;
 
