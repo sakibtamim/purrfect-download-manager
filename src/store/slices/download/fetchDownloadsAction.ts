@@ -226,11 +226,12 @@ async function executeFetchDownloads(ctx: DownloadSliceContext, myGen: number): 
         cached.downloadUrl && !LOOPBACK_RANGE_PROXY_RE.test(cached.downloadUrl)
           ? cached.downloadUrl
           : undefined;
-      if (cached.sourceUrl || cached.title || safeDownloadUrl) {
+      if (cached.sourceUrl || cached.title || safeDownloadUrl || cached.maxDownloadLimit !== undefined) {
         fetchedMetadataUpdates[dl.gid] = {
           ...(cached.sourceUrl ? { sourceUrl: cached.sourceUrl } : {}),
           ...(cached.title ? { title: decodeFilename(cached.title) } : {}),
           ...(safeDownloadUrl ? { downloadUrl: safeDownloadUrl } : {}),
+          ...(cached.maxDownloadLimit !== undefined ? { maxDownloadLimit: cached.maxDownloadLimit } : {}),
         };
       }
 
@@ -418,6 +419,9 @@ async function executeFetchDownloads(ctx: DownloadSliceContext, myGen: number): 
             ...(entry.sourceUrl && !existing.sourceUrl ? { sourceUrl: entry.sourceUrl } : {}),
             ...(entry.title && !existing.title ? { title: entry.title } : {}),
             ...(entry.downloadUrl && !existing.downloadUrl ? { downloadUrl: entry.downloadUrl } : {}),
+            ...(entry.maxDownloadLimit !== undefined && existing.maxDownloadLimit === undefined
+              ? { maxDownloadLimit: entry.maxDownloadLimit }
+              : {}),
           };
         }
       }

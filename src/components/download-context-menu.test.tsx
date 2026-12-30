@@ -352,3 +352,53 @@ describe("DownloadContextMenu - Keyboard Navigation", () => {
     expect(getNextMenuFocusIndex(0, 0, "ArrowDown")).toBeNull();
   });
 });
+
+describe("DownloadContextMenu - Queue Priority Actions", () => {
+  const baseDownload: Aria2Download = {
+    gid: "gid-queue",
+    status: "waiting",
+    totalLength: "1000",
+    completedLength: "0",
+    downloadSpeed: "0",
+    dir: "/home/user/Downloads",
+    files: [
+      {
+        path: "/home/user/Downloads/file.iso",
+        length: "1000",
+        completedLength: "0",
+        uris: [{ status: "used", uri: "https://example.com/file.iso" }],
+      },
+    ],
+  };
+
+  it("shows queue priority actions only for waiting and paused downloads", () => {
+    expect(getDownloadContextMenuActions({ ...baseDownload, status: "waiting" }).canReorderQueue).toBe(true);
+    expect(getDownloadContextMenuActions({ ...baseDownload, status: "paused" }).canReorderQueue).toBe(true);
+    expect(getDownloadContextMenuActions({ ...baseDownload, status: "active" }).canReorderQueue).toBe(false);
+    expect(getDownloadContextMenuActions({ ...baseDownload, status: "complete" }).canReorderQueue).toBe(false);
+    expect(getDownloadContextMenuActions({ ...baseDownload, status: "error" }).canReorderQueue).toBe(false);
+    expect(getDownloadContextMenuActions({ ...baseDownload, status: "muxing" }).canReorderQueue).toBe(false);
+
+    const waitingHtml = renderToStaticMarkup(
+      <DownloadContextMenu
+        download={baseDownload}
+        position={{ x: 100, y: 100 }}
+        onClose={vi.fn()}
+      />
+    );
+    expect(waitingHtml).toContain("Move to Top");
+    expect(waitingHtml).toContain("Move Up");
+    expect(waitingHtml).toContain("Move Down");
+    expect(waitingHtml).toContain("Move to Bottom");
+
+    const activeHtml = renderToStaticMarkup(
+      <DownloadContextMenu
+        download={{ ...baseDownload, status: "active" }}
+        position={{ x: 100, y: 100 }}
+        onClose={vi.fn()}
+      />
+    );
+    expect(activeHtml).not.toContain("Move to Top");
+    expect(activeHtml).not.toContain("Move to Bottom");
+  });
+});

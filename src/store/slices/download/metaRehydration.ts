@@ -212,6 +212,7 @@ export async function rehydrateMissingDownloads(params: {
             ...(cached.sourceUrl ? { sourceUrl: cached.sourceUrl } : {}),
             ...(safeTitle ? { title: safeTitle } : {}),
             ...(safeCompletedDownloadUrl ? { downloadUrl: safeCompletedDownloadUrl } : {}),
+            ...(cached.maxDownloadLimit !== undefined ? { maxDownloadLimit: cached.maxDownloadLimit } : {}),
           };
         } else if (cached.status === 'removed' || cached.status === 'error') {
           // Decision 2 - Option A: Retain cancelled & failed downloads in the Failed tab across restarts
@@ -245,11 +246,12 @@ export async function rehydrateMissingDownloads(params: {
             cached.downloadUrl && !LOOPBACK_RANGE_PROXY_RE.test(cached.downloadUrl)
               ? cached.downloadUrl
               : undefined;
-          if (cached.sourceUrl || safeTitle || safeFailedDownloadUrl) {
+          if (cached.sourceUrl || safeTitle || safeFailedDownloadUrl || cached.maxDownloadLimit !== undefined) {
             fetchedMetadataUpdates[key] = {
               ...(cached.sourceUrl ? { sourceUrl: cached.sourceUrl } : {}),
               ...(safeTitle ? { title: safeTitle } : {}),
               ...(safeFailedDownloadUrl ? { downloadUrl: safeFailedDownloadUrl } : {}),
+              ...(cached.maxDownloadLimit !== undefined ? { maxDownloadLimit: cached.maxDownloadLimit } : {}),
             };
           }
         }

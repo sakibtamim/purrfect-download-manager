@@ -58,6 +58,7 @@ export interface DownloadProgressViewProps {
 
 export function DownloadProgressView({ gid }: DownloadProgressViewProps) {
   const speedUnit = useAppStore((state) => state.speedUnit);
+  const setDownloadSpeedLimit = useAppStore((state) => state.setDownloadSpeedLimit);
   const showCompletionDialog = useAppStore((state) => state.showCompletionDialog);
   const setShowCompletionDialog = useAppStore((state) => state.setShowCompletionDialog);
 
@@ -409,12 +410,12 @@ export function DownloadProgressView({ gid }: DownloadProgressViewProps) {
 
   const handleApplySpeedLimit = useCallback(
     async (enabled: boolean, kbps: number) => {
-      const value = enabled ? `${kbps}K` : "0";
-      await aria2Client.changeOption(gid, { "max-download-limit": value });
+      const bytesPerSecond = enabled ? String(Math.max(1, Math.round(kbps)) * 1024) : "0";
+      await setDownloadSpeedLimit(gid, bytesPerSecond);
       setLimiterEnabled(enabled);
       setLimiterKbps(kbps);
     },
-    [gid]
+    [gid, setDownloadSpeedLimit]
   );
 
   const handleSaveCompletionOptions = useCallback(

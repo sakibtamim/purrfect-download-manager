@@ -70,6 +70,7 @@ export interface DownloadMetadata {
   sourceUrl?: string;
   title?: string;
   downloadUrl?: string;
+  maxDownloadLimit?: string;
   completionOptions?: CompletionOptions;
 }
 

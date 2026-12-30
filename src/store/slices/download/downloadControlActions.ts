@@ -384,6 +384,7 @@ export function createDownloadControlActions(ctx: DownloadSliceContext) {
       sanitizeOptionalOutName(meta?.title) ||
       sanitizeOptionalOutName(cached?.title);
 
+    const preservedLimit = meta?.maxDownloadLimit ?? cached?.maxDownloadLimit;
     const addOptions: Record<string, string | string[]> = {
       continue: 'true',
       'auto-file-renaming': 'false',
@@ -391,6 +392,7 @@ export function createDownloadControlActions(ctx: DownloadSliceContext) {
       ...(dir ? { dir } : {}),
       ...(out ? { out } : {}),
       ...(scopedHeaders.length > 0 ? { header: scopedHeaders } : {}),
+      ...(preservedLimit && preservedLimit !== '0' ? { 'max-download-limit': preservedLimit } : {}),
     };
 
     const newGid = await aria2Client.addUri([resolvedNewUrl], addOptions);
@@ -404,6 +406,9 @@ export function createDownloadControlActions(ctx: DownloadSliceContext) {
     const migratedMeta: DownloadMetadata = {
       ...meta,
       downloadUrl: trimmed,
+      ...(meta?.maxDownloadLimit !== undefined || cached?.maxDownloadLimit !== undefined
+        ? { maxDownloadLimit: meta?.maxDownloadLimit ?? cached?.maxDownloadLimit }
+        : {}),
     };
     bumpMutationGeneration();
     set((s) => {
@@ -447,6 +452,9 @@ export function createDownloadControlActions(ctx: DownloadSliceContext) {
         downloadUrl: trimmed,
         headers: persistedHeaders,
         status: 'waiting',
+        ...(meta?.maxDownloadLimit !== undefined || cached?.maxDownloadLimit !== undefined
+          ? { maxDownloadLimit: meta?.maxDownloadLimit ?? cached?.maxDownloadLimit }
+          : {}),
         ...(dir ? { dir } : {}),
         ...(rawPath ? { path: rawPath } : {}),
         totalLength: cached?.totalLength ?? dl.totalLength,
@@ -474,6 +482,59 @@ export function createDownloadControlActions(ctx: DownloadSliceContext) {
     await aria2Client.changeGlobalOption({ 'max-overall-download-limit': bytesPerSecond });
   };
 
+  const setDownloadSpeedLimit = async (gid: string, bytesPerSecond: string): Promise<void> => {
+    const trimmed = typeof bytesPerSecond === 'string' ? bytesPerSecond.trim() : '';
+    if (!/^\d+$/.test(trimmed)) {
+      throw new Error('Invalid speed limit: must be a non-negative integer in bytes/sec.');
+    }
+    const parsed = Number(trimmed);
+    if (!Number.isSafeInteger(parsed) || parsed < 0) {
+      throw new Error('Invalid speed limit: must be a non-negative integer in bytes/sec.');
+    }
+    const normalized = String(parsed);
+
+    await aria2Client.changeOption(gid, { 'max-download-limit': normalized });
+
+    bumpMutationGeneration();
+    set((s) => ({
+      downloadMetadata: {
+        ...s.downloadMetadata,
+        [gid]: {
+          ...s.downloadMetadata[gid],
+          maxDownloadLimit: normalized,
+        },
+      },
+    }));
+
+    const metaStore = await getMetaStore();
+    const existing = await metaStore.get<CachedMeta>(gid);
+    const dl = [...(get().active || []), ...(get().completed || []), ...(get().failed || [])].find(
+      (d) => d.gid === gid
+    );
+    await metaStore.set(gid, {
+      ...(existing ?? {
+        totalLength: dl?.totalLength ?? '0',
+        completedLength: dl?.completedLength ?? '0',
+        addedAt: Date.now(),
+      }),
+      maxDownloadLimit: normalized,
+    });
+    await metaStore.save();
+  };
+
+  const moveDownloadPosition = async (
+    gid: string,
+    pos: number,
+    how: 'POS_SET' | 'POS_CUR' | 'POS_END'
+  ): Promise<number> => {
+    if (typeof pos !== 'number' || !Number.isFinite(pos)) {
+      throw new Error('Invalid queue position: must be a finite number.');
+    }
+    const newPos = await aria2Client.changePosition(gid, Math.trunc(pos), how);
+    await get().fetchDownloads();
+    return newPos;
+  };
+
   return {
     pauseDownload,
     resumeDownload,
@@ -482,5 +543,7 @@ export function createDownloadControlActions(ctx: DownloadSliceContext) {
     redownload,
     refreshDownloadAddress,
     setSpeedLimit,
+    setDownloadSpeedLimit,
+    moveDownloadPosition,
   };
 }

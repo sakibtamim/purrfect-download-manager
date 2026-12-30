@@ -710,4 +710,20 @@ describe('Aria2Client', () => {
       { header: ['Referer: https://example.com/', 'Cookie: a=1'] },
     ]);
   });
+
+  it('calls aria2.changePosition with gid, pos, and how', async () => {
+    client.setSecret('sec-pos');
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => ({ id: 'pdm-pos', jsonrpc: '2.0', result: 2 }),
+    });
+    global.fetch = fetchMock;
+
+    const result = await client.changePosition('gid-q', -1, 'POS_CUR');
+
+    expect(result).toBe(2);
+    const body = JSON.parse(fetchMock.mock.calls[0][1].body);
+    expect(body.method).toBe('aria2.changePosition');
+    expect(body.params).toEqual(['token:sec-pos', 'gid-q', -1, 'POS_CUR']);
+  });
 });

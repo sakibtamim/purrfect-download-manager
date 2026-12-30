@@ -779,3 +779,108 @@ describe('refreshDownloadAddress', () => {
     expect(selectedDuringFetch).toBe('sel-new-2');
   });
 });
+
+describe('setDownloadSpeedLimit and moveDownloadPosition', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    _resetMetaStoreForTesting();
+    stubDefaultAria2();
+  });
+
+  it('normalizes and persists maxDownloadLimit when setDownloadSpeedLimit succeeds', async () => {
+    const dl = makeTask({ gid: 'lim-1', status: 'active' });
+    const changeOptionSpy = vi.spyOn(aria2Client, 'changeOption').mockResolvedValue('OK');
+    const useTestStore = createDownloadTestStore({ active: [dl] });
+
+    await useTestStore.getState().setDownloadSpeedLimit('lim-1', ' 0524288 ');
+
+    expect(changeOptionSpy).toHaveBeenCalledWith('lim-1', { 'max-download-limit': '524288' });
+    expect(useTestStore.getState().downloadMetadata['lim-1']?.maxDownloadLimit).toBe('524288');
+
+    const { getMetaStore } = await import('./download/runtimeState');
+    const metaStore = await getMetaStore();
+    const persisted = await metaStore.get<{ maxDownloadLimit?: string }>('lim-1');
+    expect(persisted?.maxDownloadLimit).toBe('524288');
+  });
+
+  it('rejects invalid speed limit strings and propagates RPC errors', async () => {
+    const dl = makeTask({ gid: 'lim-2', status: 'active' });
+    const changeOptionSpy = vi.spyOn(aria2Client, 'changeOption').mockRejectedValue(new Error('RPC fail'));
+    const useTestStore = createDownloadTestStore({ active: [dl] });
+
+    await expect(useTestStore.getState().setDownloadSpeedLimit('lim-2', '-100')).rejects.toThrow(
+      /non-negative integer/i
+    );
+    await expect(useTestStore.getState().setDownloadSpeedLimit('lim-2', '12.5')).rejects.toThrow(
+      /non-negative integer/i
+    );
+    await expect(useTestStore.getState().setDownloadSpeedLimit('lim-2', 'abc')).rejects.toThrow(
+      /non-negative integer/i
+    );
+    await expect(
+      useTestStore.getState().setDownloadSpeedLimit('lim-2', '999999999999999999999')
+    ).rejects.toThrow(/non-negative integer/i);
+    expect(changeOptionSpy).not.toHaveBeenCalled();
+
+    await expect(useTestStore.getState().setDownloadSpeedLimit('lim-2', '0')).rejects.toThrow('RPC fail');
+    expect(changeOptionSpy).toHaveBeenCalledWith('lim-2', { 'max-download-limit': '0' });
+    expect(useTestStore.getState().downloadMetadata['lim-2']?.maxDownloadLimit).toBeUndefined();
+  });
+
+  it('preserves maxDownloadLimit when refreshDownloadAddress migrates a stopped download', async () => {
+    const dl = makeTask({ gid: 'lim-old', status: 'error' });
+    await seedMeta({
+      'lim-old': {
+        totalLength: '100',
+        completedLength: '50',
+        maxDownloadLimit: '262144',
+      },
+    });
+    const addUriSpy = vi.spyOn(aria2Client, 'addUri').mockResolvedValue('lim-new');
+    vi.spyOn(aria2Client, 'removeDownloadResult').mockResolvedValue('OK');
+
+    const useTestStore = createDownloadTestStore({
+      failed: [dl],
+      downloadMetadata: {
+        'lim-old': {
+          downloadUrl: 'https://cdn.example.com/old.bin',
+          maxDownloadLimit: '262144',
+        },
+      },
+    });
+
+    const newGid = await useTestStore
+      .getState()
+      .refreshDownloadAddress('lim-old', 'https://cdn.example.com/new.bin');
+
+    expect(newGid).toBe('lim-new');
+    expect(addUriSpy).toHaveBeenCalledWith(
+      ['https://cdn.example.com/new.bin'],
+      expect.objectContaining({
+        'max-download-limit': '262144',
+      })
+    );
+    expect(useTestStore.getState().downloadMetadata['lim-new']?.maxDownloadLimit).toBe('262144');
+
+    const { getMetaStore } = await import('./download/runtimeState');
+    const metaStore = await getMetaStore();
+    const persisted = await metaStore.get<{ maxDownloadLimit?: string }>('lim-new');
+    expect(persisted?.maxDownloadLimit).toBe('262144');
+  });
+
+  it('truncates position, calls changePosition, and refreshes downloads in moveDownloadPosition', async () => {
+    const changePosSpy = vi.spyOn(aria2Client, 'changePosition').mockResolvedValue(1);
+    const useTestStore = createDownloadTestStore({ active: [] });
+    const fetchSpy = vi.spyOn(useTestStore.getState(), 'fetchDownloads').mockResolvedValue(undefined);
+
+    await expect(useTestStore.getState().moveDownloadPosition('q-1', Number.NaN, 'POS_SET')).rejects.toThrow(
+      /finite number/i
+    );
+    expect(changePosSpy).not.toHaveBeenCalled();
+
+    const pos = await useTestStore.getState().moveDownloadPosition('q-1', -1.9, 'POS_CUR');
+    expect(pos).toBe(1);
+    expect(changePosSpy).toHaveBeenCalledWith('q-1', -1, 'POS_CUR');
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+  });
+});

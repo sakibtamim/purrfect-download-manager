@@ -35,6 +35,7 @@ export interface CachedMeta {
   dir?: string;
   status?: string;
   fileMissing?: boolean;
+  maxDownloadLimit?: string;
   completionOptions?: CompletionOptions;
   completionActionsRan?: boolean;
   companionGid?: string;

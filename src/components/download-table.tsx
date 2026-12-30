@@ -9,7 +9,8 @@ import { RefreshAddressDialog } from "@/components/refresh-address-dialog";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Progress } from "@/components/ui/progress";
-import { Play, Pause, X, FolderOpen, RefreshCw, Trash2, AlertCircle } from "lucide-react";
+import { Play, Pause, X, FolderOpen, RefreshCw, Trash2, AlertCircle, ArrowUp, ArrowDown, Gauge } from "lucide-react";
+import { parseAria2LimitToKbps } from "@/components/progress/progressHelpers";
 import { formatSpeed, cn } from "@/lib/utils";
 import { openProgressWindow } from "@/lib/platform";
 import {
@@ -40,6 +41,8 @@ export function DownloadTable({ downloads }: DownloadTableProps) {
   const cancelDownload = useAppStore((state) => state.cancelDownload);
   const deleteDownload = useAppStore((state) => state.deleteDownload);
   const redownload = useAppStore((state) => state.redownload);
+  const moveDownloadPosition = useAppStore((state) => state.moveDownloadPosition);
+  const downloadMetadata = useAppStore((state) => state.downloadMetadata);
 
   const [deleteTargetGid, setDeleteTargetGid] = useState<string | null>(null);
   const [refreshTargetGid, setRefreshTargetGid] = useState<string | null>(null);
@@ -130,12 +133,12 @@ export function DownloadTable({ downloads }: DownloadTableProps) {
         <thead className="bg-muted/40 text-muted-foreground border-b border-border font-medium select-none">
           <tr>
             <th className="py-2 px-3 w-auto min-w-0">File Name</th>
-            <th className="py-2 px-2.5 w-[80px]">Size</th>
-            <th className="py-2 px-2.5 w-[100px] sm:w-[110px]">Progress</th>
-            <th className="py-2 px-2.5 w-[96px] sm:w-[104px]">Speed</th>
-            <th className="py-2 px-2.5 w-[64px] sm:w-[72px] hidden sm:table-cell">ETA</th>
-            <th className="py-2 px-2.5 w-[100px] sm:w-[112px]">Status</th>
-            <th className="py-2 pl-2 pr-3 w-[88px] sm:w-[96px] text-right">Actions</th>
+            <th className="py-2 px-2 w-[74px]">Size</th>
+            <th className="py-2 px-2 w-[90px] sm:w-[98px]">Progress</th>
+            <th className="py-2 px-2 w-[88px] sm:w-[96px]">Speed</th>
+            <th className="py-2 px-2 w-[56px] sm:w-[64px] hidden sm:table-cell">ETA</th>
+            <th className="py-2 px-2 w-[90px] sm:w-[96px]">Status</th>
+            <th className="py-2 pl-1 pr-2 w-[112px] sm:w-[120px] text-right">Actions</th>
           </tr>
         </thead>
         <tbody className="divide-y divide-border/60">
@@ -149,6 +152,8 @@ export function DownloadTable({ downloads }: DownloadTableProps) {
               ? (download.muxProgress ?? 0)
               : (totalLength > 0 ? (completedLength / totalLength) * 100 : 0);
             const speed = parseInt(download.downloadSpeed, 10) || 0;
+            const limitKbps = parseAria2LimitToKbps(downloadMetadata[download.gid]?.maxDownloadLimit);
+            const canReorder = download.status === "waiting" || download.status === "paused";
             const isSelected = selectedDownloadId === download.gid;
             const etaStr =
               download.status === "active"
@@ -192,7 +197,7 @@ export function DownloadTable({ downloads }: DownloadTableProps) {
                 </td>
 
                 {/* Size */}
-                <td className="py-1.5 px-2.5 w-[80px] text-muted-foreground whitespace-nowrap">
+                <td className="py-1.5 px-2 w-[74px] text-muted-foreground whitespace-nowrap">
                   {formatBytes(completedLength, 1)}
                   {totalLength > 0 && (
                     <span className="text-muted-foreground/60 text-[11px] block">
@@ -202,7 +207,7 @@ export function DownloadTable({ downloads }: DownloadTableProps) {
                 </td>
 
                 {/* Progress */}
-                <td className="py-1.5 px-2.5 w-[100px] sm:w-[110px]">
+                <td className="py-1.5 px-2 w-[90px] sm:w-[98px]">
                   <div className="space-y-1">
                     <div className="flex justify-between text-[11px] text-muted-foreground font-mono">
                       <span>{progress.toFixed(0)}%</span>
@@ -213,23 +218,34 @@ export function DownloadTable({ downloads }: DownloadTableProps) {
                 </td>
 
                 {/* Speed */}
-                <td className="py-1.5 px-2.5 w-[96px] sm:w-[104px] whitespace-nowrap text-muted-foreground font-mono">
-                  {download.status === "active" && speed > 0 ? (
-                    <span className="text-emerald-600 dark:text-emerald-400 font-medium">
-                      {formatSpeed(speed, speedUnit)}
-                    </span>
-                  ) : (
-                    "--"
-                  )}
+                <td className="py-1.5 px-2 w-[88px] sm:w-[96px] whitespace-nowrap text-muted-foreground font-mono">
+                  <div className="flex flex-col leading-tight">
+                    {download.status === "active" && speed > 0 ? (
+                      <span className="text-emerald-600 dark:text-emerald-400 font-medium">
+                        {formatSpeed(speed, speedUnit)}
+                      </span>
+                    ) : (
+                      <span>--</span>
+                    )}
+                    {limitKbps !== null && (
+                      <span
+                        className="inline-flex items-center gap-0.5 text-[9px] text-amber-600 dark:text-amber-400 font-mono"
+                        title={`Speed limit: ${Math.round(limitKbps)} KB/s`}
+                      >
+                        <Gauge className="h-2.5 w-2.5 shrink-0" />
+                        {Math.round(limitKbps)}K/s
+                      </span>
+                    )}
+                  </div>
                 </td>
 
                 {/* ETA */}
-                <td className="py-1.5 px-2.5 w-[64px] sm:w-[72px] whitespace-nowrap text-muted-foreground font-mono text-[11px] hidden sm:table-cell">
+                <td className="py-1.5 px-2 w-[56px] sm:w-[64px] whitespace-nowrap text-muted-foreground font-mono text-[11px] hidden sm:table-cell">
                   {etaStr}
                 </td>
 
                 {/* Status */}
-                <td className="py-1.5 px-2.5 w-[100px] sm:w-[112px] whitespace-nowrap">
+                <td className="py-1.5 px-2 w-[90px] sm:w-[96px] whitespace-nowrap">
                   <Badge
                     variant={download.fileMissing ? "outline" : getStatusBadgeVariant(download.status)}
                     className={cn(
@@ -249,8 +265,44 @@ export function DownloadTable({ downloads }: DownloadTableProps) {
                 </td>
 
                 {/* Actions */}
-                <td className="py-1.5 pl-2 pr-3 w-[88px] sm:w-[96px] whitespace-nowrap text-right" onClick={(e) => e.stopPropagation()}>
-                  <div className="flex items-center justify-end gap-1">
+                <td
+                  className="py-1.5 pl-1 pr-2 w-[112px] sm:w-[120px] whitespace-nowrap text-right"
+                  onClick={(e) => e.stopPropagation()}
+                  onDoubleClick={(e) => e.stopPropagation()}
+                >
+                  <div className="flex items-center justify-end gap-0.5">
+                      {canReorder && (
+                        <div className="flex flex-col -space-y-0.5 mr-0.5">
+                          <Button
+                            variant="ghost"
+                            size="icon-xs"
+                            className="h-3.5 w-4 p-0 text-muted-foreground hover:text-primary"
+                            title="Move Up"
+                            aria-label="Move download up in queue"
+                            onClick={() => {
+                              void moveDownloadPosition(download.gid, -1, "POS_CUR").catch((err) =>
+                                setActionError(err instanceof Error ? err.message : "Failed to reorder download.")
+                              );
+                            }}
+                          >
+                            <ArrowUp className="h-2.5 w-2.5" />
+                          </Button>
+                          <Button
+                            variant="ghost"
+                            size="icon-xs"
+                            className="h-3.5 w-4 p-0 text-muted-foreground hover:text-primary"
+                            title="Move Down"
+                            aria-label="Move download down in queue"
+                            onClick={() => {
+                              void moveDownloadPosition(download.gid, 1, "POS_CUR").catch((err) =>
+                                setActionError(err instanceof Error ? err.message : "Failed to reorder download.")
+                              );
+                            }}
+                          >
+                            <ArrowDown className="h-2.5 w-2.5" />
+                          </Button>
+                        </div>
+                      )}
                       {download.status === "active" && (
                         <Button
                           disabled={isMuxing}
@@ -400,6 +452,11 @@ export function DownloadTable({ downloads }: DownloadTableProps) {
         onViewDetails={(gid) => setSelectedDownload(gid)}
         onOpenProgressWindow={(gid) => void openProgressWindow(gid)}
         onCopyPath={(path) => void copyTextToClipboard(path)}
+        onMovePosition={(gid, pos, how) => {
+          void moveDownloadPosition(gid, pos, how).catch((err) =>
+            setActionError(err instanceof Error ? err.message : "Failed to reorder download.")
+          );
+        }}
         onDelete={(gid) => setDeleteTargetGid(gid)}
       />
     </div>

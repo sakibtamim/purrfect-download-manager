@@ -10,7 +10,8 @@ import { Card, CardContent } from "@/components/ui/card";
 import { Progress } from "@/components/ui/progress";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Play, Pause, X, FolderOpen, RefreshCw, Trash2, AlertCircle } from "lucide-react";
+import { Play, Pause, X, FolderOpen, RefreshCw, Trash2, AlertCircle, ArrowUp, ArrowDown, Gauge } from "lucide-react";
+import { parseAria2LimitToKbps } from "@/components/progress/progressHelpers";
 import { cn, formatSpeed } from "@/lib/utils";
 import { openProgressWindow } from "@/lib/platform";
 import {
@@ -37,6 +38,10 @@ export function DownloadCard({ download }: { download: Aria2Download }) {
   const cancelDownload = useAppStore((state) => state.cancelDownload);
   const deleteDownload = useAppStore((state) => state.deleteDownload);
   const redownload = useAppStore((state) => state.redownload);
+  const moveDownloadPosition = useAppStore((state) => state.moveDownloadPosition);
+  const maxDownloadLimit = useAppStore(
+    (state) => state.downloadMetadata[download.gid]?.maxDownloadLimit
+  );
 
   const [isDeleteDialogOpen, setIsDeleteDialogOpen] = useState(false);
   const [isRefreshAddressOpen, setIsRefreshAddressOpen] = useState(false);
@@ -73,6 +78,8 @@ export function DownloadCard({ download }: { download: Aria2Download }) {
   };
 
   const { totalLength, completedLength } = getDownloadByteMetrics(download);
+  const limitKbps = parseAria2LimitToKbps(maxDownloadLimit);
+  const canReorder = download.status === "waiting" || download.status === "paused";
   const progress = isMuxing
     ? (download.muxProgress ?? 0)
     : (totalLength > 0 ? (completedLength / totalLength) * 100 : 0);
@@ -161,6 +168,16 @@ export function DownloadCard({ download }: { download: Aria2Download }) {
                   <Badge variant="outline" className={`text-[10px] px-1.5 py-0 ${getStatusColor()} ${isPlayfulMode && download.status === "paused" ? "animate-breathe" : ""}`}>
                     {statusText}
                   </Badge>
+                  {limitKbps !== null && (
+                    <Badge
+                      variant="outline"
+                      className="text-[9px] px-1 py-0 gap-0.5 text-amber-600 dark:text-amber-400 border-amber-500/30 font-mono"
+                      title={`Speed limit: ${Math.round(limitKbps)} KB/s`}
+                    >
+                      <Gauge className="h-2.5 w-2.5 shrink-0" />
+                      {Math.round(limitKbps)}K/s
+                    </Badge>
+                  )}
                   <span className="text-[11px] text-muted-foreground">
                     {formatBytes(completedLength)} / {formatBytes(totalLength)}
                   </span>
@@ -176,7 +193,44 @@ export function DownloadCard({ download }: { download: Aria2Download }) {
               </div>
             </button>
 
-            <div className="flex items-center gap-0.5 shrink-0 opacity-100 sm:opacity-0 sm:group-hover:opacity-100 sm:group-focus-within:opacity-100 focus-within:opacity-100 transition-opacity duration-200">
+            <div
+              className="flex items-center gap-0.5 shrink-0 opacity-100 sm:opacity-0 sm:group-hover:opacity-100 sm:group-focus-within:opacity-100 focus-within:opacity-100 transition-opacity duration-200"
+              onDoubleClick={(e) => e.stopPropagation()}
+            >
+              {canReorder && (
+                <>
+                  <Button
+                    variant="ghost"
+                    size="icon-xs"
+                    className="h-7 w-7 text-muted-foreground hover:text-primary hover:bg-primary/10"
+                    title="Move Up"
+                    aria-label="Move download up in queue"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      void moveDownloadPosition(download.gid, -1, "POS_CUR").catch((err) =>
+                        setActionError(err instanceof Error ? err.message : "Failed to reorder download.")
+                      );
+                    }}
+                  >
+                    <ArrowUp className="h-3.5 w-3.5" />
+                  </Button>
+                  <Button
+                    variant="ghost"
+                    size="icon-xs"
+                    className="h-7 w-7 text-muted-foreground hover:text-primary hover:bg-primary/10"
+                    title="Move Down"
+                    aria-label="Move download down in queue"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      void moveDownloadPosition(download.gid, 1, "POS_CUR").catch((err) =>
+                        setActionError(err instanceof Error ? err.message : "Failed to reorder download.")
+                      );
+                    }}
+                  >
+                    <ArrowDown className="h-3.5 w-3.5" />
+                  </Button>
+                </>
+              )}
               {download.status === "active" && (
                 <Button disabled={isMuxing} variant="ghost" size="icon-xs" className="h-7 w-7 text-muted-foreground hover:text-amber-500 dark:hover:text-amber-400 hover:bg-amber-500/10" title="Pause" aria-label="Pause download" onClick={(e) => { e.stopPropagation(); if (isMuxing) return; pauseDownload(download.gid); }}>
                   <Pause className="h-3.5 w-3.5" />
@@ -309,6 +363,11 @@ export function DownloadCard({ download }: { download: Aria2Download }) {
         onViewDetails={(gid) => setSelectedDownload(gid)}
         onOpenProgressWindow={(gid) => void openProgressWindow(gid)}
         onCopyPath={(path) => void copyTextToClipboard(path)}
+        onMovePosition={(gid, pos, how) => {
+          void moveDownloadPosition(gid, pos, how).catch((err) =>
+            setActionError(err instanceof Error ? err.message : "Failed to reorder download.")
+          );
+        }}
         onDelete={() => setIsDeleteDialogOpen(true)}
       />
     </Card>
