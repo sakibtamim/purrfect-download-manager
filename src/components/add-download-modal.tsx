@@ -1,7 +1,7 @@
 "use client";
 
 import { useState, useEffect, useMemo } from "react";
-import { ChevronDown, AlertCircle, Film, ListVideo, Loader2, Upload, List } from "lucide-react";
+import { AlertCircle, Film, ListVideo, Loader2, Upload, List } from "lucide-react";
 import { useAppStore } from "@/store";
 import { isTauri } from "@/lib/platform";
 import { ytdlpClient } from "@/lib/ytdlpClient";
@@ -22,12 +22,9 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import {
-  type ChecksumAlgorithm,
-  type DetectedChecksum,
   isMediaPageUrl,
   isPlaylistLikeUrl,
   isSafeHttpUrl,
-  validateChecksum,
 } from "@/lib/utils";
 
 type AddDownloadMode = "single" | "multi";
@@ -43,8 +40,6 @@ export function AddDownloadModal() {
   const [mode, setMode] = useState<AddDownloadMode>("single");
   const [url, setUrl] = useState("");
   const [multiUrlText, setMultiUrlText] = useState("");
-  const [checksumDigest, setChecksumDigest] = useState("");
-  const [checksumAlgorithm, setChecksumAlgorithm] = useState<ChecksumAlgorithm>("sha256");
   const [formError, setFormError] = useState("");
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [isExtracting, setIsExtracting] = useState(false);
@@ -105,8 +100,6 @@ export function AddDownloadModal() {
     setMode("single");
     setUrl("");
     setMultiUrlText("");
-    setChecksumDigest("");
-    setChecksumAlgorithm("sha256");
     setFormError("");
   };
 
@@ -176,27 +169,10 @@ export function AddDownloadModal() {
       return;
     }
 
-    const trimmedDigest = checksumDigest.trim();
-    let checksum: DetectedChecksum | undefined;
-    if (trimmedDigest) {
-      const candidate: DetectedChecksum = {
-        algorithm: checksumAlgorithm,
-        digest: trimmedDigest,
-        source: "manual",
-      };
-      if (!validateChecksum(candidate)) {
-        setFormError(
-          `Invalid ${checksumAlgorithm.toUpperCase()} checksum. Check the length and hex format of your hash.`
-        );
-        return;
-      }
-      checksum = candidate;
-    }
-
     setIsSubmitting(true);
     setFormError("");
     try {
-      await addDownload(trimmedUrl, [], undefined, undefined, undefined, checksum);
+      await addDownload(trimmedUrl);
       resetForm();
       setOpen(false);
     } catch (error) {
@@ -320,72 +296,33 @@ export function AddDownloadModal() {
         <form onSubmit={(e) => void handleSubmit(e)}>
           <div className="grid gap-4 py-3">
             {mode === "single" ? (
-              <>
-                <div className="grid gap-1.5">
-                  <Label htmlFor="add-download-url" className="text-xs font-medium text-muted-foreground">
-                    Download URL
-                  </Label>
-                  <Input
-                    id="add-download-url"
-                    type="url"
-                    placeholder="https://example.com/file.zip"
-                    value={url}
-                    onChange={(e) => {
-                      setUrl(e.target.value);
-                      if (formError) setFormError("");
-                    }}
-                    onPaste={(e) => {
-                      const pasted = e.clipboardData.getData("text");
-                      if (pasted && /\r?\n/.test(pasted.trim())) {
-                        e.preventDefault();
-                        setMultiUrlText(pasted);
-                        setMode("multi");
-                        setFormError("");
-                      }
-                    }}
-                    className="bg-background border-border focus-visible:ring-primary"
-                    required
-                    autoFocus
-                  />
-                </div>
-                <div className="grid gap-1.5">
-                  <Label htmlFor="add-download-checksum" className="text-xs font-medium text-muted-foreground">
-                    Expected Checksum (Optional)
-                  </Label>
-                  <div className="flex gap-2">
-                    <div className="relative shrink-0">
-                      <select
-                        value={checksumAlgorithm}
-                        onChange={(e) => {
-                          setChecksumAlgorithm(e.target.value as ChecksumAlgorithm);
-                          if (formError) setFormError("");
-                        }}
-                        aria-label="Checksum algorithm"
-                        className="appearance-none bg-card border border-border text-foreground text-sm rounded-md pl-3 pr-8 py-2 focus:outline-none focus:ring-2 focus:ring-ring cursor-pointer"
-                      >
-                        <option value="md5" className="bg-card text-foreground">MD5</option>
-                        <option value="sha1" className="bg-card text-foreground">SHA-1</option>
-                        <option value="sha224" className="bg-card text-foreground">SHA-224</option>
-                        <option value="sha256" className="bg-card text-foreground">SHA-256</option>
-                        <option value="sha384" className="bg-card text-foreground">SHA-384</option>
-                        <option value="sha512" className="bg-card text-foreground">SHA-512</option>
-                      </select>
-                      <ChevronDown className="w-3.5 h-3.5 text-muted-foreground absolute right-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-                    </div>
-                    <Input
-                      id="add-download-checksum"
-                      type="text"
-                      placeholder="Expected hash digest"
-                      value={checksumDigest}
-                      onChange={(e) => {
-                        setChecksumDigest(e.target.value);
-                        if (formError) setFormError("");
-                      }}
-                      className="bg-background border-border focus-visible:ring-primary font-mono text-sm flex-1"
-                    />
-                  </div>
-                </div>
-              </>
+              <div className="grid gap-1.5">
+                <Label htmlFor="add-download-url" className="text-xs font-medium text-muted-foreground">
+                  Download URL
+                </Label>
+                <Input
+                  id="add-download-url"
+                  type="url"
+                  placeholder="https://example.com/file.zip"
+                  value={url}
+                  onChange={(e) => {
+                    setUrl(e.target.value);
+                    if (formError) setFormError("");
+                  }}
+                  onPaste={(e) => {
+                    const pasted = e.clipboardData.getData("text");
+                    if (pasted && /\r?\n/.test(pasted.trim())) {
+                      e.preventDefault();
+                      setMultiUrlText(pasted);
+                      setMode("multi");
+                      setFormError("");
+                    }
+                  }}
+                  className="bg-background border-border focus-visible:ring-primary"
+                  required
+                  autoFocus
+                />
+              </div>
             ) : (
               <div className="grid gap-2">
                 <div className="flex items-center justify-between gap-2">
