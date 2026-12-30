@@ -87,6 +87,7 @@ export default function SettingsPage() {
   const [browserTab, setBrowserTab] = useState<"firefox" | "chromium">("firefox");
   const [drives, setDrives] = useState<SystemDrive[]>([]);
   const tabRefs = useRef<Partial<Record<SettingsTabId, HTMLButtonElement | null>>>({});
+  const headerRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     const syncFromHash = () => {
@@ -114,6 +115,14 @@ export default function SettingsPage() {
     }
     if (focusTab) {
       tabRefs.current[id]?.focus();
+    }
+    const scrollContainer = headerRef.current?.closest("main");
+    if (scrollContainer && scrollContainer.scrollTop > 0) {
+      if (typeof scrollContainer.scrollTo === "function") {
+        scrollContainer.scrollTo({ top: 0, behavior: "smooth" });
+      } else {
+        scrollContainer.scrollTop = 0;
+      }
     }
   };
 
@@ -194,54 +203,59 @@ export default function SettingsPage() {
   ];
 
   return (
-    <div className="space-y-4 max-w-4xl pb-12">
+    <div className="space-y-4 -mt-4 md:-mt-5 pb-12">
       {/* Page Header */}
-      <div className="pb-3 border-b border-border/60 space-y-3">
-        <div>
-          <h1 className="text-lg font-semibold tracking-tight text-foreground">Settings</h1>
-          <p className="text-xs text-muted-foreground mt-0.5">
-            Configure your Purrfect Download Manager preferences and desktop integration.
-          </p>
-        </div>
-
-        {/* Sub-Settings Navigation */}
-        <div className="space-y-1.5">
-          <div
-            role="tablist"
-            aria-label="Settings categories"
-            className="flex flex-wrap items-center gap-0.5 bg-muted/60 p-0.5 rounded-lg border border-border w-fit max-w-full"
-          >
-            {SETTINGS_TABS.map((tab) => {
-              const Icon = TAB_ICONS[tab.id];
-              const isActive = activeTab === tab.id;
-              return (
-                <button
-                  key={tab.id}
-                  ref={(el) => {
-                    tabRefs.current[tab.id] = el;
-                  }}
-                  type="button"
-                  role="tab"
-                  id={`settings-tab-${tab.id}`}
-                  aria-selected={isActive}
-                  aria-controls={`settings-panel-${tab.id}`}
-                  tabIndex={isActive ? 0 : -1}
-                  onClick={() => selectTab(tab.id)}
-                  onKeyDown={handleTabKeyDown}
-                  className={cn(
-                    "flex items-center gap-1.5 px-2.5 py-1.5 rounded-md text-xs font-medium whitespace-nowrap transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
-                    isActive
-                      ? "bg-background text-foreground shadow-xs font-semibold"
-                      : "text-muted-foreground hover:text-foreground"
-                  )}
-                >
-                  <Icon className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-                  {tab.label}
-                </button>
-              );
-            })}
+      <div
+        ref={headerRef}
+        className="sticky top-0 -mx-4 md:-mx-5 px-4 md:px-5 pt-4 md:pt-5 pb-3 z-20 bg-background/95 backdrop-blur-md border-b border-border/60"
+      >
+        <div className="max-w-4xl space-y-3">
+          <div>
+            <h1 className="text-lg font-semibold tracking-tight text-foreground">Settings</h1>
+            <p className="text-xs text-muted-foreground mt-0.5">
+              Configure your Purrfect Download Manager preferences and desktop integration.
+            </p>
           </div>
-          <p className="text-[11px] text-muted-foreground">{activeTabMeta.description}</p>
+
+          {/* Sub-Settings Navigation */}
+          <div className="space-y-1.5">
+            <div
+              role="tablist"
+              aria-label="Settings categories"
+              className="flex flex-wrap items-center gap-0.5 bg-muted/60 p-0.5 rounded-lg border border-border w-fit max-w-full"
+            >
+              {SETTINGS_TABS.map((tab) => {
+                const Icon = TAB_ICONS[tab.id];
+                const isActive = activeTab === tab.id;
+                return (
+                  <button
+                    key={tab.id}
+                    ref={(el) => {
+                      tabRefs.current[tab.id] = el;
+                    }}
+                    type="button"
+                    role="tab"
+                    id={`settings-tab-${tab.id}`}
+                    aria-selected={isActive}
+                    aria-controls={`settings-panel-${tab.id}`}
+                    tabIndex={isActive ? 0 : -1}
+                    onClick={() => selectTab(tab.id)}
+                    onKeyDown={handleTabKeyDown}
+                    className={cn(
+                      "flex items-center gap-1.5 px-2.5 py-1.5 rounded-md text-xs font-medium whitespace-nowrap transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                      isActive
+                        ? "bg-background text-foreground shadow-xs font-semibold"
+                        : "text-muted-foreground hover:text-foreground"
+                    )}
+                  >
+                    <Icon className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                    {tab.label}
+                  </button>
+                );
+              })}
+            </div>
+            <p className="text-[11px] text-muted-foreground">{activeTabMeta.description}</p>
+          </div>
         </div>
       </div>
 
@@ -249,7 +263,7 @@ export default function SettingsPage() {
         role="tabpanel"
         id={`settings-panel-${activeTab}`}
         aria-labelledby={`settings-tab-${activeTab}`}
-        className="grid gap-3.5"
+        className="grid gap-3.5 max-w-4xl"
       >
         {activeTab === "general" && (
           <>
