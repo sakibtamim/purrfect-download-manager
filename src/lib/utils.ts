@@ -400,12 +400,28 @@ export function isMediaPageUrl(rawUrl: string): boolean {
   }
 }
 
+const MANIFEST_EXT_RE = /\.(?:m3u8|mpd)$/i;
+
+/**
+ * Returns true when rawUrl is an HTTP(S) URL whose pathname ends with an HLS (.m3u8)
+ * or DASH (.mpd) streaming manifest extension (case-insensitive, query/hash safe).
+ */
+export function isManifestUrl(rawUrl: string): boolean {
+  if (!isSafeHttpUrl(rawUrl)) return false;
+  try {
+    const parsed = new URL(rawUrl.trim());
+    return MANIFEST_EXT_RE.test(parsed.pathname);
+  } catch {
+    return false;
+  }
+}
+
 const DIRECT_MEDIA_EXT_RE =
-  /\.(?:mp4|mkv|webm|mov|avi|flv|wmv|m4v|mp3|m4a|aac|ogg|opus|flac|wav|m3u8|mpd|ts|m4s)$/i;
+  /\.(?:mp4|mkv|webm|mov|avi|flv|wmv|m4v|mp3|m4a|aac|ogg|opus|flac|wav|ts|m4s)$/i;
 
 /**
  * Returns true when rawUrl is an HTTP(S) URL whose pathname ends with a direct
- * downloadable video, audio, or streaming manifest extension.
+ * downloadable video or audio extension (excluding HLS/DASH manifests).
  */
 export function isDirectMediaUrl(rawUrl: string): boolean {
   if (!isSafeHttpUrl(rawUrl)) return false;

@@ -2,7 +2,9 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { getLanguageLabel, normalizeLanguageBase, toIso639_2 } from './audioLanguages';
 import { isTauri, redactUrlForLog } from './platform';
-import { decodeFilename, isPublicHttpUrl, isSafeHttpUrl, sanitizeHeaderRecord } from './utils';
+import { decodeFilename, isManifestUrl, isPublicHttpUrl, isSafeHttpUrl, sanitizeHeaderRecord } from './utils';
+
+export type StreamProtocol = 'http' | 'hls' | 'dash';
 
 export interface YtDlpAudioTrack {
   format_id: string;
@@ -32,6 +34,7 @@ export interface YtDlpFormat {
   width?: number;
   height?: number;
   httpHeaders?: Record<string, string>;
+  streamProtocol?: StreamProtocol;
 }
 
 export interface YtDlpVideoInfo {
@@ -66,9 +69,37 @@ export interface RawFormat {
 }
 
 export const isDirectHttp = (f: RawFormat): boolean => {
-  const proto = f.protocol || '';
+  const proto = (f.protocol || '').toLowerCase();
   const u = f.url || '';
-  return Boolean(u) && isSafeHttpUrl(u) && !proto.includes('m3u8') && !u.includes('.m3u8') && !u.includes('/hls_playlist/');
+  return (
+    Boolean(u) &&
+    isSafeHttpUrl(u) &&
+    !proto.includes('m3u8') &&
+    !proto.includes('dash') &&
+    !proto.includes('mpd') &&
+    !u.includes('.m3u8') &&
+    !u.includes('/hls_playlist/') &&
+    !isManifestUrl(u)
+  );
+};
+
+export const getStreamProtocol = (f: RawFormat): StreamProtocol | null => {
+  const u = f.url || '';
+  if (!u || !isSafeHttpUrl(u)) return null;
+  const proto = (f.protocol || '').toLowerCase();
+  let pathname = '';
+  try {
+    pathname = new URL(u.trim()).pathname.toLowerCase();
+  } catch {
+    return null;
+  }
+  if (proto.includes('m3u8') || pathname.includes('/hls_playlist/') || pathname.endsWith('.m3u8')) {
+    return 'hls';
+  }
+  if (proto.includes('dash') || proto.includes('mpd') || pathname.endsWith('.mpd')) {
+    return 'dash';
+  }
+  return 'http';
 };
 
 const isDubbedAudioFormat = (f: RawFormat): boolean => {
@@ -262,18 +293,82 @@ function createSidecarTaskId(prefix: string): string {
   return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
+export interface ParsedYtdlpProgress {
+  downloadedBytes?: number;
+  totalBytes?: number;
+  speedBytesPerSec?: number;
+  percent?: number;
+}
+
+const PDM_PROGRESS_PREFIX = 'PDM_PROGRESS:';
+
+function parseOptionalNonNegNumber(raw: string | undefined): number | undefined {
+  if (!raw) return undefined;
+  const cleaned = raw.trim().replace(/%$/, '').trim();
+  if (!cleaned || cleaned === 'NA' || cleaned === 'None' || cleaned === 'N/A' || cleaned === 'unknown') {
+    return undefined;
+  }
+  const num = Number(cleaned);
+  if (!Number.isFinite(num) || num < 0) return undefined;
+  return num;
+}
+
+/**
+ * Parses structured yt-dlp `--progress-template` output:
+ * `PDM_PROGRESS:<downloaded>|<total>|<total_estimate>|<speed>|<percent_str>`
+ */
+export function parseYtdlpProgressLine(line: string): ParsedYtdlpProgress | null {
+  if (typeof line !== 'string') return null;
+  const idx = line.indexOf(PDM_PROGRESS_PREFIX);
+  if (idx === -1) return null;
+  const payload = line.slice(idx + PDM_PROGRESS_PREFIX.length).trim();
+  const parts = payload.split('|');
+  if (parts.length < 5) return null;
+
+  const downloadedBytes = parseOptionalNonNegNumber(parts[0]);
+  const totalExact = parseOptionalNonNegNumber(parts[1]);
+  const totalEstimate = parseOptionalNonNegNumber(parts[2]);
+  const totalBytes = totalExact && totalExact > 0 ? totalExact : totalEstimate;
+  const speedBytesPerSec = parseOptionalNonNegNumber(parts[3]);
+  const percent = parseOptionalNonNegNumber(parts[4]);
+
+  if (
+    downloadedBytes === undefined &&
+    totalBytes === undefined &&
+    speedBytesPerSec === undefined &&
+    percent === undefined
+  ) {
+    return null;
+  }
+
+  return {
+    ...(downloadedBytes !== undefined ? { downloadedBytes: Math.round(downloadedBytes) } : {}),
+    ...(totalBytes !== undefined ? { totalBytes: Math.round(totalBytes) } : {}),
+    ...(speedBytesPerSec !== undefined ? { speedBytesPerSec: Math.round(speedBytesPerSec) } : {}),
+    ...(percent !== undefined ? { percent: Math.min(100, Math.max(0, percent)) } : {}),
+  };
+}
+
 export interface DownloadMediaStreamProgress {
   taskId?: string;
   line?: string;
   progress?: number;
+  downloadedBytes?: number;
+  totalBytes?: number;
+  speedBytesPerSec?: number;
 }
 
 export interface DownloadMediaStreamOptions {
+  taskId?: string;
   url: string;
   outputDir?: string;
   filename?: string;
   formatId?: string;
   rangeProxyTarget?: string;
+  headers?: string[] | Record<string, string>;
+  cookies?: string;
+  userAgent?: string;
+  referrer?: string;
   onProgress?: (payload: DownloadMediaStreamProgress) => void;
 }
 
@@ -293,8 +388,14 @@ function normalizeRangeProxyTarget(rawTarget?: string): string | undefined {
   return trimmed;
 }
 
-export async function downloadMediaStream(options: DownloadMediaStreamOptions): Promise<{ code: number; stdout: string; stderr: string }> {
-  const { url, outputDir, filename, formatId, rangeProxyTarget, onProgress } = options;
+export async function cancelSidecarTask(taskId: string): Promise<boolean> {
+  if (!taskId || typeof taskId !== 'string') return false;
+  assertTauriRuntime();
+  return invoke<boolean>('cancel_sidecar_task', { taskId: taskId.trim() });
+}
+
+export async function downloadMediaStream(options: DownloadMediaStreamOptions): Promise<{ code: number; stdout: string; stderr: string; path?: string }> {
+  const { url, outputDir, filename, formatId, rangeProxyTarget, headers, cookies, userAgent, referrer, onProgress } = options;
   const hasRangeProxyTarget = typeof rangeProxyTarget === 'string' && rangeProxyTarget.trim().length > 0;
   const urlValid = hasRangeProxyTarget ? isSafeHttpUrl(url) : isPublicHttpUrl(url);
   if (!urlValid) {
@@ -308,22 +409,37 @@ export async function downloadMediaStream(options: DownloadMediaStreamOptions): 
 
   const safeFilename = filename && filename.trim() ? decodeFilename(filename) : undefined;
   const normalizedProxyToken = normalizeRangeProxyTarget(rangeProxyTarget);
-  const taskId = createSidecarTaskId('ytdlp');
+  const taskId = options.taskId && options.taskId.trim() ? options.taskId.trim() : createSidecarTaskId('ytdlp');
+  const authFields = buildExtractInvokePayload(url, { headers, cookies, userAgent, referrer });
 
   let unlisten: (() => void) | undefined;
   try {
     unlisten = await listen<DownloadMediaStreamProgress>('ytdlp-download-progress', (event) => {
       if (event.payload?.taskId !== taskId) return;
-      onProgress?.(event.payload);
+      const parsed = event.payload.line ? parseYtdlpProgressLine(event.payload.line) : null;
+      if (parsed) {
+        onProgress?.({
+          ...event.payload,
+          ...(parsed.percent !== undefined ? { progress: parsed.percent } : {}),
+          ...(parsed.downloadedBytes !== undefined ? { downloadedBytes: parsed.downloadedBytes } : {}),
+          ...(parsed.totalBytes !== undefined ? { totalBytes: parsed.totalBytes } : {}),
+          ...(parsed.speedBytesPerSec !== undefined ? { speedBytesPerSec: parsed.speedBytesPerSec } : {}),
+        });
+      } else {
+        onProgress?.(event.payload);
+      }
     });
 
-    const output = await invoke<{ code: number; stdout: string; stderr: string }>('ytdlp_download_media_stream', {
+    const output = await invoke<{ code: number; stdout: string; stderr: string; path?: string }>('ytdlp_download_media_stream', {
       taskId,
       streamUrl: url.trim(),
       outputDir,
       filename: safeFilename,
       formatId,
       rangeProxyTarget: normalizedProxyToken,
+      ...(authFields.cookies ? { cookies: authFields.cookies } : {}),
+      ...(authFields.userAgent ? { userAgent: authFields.userAgent } : {}),
+      ...(authFields.referrer ? { referrer: authFields.referrer } : {}),
     });
 
     if (output.code !== 0) {
@@ -334,6 +450,7 @@ export async function downloadMediaStream(options: DownloadMediaStreamOptions): 
       code: output.code ?? 0,
       stdout: output.stdout ?? '',
       stderr: output.stderr ?? '',
+      ...(output.path ? { path: output.path } : {}),
     };
   } catch (error) {
     console.error("[yt-dlp] downloadMediaStream failed:", error);
@@ -429,12 +546,25 @@ export const ytdlpClient = {
         const primaryAudioTrack = groupedAudioTracks[0];
         const totalAudioFileSize = groupedAudioTracks.reduce((sum, t) => sum + (t.fileSize || 0), 0);
 
-        const formatCandidates: Array<{ format: YtDlpFormat; tbr: number }> = data.formats
-          .filter((f: RawFormat) => f.vcodec !== 'none' && f.url && isDirectHttp(f))
-          .map((f: RawFormat) => {
+        const directHttpRaw = (data.formats as RawFormat[]).filter(
+          (f: RawFormat) => f.vcodec !== 'none' && f.url && isDirectHttp(f)
+        );
+        const manifestRaw =
+          directHttpRaw.length === 0
+            ? (data.formats as RawFormat[]).filter((f: RawFormat) => {
+                if (f.vcodec === 'none' || !f.url) return false;
+                const proto = getStreamProtocol(f);
+                return proto === 'hls' || proto === 'dash';
+              })
+            : [];
+        const selectedRawFormats = directHttpRaw.length > 0 ? directHttpRaw : manifestRaw;
+
+        const formatCandidates: Array<{ format: YtDlpFormat; tbr: number }> = selectedRawFormats.map(
+          (f: RawFormat) => {
             const hasAudio = f.acodec !== 'none';
+            const streamProtocol = getStreamProtocol(f) || 'http';
             // We force mp4 container for muxed results
-            const finalExt = !hasAudio ? 'mp4' : (f.ext || 'mp4');
+            const finalExt = !hasAudio || streamProtocol !== 'http' ? 'mp4' : (f.ext || 'mp4');
             const rawHttpHeaders = f.http_headers || data.http_headers;
             const sanitizedHeaders =
               rawHttpHeaders && typeof rawHttpHeaders === 'object'
@@ -445,7 +575,8 @@ export const ytdlpClient = {
                 ? sanitizedHeaders
                 : undefined;
             const videoFileSize = getRawFormatSize(f, durationSec);
-            const combinedFileSize = videoFileSize + (!hasAudio ? totalAudioFileSize : 0);
+            const combinedFileSize =
+              videoFileSize + (!hasAudio && streamProtocol === 'http' ? totalAudioFileSize : 0);
 
             const format: YtDlpFormat = {
               format_id: f.format_id || 'unknown',
@@ -456,12 +587,19 @@ export const ytdlpClient = {
               fileSize: combinedFileSize,
               ...(!hasAudio ? { videoFileSize } : {}),
               url: f.url!,
-              audioUrl: !hasAudio && primaryAudioTrack ? primaryAudioTrack.url : undefined,
-              ...(!hasAudio && groupedAudioTracks.length > 0 ? { audioTracks: groupedAudioTracks } : {}),
+              streamProtocol,
+              audioUrl:
+                !hasAudio && streamProtocol === 'http' && primaryAudioTrack
+                  ? primaryAudioTrack.url
+                  : undefined,
+              ...(!hasAudio && streamProtocol === 'http' && groupedAudioTracks.length > 0
+                ? { audioTracks: groupedAudioTracks }
+                : {}),
               ...(httpHeaders ? { httpHeaders } : {}),
             };
             return { format, tbr: getRawFormatBitrate(f) };
-          });
+          }
+        );
 
         // Deduplicate formats with the same resolution (keep highest fileSize, then highest tbr)
         const uniqueFormats = new Map<string, { format: YtDlpFormat; tbr: number }>();
@@ -516,6 +654,11 @@ export const ytdlpClient = {
         fileSize = availableFormats[0].fileSize || fileSize;
         ext = availableFormats[0].ext || ext;
       }
+      // Last-resort fallback: accept top-level manifest URL if yt-dlp returned no formats array
+      if (!directUrl && data.url && getStreamProtocol({ url: data.url, protocol: data.protocol })) {
+        directUrl = data.url;
+        ext = data.ext || 'mp4';
+      }
 
       if (!fileSize && availableFormats.length > 0) {
         fileSize = availableFormats.find((f) => f.url === directUrl)?.fileSize || availableFormats[0].fileSize || 0;
@@ -544,5 +687,6 @@ export const ytdlpClient = {
       throw error;
     }
   },
-  downloadMediaStream
+  downloadMediaStream,
+  cancelSidecarTask
 };

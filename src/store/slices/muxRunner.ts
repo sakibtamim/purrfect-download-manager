@@ -22,6 +22,11 @@ export interface MuxTaskDescriptor {
 import type { CompletionOptions } from '../types';
 
 export interface CachedMeta {
+  engine?: 'aria2' | 'ytdlp';
+  formatId?: string;
+  outputDir?: string;
+  filename?: string;
+  downloadSpeed?: string;
   totalLength: string;
   completedLength: string;
   addedAt?: number;

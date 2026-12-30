@@ -12,6 +12,7 @@ import {
   isPublicHttpUrl,
   isYouTubePageUrl,
   isDirectMediaUrl,
+  isManifestUrl,
   sanitizeHeaderLines,
   sanitizeHeaderRecord,
   DetectedChecksum,
@@ -315,11 +316,23 @@ describe('isYouTubePageUrl', () => {
   });
 });
 
+describe('isManifestUrl', () => {
+  it('matches .m3u8 and .mpd manifest URLs case-insensitively and rejects non-HTTP(S)', () => {
+    expect(isManifestUrl('https://cdn.example.com/live/master.m3u8?token=abc')).toBe(true);
+    expect(isManifestUrl('https://cdn.example.com/stream/manifest.MPD#t=10')).toBe(true);
+    expect(isManifestUrl('http://cdn.example.com/playlist.m3u8')).toBe(true);
+    expect(isManifestUrl('https://cdn.example.com/video.mp4')).toBe(false);
+    expect(isManifestUrl('https://cdn.example.com/watch?next=master.m3u8')).toBe(false);
+    expect(isManifestUrl('file:///tmp/master.m3u8')).toBe(false);
+    expect(isManifestUrl('javascript:alert(1)/master.m3u8')).toBe(false);
+  });
+});
+
 describe('isDirectMediaUrl', () => {
-  it('matches direct video, audio, and manifest URLs and rejects webpages or unsafe schemes', () => {
+  it('matches direct video and audio URLs, excludes manifests, and rejects webpages or unsafe schemes', () => {
     expect(isDirectMediaUrl('https://index2.circleftp.net/FILE/movie.mp4')).toBe(true);
-    expect(isDirectMediaUrl('https://cdn.example.com/live/master.m3u8?token=abc')).toBe(true);
-    expect(isDirectMediaUrl('https://cdn.example.com/stream/manifest.mpd')).toBe(true);
+    expect(isDirectMediaUrl('https://cdn.example.com/live/master.m3u8?token=abc')).toBe(false);
+    expect(isDirectMediaUrl('https://cdn.example.com/stream/manifest.mpd')).toBe(false);
     expect(isDirectMediaUrl('https://cdn.example.com/audio/track.OPUS')).toBe(true);
     expect(isDirectMediaUrl('https://cdn.example.com/seg/chunk-001.m4s')).toBe(true);
     expect(isDirectMediaUrl('https://bsky.app/profile/user/post/123')).toBe(false);

@@ -1,4 +1,5 @@
 import { aria2Client, type Aria2Download } from '@/lib/aria2Client';
+import { ytdlpClient } from '@/lib/ytdlpClient';
 import {
   decodeFilename,
   isSafeHttpUrl,
@@ -20,11 +21,16 @@ import {
   stripSensitiveHeaders,
 } from '../downloadMetaCache';
 import {
+  activeYtdlpDownloads,
+  extractYtdlpTaskId,
   getMetaStore,
+  invalidateYtdlpRunToken,
   isBenignAria2TransitionError,
   isCompanionAudioAlreadyFinished,
+  isYtdlpGid,
   type DownloadSliceContext,
 } from './runtimeState';
+import { startYtdlpSidecarDownload } from './ytdlpLifecycle';
 
 function getOriginalNonProxyUrl(
   dl: Aria2Download,
@@ -80,6 +86,32 @@ export function createDownloadControlActions(ctx: DownloadSliceContext) {
   const { set, get, bumpMutationGeneration } = ctx;
 
   const pauseDownload = async (gid: string): Promise<void> => {
+    if (isYtdlpGid(gid)) {
+      bumpMutationGeneration();
+      invalidateYtdlpRunToken(gid);
+      try {
+        await ytdlpClient.cancelSidecarTask(extractYtdlpTaskId(gid));
+      } catch (e) {
+        console.warn('Failed to cancel yt-dlp sidecar task on pause:', e);
+      }
+      const current = activeYtdlpDownloads.get(gid);
+      if (current) {
+        activeYtdlpDownloads.set(gid, { ...current, status: 'paused', downloadSpeed: '0' });
+      }
+      try {
+        const metaStore = await getMetaStore();
+        const cached = await metaStore.get<CachedMeta>(gid);
+        if (cached) {
+          await metaStore.set(gid, { ...cached, status: 'paused', downloadSpeed: '0' });
+          await metaStore.save();
+        }
+      } catch (e) {
+        console.warn('Failed to persist paused yt-dlp state:', e);
+      }
+      await get().fetchDownloads();
+      return;
+    }
+
     const pendingMuxes = get().pendingMuxes || [];
     const mux = pendingMuxes.find((m) => m.videoGid === gid || getMuxAudioGids(m).includes(gid));
     try {
@@ -112,6 +144,34 @@ export function createDownloadControlActions(ctx: DownloadSliceContext) {
   };
 
   const resumeDownload = async (gid: string): Promise<void> => {
+    if (isYtdlpGid(gid)) {
+      const current = activeYtdlpDownloads.get(gid);
+      if (current?.status === 'active') {
+        return;
+      }
+      const metaStore = await getMetaStore();
+      const cached = await metaStore.get<CachedMeta>(gid);
+      const url = cached?.downloadUrl || cached?.sourceUrl || current?.files?.[0]?.uris?.[0]?.uri;
+      if (!url || !isSafeHttpUrl(url)) {
+        console.warn('Cannot resume yt-dlp download: missing source URL for', gid);
+        return;
+      }
+      await startYtdlpSidecarDownload({
+        ctx,
+        gid,
+        url,
+        sourceUrl: cached?.sourceUrl,
+        outputDir: cached?.outputDir || cached?.dir || current?.dir || get().defaultDownloadDir || '',
+        filename: cached?.filename || cached?.title,
+        formatId: cached?.formatId,
+        headers: getActiveHeaders(gid) ?? cached?.headers ?? [],
+        fileSize: cached?.totalLength ? parseInt(cached.totalLength, 10) : undefined,
+        addedAt: cached?.addedAt || current?.addedAt || Date.now(),
+      });
+      await get().fetchDownloads();
+      return;
+    }
+
     const pendingMuxes = get().pendingMuxes || [];
     const mux = pendingMuxes.find((m) => m.videoGid === gid || getMuxAudioGids(m).includes(gid));
     const knownDownloads = [...(get().active || []), ...(get().failed || [])];

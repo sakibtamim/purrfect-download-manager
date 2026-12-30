@@ -1,9 +1,10 @@
 import { aria2Client } from '@/lib/aria2Client';
-import { fetchPublicUrl, isTauri, openProgressWindow, redactUrlForLog } from '@/lib/platform';
+import { fetchPublicUrl, isTauri, openProgressWindow } from '@/lib/platform';
 import {
   formatChecksum,
   decodeFilename,
   parseContentDispositionFilename,
+  isManifestUrl,
   isSafeHttpUrl,
   isPublicHttpUrl,
   isYouTubePageUrl,
@@ -21,10 +22,12 @@ import {
 import { stripSensitiveHeaders, setActiveHeaders, parseSafeInt } from '../downloadMetaCache';
 import {
   HEAD_REQUEST_TIMEOUT_MS,
+  createYtdlpTaskId,
   getMetaStore,
   isBenignAria2TransitionError,
   type DownloadSliceContext,
 } from './runtimeState';
+import { makeYtdlpGid, startYtdlpSidecarDownload } from './ytdlpLifecycle';
 
 export function createAddDownloadAction(ctx: DownloadSliceContext) {
   const { set, get, bumpMutationGeneration, reservedFilenames, resolveUniqueFilename } = ctx;
@@ -39,7 +42,11 @@ export function createAddDownloadAction(ctx: DownloadSliceContext) {
     sourceUrl?: string,
     fileSize?: number,
     audioTracks?: AudioDownloadInput[],
-    addOptions?: { skipProgressWindow?: boolean }
+    addOptions?: {
+      skipProgressWindow?: boolean;
+      formatId?: string;
+      streamProtocol?: 'http' | 'hls' | 'dash';
+    }
   ): Promise<void> => {
     if (!isSafeHttpUrl(url)) {
       throw new Error('Invalid download URL: only HTTP/HTTPS URLs are supported.');
@@ -58,10 +65,6 @@ export function createAddDownloadAction(ctx: DownloadSliceContext) {
     const cleanUrl = url.trim();
     const safeSourceUrl = sourceUrl && isSafeHttpUrl(sourceUrl) ? sourceUrl.trim() : undefined;
 
-    if (cleanUrl.includes('.m3u8') || cleanUrl.includes('/hls_playlist/')) {
-      console.warn('Attempted to download HLS manifest directly with aria2:', redactUrlForLog(cleanUrl));
-    }
-
     let resolvedFileSize = fileSize;
     const { split, maxConnectionPerServer, minSplitSize } = calculateOptimalSplit({
       fileSize: resolvedFileSize,
@@ -77,9 +80,14 @@ export function createAddDownloadAction(ctx: DownloadSliceContext) {
         isYouTubePageUrl(cleanUrl)
     );
 
+    const isManifestStream =
+      isManifestUrl(cleanUrl) ||
+      addOptions?.streamProtocol === 'hls' ||
+      addOptions?.streamProtocol === 'dash';
+
     const effectiveHeaders = sanitizeHeaderLines(headers);
     const hasUserAgent = effectiveHeaders.some((h) => h.toLowerCase().startsWith('user-agent:'));
-    if (isMediaStream && !hasUserAgent) {
+    if ((isMediaStream || isManifestStream) && !hasUserAgent) {
       effectiveHeaders.push(
         'User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/123.0.0.0 Safari/537.36'
       );
@@ -116,6 +124,41 @@ export function createAddDownloadAction(ctx: DownloadSliceContext) {
     }
 
     const sanitizedFilename = filename ? decodeFilename(filename) : undefined;
+    if (isManifestStream) {
+      let manifestFilename = sanitizedFilename;
+      if (manifestFilename && isTauri()) {
+        const mRes = await resolveUniqueFilename(manifestFilename, targetDir, true);
+        manifestFilename = mRes.uniqueName;
+        if (mRes.reservationKey) {
+          reservedFilenames.delete(mRes.reservationKey);
+        }
+      }
+      const ytdlpGid = makeYtdlpGid(createYtdlpTaskId());
+      await startYtdlpSidecarDownload({
+        ctx,
+        gid: ytdlpGid,
+        url: cleanUrl,
+        sourceUrl: safeSourceUrl,
+        outputDir: targetDir || '',
+        filename: manifestFilename,
+        formatId: addOptions?.formatId,
+        headers: effectiveHeaders,
+        fileSize: resolvedFileSize,
+        addedAt: Date.now(),
+      });
+      if (
+        !addOptions?.skipProgressWindow &&
+        get().autoOpenProgressWindow !== false &&
+        isTauri()
+      ) {
+        openProgressWindow(ytdlpGid).catch((err) => {
+          console.warn('Failed to open progress window:', err);
+        });
+      }
+      await get().fetchDownloads();
+      return;
+    }
+
     const normalizedAudioInputs: AudioDownloadInput[] =
       audioTracks && audioTracks.length > 0
         ? audioTracks

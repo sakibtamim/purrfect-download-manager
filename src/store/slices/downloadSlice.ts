@@ -67,7 +67,11 @@ export interface DownloadDataSlice {
     sourceUrl?: string,
     fileSize?: number,
     audioTracks?: AudioDownloadInput[],
-    addOptions?: { skipProgressWindow?: boolean }
+    addOptions?: {
+      skipProgressWindow?: boolean;
+      formatId?: string;
+      streamProtocol?: 'http' | 'hls' | 'dash';
+    }
   ) => Promise<void>;
   pauseDownload: (gid: string) => Promise<void>;
   resumeDownload: (gid: string) => Promise<void>;

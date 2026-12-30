@@ -12,6 +12,7 @@ import { parseSafeInt } from '../downloadMetaCache';
 import {
   BINARY_MEDIA_EXTENSIONS,
   STARTUP_ENGINE_ERROR_RE,
+  activeYtdlpDownloads,
   cancelledCompanionAudioGids,
   getIsInitialFetch,
   getMetaStore,
@@ -82,6 +83,23 @@ async function executeFetchDownloads(ctx: DownloadSliceContext, myGen: number): 
     const combinedActive = [...active, ...waiting];
     const completed = stopped.filter((d) => d.status === 'complete');
     const failed = stopped.filter((d) => d.status === 'error' || d.status === 'removed');
+
+    // Merge in-memory native yt-dlp sidecar tasks with aria2 lists.
+    for (const ytdlpDl of activeYtdlpDownloads.values()) {
+      if (ytdlpDl.status === 'complete') {
+        if (!completed.some((d) => d.gid === ytdlpDl.gid)) {
+          completed.push({ ...ytdlpDl, files: ytdlpDl.files.map((f) => ({ ...f })) });
+        }
+      } else if (ytdlpDl.status === 'error' || ytdlpDl.status === 'removed') {
+        if (!failed.some((d) => d.gid === ytdlpDl.gid)) {
+          failed.push({ ...ytdlpDl, files: ytdlpDl.files.map((f) => ({ ...f })) });
+        }
+      } else {
+        if (!combinedActive.some((d) => d.gid === ytdlpDl.gid)) {
+          combinedActive.push({ ...ytdlpDl, files: ytdlpDl.files.map((f) => ({ ...f })) });
+        }
+      }
+    }
 
     const metaStore = await getMetaStore();
     const allDownloads = [...combinedActive, ...completed, ...failed];
@@ -378,6 +396,7 @@ async function executeFetchDownloads(ctx: DownloadSliceContext, myGen: number): 
       metaStore,
       allDownloads,
       audioGidSet,
+      filteredActive,
       filteredCompleted,
       filteredFailed,
       fetchedMetadataUpdates,

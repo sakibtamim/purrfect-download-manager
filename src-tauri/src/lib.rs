@@ -47,6 +47,9 @@ pub fn run() {
     let aria2_lifecycle = aria2::Aria2Lifecycle::default();
     let aria2_lifecycle_for_setup = aria2_lifecycle.clone();
     let aria2_lifecycle_for_exit = aria2_lifecycle.clone();
+    let sidecar_registry = sidecars::SidecarProcessRegistry::default();
+    let sidecar_registry_for_exit = sidecar_registry.clone();
+    let sidecar_registry_for_cleanup = sidecar_registry.clone();
 
     tauri::Builder::default()
         .plugin(tauri_plugin_autostart::Builder::new().build())
@@ -182,6 +185,7 @@ pub fn run() {
                 std::io::Error::other(err)
             })?;
             app.manage(range_proxy_state);
+            app.manage(sidecar_registry.clone());
 
             let aria2_port = aria2::start_aria2_daemon(
                 app.handle(),
@@ -199,6 +203,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             fs_ops::delete_downloaded_file,
+            fs_ops::delete_sidecar_fragments,
             fs_ops::check_downloaded_file_exists,
             fs_ops::open_file,
             fs_ops::reveal_in_folder,
@@ -222,12 +227,14 @@ pub fn run() {
             register_range_proxy_target,
             sidecars::ytdlp_extract_info,
             sidecars::ytdlp_download_media_stream,
+            sidecars::cancel_sidecar_task,
             sidecars::ffmpeg_mux
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
         .run(move |_app_handle, event| {
             if let tauri::RunEvent::Exit = event {
+                sidecar_registry_for_exit.kill_all();
                 aria2_lifecycle_for_exit.shutdown_and_kill();
                 if let Ok(mut conf_opt) = aria2_conf_for_exit.lock() {
                     if let Some(conf_path) = conf_opt.take() {
@@ -242,6 +249,7 @@ pub fn run() {
                 }
             }
         });
+    sidecar_registry_for_cleanup.kill_all();
     aria2_lifecycle.shutdown_and_kill();
     if let Ok(mut conf_opt) = aria2_conf_cleanup.lock() {
         if let Some(conf_path) = conf_opt.take() {

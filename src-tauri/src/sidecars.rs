@@ -1,10 +1,12 @@
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tauri::{Emitter, Manager};
 use tauri_plugin_http::reqwest;
-use tauri_plugin_shell::process::CommandEvent;
+use tauri_plugin_shell::process::{CommandChild, CommandEvent};
 use tauri_plugin_shell::ShellExt;
 
 use crate::net_security::{validate_public_url_dns, validate_public_url_syntax};
@@ -14,10 +16,134 @@ const MAX_SIDECAR_OUTPUT_BYTES: usize = 512 * 1024;
 const MAX_BUFFERED_STDOUT_BYTES: usize = 16 * 1024 * 1024;
 const MAX_BUFFERED_STDERR_BYTES: usize = 1024 * 1024;
 const BUFFERED_COMMAND_TIMEOUT: Duration = Duration::from_secs(60);
-const MAX_TASK_ID_LEN: usize = 128;
+const SIDECAR_IDLE_STALL_TIMEOUT: Duration = Duration::from_secs(120);
+const MAX_TASK_ID_LEN: usize = 64;
 const MAX_FORMAT_ID_LEN: usize = 64;
 const MAX_COOKIE_HEADER_BYTES: usize = 32 * 1024;
 const MAX_EXTRACT_HEADER_VALUE_BYTES: usize = 1024;
+const YTDLP_PROGRESS_TEMPLATE: &str = "download:PDM_PROGRESS:%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s|%(progress._percent_str)s";
+
+struct RegisteredSidecarChild {
+    token: u64,
+    child: Option<CommandChild>,
+    cancelled: Arc<AtomicBool>,
+}
+
+#[derive(Clone, Default)]
+pub struct SidecarProcessRegistry {
+    next_token: Arc<AtomicU64>,
+    children: Arc<Mutex<HashMap<String, RegisteredSidecarChild>>>,
+}
+
+impl SidecarProcessRegistry {
+    fn alloc_token(&self) -> u64 {
+        self.next_token.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    fn register(&self, task_id: &str, child: CommandChild) -> (u64, Arc<AtomicBool>) {
+        let token = self.alloc_token();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let replaced = {
+            let mut guard = self.children.lock().unwrap_or_else(|p| p.into_inner());
+            guard.insert(
+                task_id.to_string(),
+                RegisteredSidecarChild {
+                    token,
+                    child: Some(child),
+                    cancelled: Arc::clone(&cancelled),
+                },
+            )
+        };
+        if let Some(mut old) = replaced {
+            old.cancelled.store(true, Ordering::Release);
+            if let Some(prev_child) = old.child.take() {
+                kill_child_process_tree(prev_child);
+            }
+        }
+        (token, cancelled)
+    }
+
+    fn take_child_for_token(&self, task_id: &str, token: u64) -> Option<CommandChild> {
+        let mut guard = self.children.lock().unwrap_or_else(|p| p.into_inner());
+        let entry = guard.get_mut(task_id)?;
+        if entry.token != token {
+            return None;
+        }
+        entry.child.take()
+    }
+
+    fn remove_for_token(&self, task_id: &str, token: u64) -> bool {
+        let mut guard = self.children.lock().unwrap_or_else(|p| p.into_inner());
+        if guard.get(task_id).is_some_and(|e| e.token == token) {
+            guard.remove(task_id);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn cancel(&self, task_id: &str) -> bool {
+        let entry = {
+            let mut guard = self.children.lock().unwrap_or_else(|p| p.into_inner());
+            guard.remove(task_id)
+        };
+        if let Some(mut registered) = entry {
+            registered.cancelled.store(true, Ordering::Release);
+            if let Some(child) = registered.child.take() {
+                kill_child_process_tree(child);
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn kill_all(&self) {
+        let entries: Vec<RegisteredSidecarChild> = {
+            let mut guard = self.children.lock().unwrap_or_else(|p| p.into_inner());
+            guard.drain().map(|(_, v)| v).collect()
+        };
+        for mut registered in entries {
+            registered.cancelled.store(true, Ordering::Release);
+            if let Some(child) = registered.child.take() {
+                kill_child_process_tree(child);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn is_registered(&self, task_id: &str) -> bool {
+        let guard = self.children.lock().unwrap_or_else(|p| p.into_inner());
+        guard.contains_key(task_id)
+    }
+
+    #[cfg(test)]
+    fn insert_token_only(&self, task_id: &str) -> u64 {
+        let token = self.alloc_token();
+        let mut guard = self.children.lock().unwrap_or_else(|p| p.into_inner());
+        guard.insert(
+            task_id.to_string(),
+            RegisteredSidecarChild {
+                token,
+                child: None,
+                cancelled: Arc::new(AtomicBool::new(false)),
+            },
+        );
+        token
+    }
+}
+
+struct RegistryCleanupGuard<'a> {
+    registry: &'a SidecarProcessRegistry,
+    task_id: String,
+    token: u64,
+}
+
+impl Drop for RegistryCleanupGuard<'_> {
+    fn drop(&mut self) {
+        self.registry.remove_for_token(&self.task_id, self.token);
+    }
+}
 
 const SUBDOMAIN_COOKIE_ALLOWLIST: &[&str] = &[
     "x.com",
@@ -38,6 +164,8 @@ pub struct YtdlpDownloadResult {
     pub code: i32,
     pub stdout: String,
     pub stderr: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
 }
 
 #[derive(serde::Deserialize)]
@@ -54,6 +182,15 @@ pub struct FfmpegAudioInput {
 struct SidecarProgressPayload {
     task_id: String,
     line: String,
+}
+
+#[derive(Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SidecarTerminalPayload {
+    task_id: String,
+    status: &'static str,
+    code: Option<i32>,
+    error: Option<String>,
 }
 
 struct ValidatedFfmpegAudio {
@@ -101,13 +238,16 @@ async fn validate_public_http_url_with_dns(raw_url: &str) -> Result<reqwest::Url
     Ok(parsed)
 }
 
-fn validate_task_id(task_id: &str) -> Result<String, String> {
+pub(crate) fn validate_task_id(task_id: &str) -> Result<String, String> {
     let trimmed = task_id.trim();
     if trimmed.is_empty() || trimmed.len() > MAX_TASK_ID_LEN {
         return Err("Invalid taskId length".to_string());
     }
-    if trimmed.chars().any(|c| c.is_control()) {
-        return Err("taskId must not contain control characters".to_string());
+    if !trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err("taskId must match ^[a-zA-Z0-9_-]{1,64}$".to_string());
     }
     Ok(trimmed.to_string())
 }
@@ -717,24 +857,55 @@ pub(crate) fn build_ytdlp_extract_args(validated_url: &str) -> Vec<String> {
     build_ytdlp_extract_args_with_node(validated_url, has_node_on_path())
 }
 
-pub(crate) fn build_ytdlp_download_args_with_node(
+#[derive(Default)]
+pub(crate) struct YtdlpDownloadOptions<'a> {
+    pub(crate) cookies_path: Option<&'a Path>,
+    pub(crate) user_agent: Option<&'a str>,
+    pub(crate) referrer: Option<&'a str>,
+    pub(crate) ffmpeg_location: Option<&'a Path>,
+}
+
+pub(crate) fn build_ytdlp_download_args_with_options(
     validated_stream_url: &str,
     output_dir: &Path,
     safe_filename: &str,
     format_id: Option<&str>,
     include_node_runtime: bool,
+    options: &YtdlpDownloadOptions<'_>,
 ) -> Vec<String> {
     let mut args = vec![
         "-N".to_string(),
         "16".to_string(),
         "--no-playlist".to_string(),
         "--no-warnings".to_string(),
+        "--newline".to_string(),
+        "--progress-template".to_string(),
+        YTDLP_PROGRESS_TEMPLATE.to_string(),
+        "--merge-output-format".to_string(),
+        "mp4".to_string(),
+        "--continue".to_string(),
         "--extractor-args".to_string(),
         "youtube:player_client=default".to_string(),
     ];
     if include_node_runtime {
         args.push("--js-runtimes".to_string());
         args.push("node".to_string());
+    }
+    if let Some(ffmpeg_path) = options.ffmpeg_location {
+        args.push("--ffmpeg-location".to_string());
+        args.push(path_for_cli(ffmpeg_path));
+    }
+    if let Some(cookie_path) = options.cookies_path {
+        args.push("--cookies".to_string());
+        args.push(path_for_cli(cookie_path));
+    }
+    if let Some(ua) = sanitize_extract_header_value(options.user_agent) {
+        args.push("--user-agent".to_string());
+        args.push(ua);
+    }
+    if let Some(referer) = sanitize_extract_header_value(options.referrer) {
+        args.push("--referer".to_string());
+        args.push(referer);
     }
     if let Some(fid) = format_id {
         args.push("-f".to_string());
@@ -748,18 +919,21 @@ pub(crate) fn build_ytdlp_download_args_with_node(
     args
 }
 
-pub(crate) fn build_ytdlp_download_args(
+#[cfg(test)]
+pub(crate) fn build_ytdlp_download_args_with_node(
     validated_stream_url: &str,
     output_dir: &Path,
     safe_filename: &str,
     format_id: Option<&str>,
+    include_node_runtime: bool,
 ) -> Vec<String> {
-    build_ytdlp_download_args_with_node(
+    build_ytdlp_download_args_with_options(
         validated_stream_url,
         output_dir,
         safe_filename,
         format_id,
-        has_node_on_path(),
+        include_node_runtime,
+        &YtdlpDownloadOptions::default(),
     )
 }
 
@@ -972,12 +1146,21 @@ fn format_system_only_ytdlp_error(system_res: &Result<SidecarExecOutput, String>
     }
 }
 
+fn is_non_fallback_sidecar_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("timed out")
+        || lower.contains("exceeded maximum allowed size")
+        || lower.contains("cancelled")
+        || lower.contains("stalled")
+}
+
 fn should_fallback_to_system_ytdlp(sidecar_res: &Result<SidecarExecOutput, String>) -> bool {
     // Only fall back to system yt-dlp when the bundled sidecar fails to spawn / is missing,
-    // not on normal non-zero exits (e.g. HTTP 404 or video unavailable), timeouts, or overflows.
+    // not on normal non-zero exits (e.g. HTTP 404 or video unavailable), timeouts, overflows,
+    // cancellations, or idle stalls.
     match sidecar_res {
         Ok(_) => false,
-        Err(err) => !err.contains("timed out") && !err.contains("exceeded maximum allowed size"),
+        Err(err) => !is_non_fallback_sidecar_error(err),
     }
 }
 
@@ -1112,11 +1295,70 @@ async fn run_command_streaming_once(
     label: &str,
     task_id: &str,
     progress_event: &str,
+    registry: Option<&SidecarProcessRegistry>,
+    idle_timeout: Duration,
 ) -> Result<SidecarExecOutput, String> {
     let cmd = cmd_res.map_err(|e| format!("Failed to create {} command: {}", label, e))?;
-    let (mut rx, _child) = cmd
+    let (mut rx, child) = cmd
         .spawn()
         .map_err(|e| format!("Failed to spawn {}: {}", label, e))?;
+
+    let (reg_token, cancelled_flag, local_child_slot, _guard) = if let Some(reg) = registry {
+        let (token, flag) = reg.register(task_id, child);
+        let guard = RegistryCleanupGuard {
+            registry: reg,
+            task_id: task_id.to_string(),
+            token,
+        };
+        (Some(token), flag, None, Some(guard))
+    } else {
+        (
+            None,
+            Arc::new(AtomicBool::new(false)),
+            Some(Arc::new(Mutex::new(Some(child)))),
+            None,
+        )
+    };
+
+    let start_instant = Instant::now();
+    let last_activity_ms = Arc::new(AtomicU64::new(0));
+    let stalled = Arc::new(AtomicBool::new(false));
+    let done = Arc::new(AtomicBool::new(false));
+
+    let wd_done = Arc::clone(&done);
+    let wd_stalled = Arc::clone(&stalled);
+    let wd_last = Arc::clone(&last_activity_ms);
+    let wd_registry = registry.cloned();
+    let wd_task_id = task_id.to_string();
+    let wd_local_slot = local_child_slot.clone();
+    let _ = std::thread::Builder::new()
+        .name("pdm-sidecar-stall-watchdog".to_string())
+        .spawn(move || {
+            let poll = Duration::from_secs(1).min(idle_timeout);
+            while !wd_done.load(Ordering::Acquire) {
+                std::thread::sleep(poll);
+                if wd_done.load(Ordering::Acquire) {
+                    break;
+                }
+                let elapsed_ms = start_instant.elapsed().as_millis() as u64;
+                let last_ms = wd_last.load(Ordering::Acquire);
+                if elapsed_ms.saturating_sub(last_ms) >= idle_timeout.as_millis() as u64 {
+                    wd_stalled.store(true, Ordering::Release);
+                    if let (Some(ref reg), Some(tok)) = (&wd_registry, reg_token) {
+                        if let Some(c) = reg.take_child_for_token(&wd_task_id, tok) {
+                            kill_child_process_tree(c);
+                        }
+                    } else if let Some(ref slot) = wd_local_slot {
+                        if let Ok(mut guard) = slot.lock() {
+                            if let Some(c) = guard.take() {
+                                kill_child_process_tree(c);
+                            }
+                        }
+                    }
+                    break;
+                }
+            }
+        });
 
     let mut stdout = String::new();
     let mut stderr = String::new();
@@ -1126,6 +1368,7 @@ async fn run_command_streaming_once(
     while let Some(event) = rx.recv().await {
         match event {
             CommandEvent::Stdout(bytes) => {
+                last_activity_ms.store(start_instant.elapsed().as_millis() as u64, Ordering::Release);
                 let line = String::from_utf8_lossy(&bytes).into_owned();
                 append_bounded_line(&mut stdout, &line);
                 let _ = app.emit(
@@ -1137,6 +1380,7 @@ async fn run_command_streaming_once(
                 );
             }
             CommandEvent::Stderr(bytes) => {
+                last_activity_ms.store(start_instant.elapsed().as_millis() as u64, Ordering::Release);
                 let line = String::from_utf8_lossy(&bytes).into_owned();
                 append_bounded_line(&mut stderr, &line);
                 let _ = app.emit(
@@ -1156,6 +1400,19 @@ async fn run_command_streaming_once(
             }
             _ => {}
         }
+    }
+
+    done.store(true, Ordering::Release);
+
+    if cancelled_flag.load(Ordering::Acquire) {
+        return Err("Download cancelled".to_string());
+    }
+    if stalled.load(Ordering::Acquire) {
+        return Err(format!(
+            "{} stalled (no output for {}s)",
+            label,
+            idle_timeout.as_secs()
+        ));
     }
 
     match terminated_code {
@@ -1385,14 +1642,22 @@ async fn run_command_buffered_once(
 async fn run_ytdlp_with_fallback(
     app: &tauri::AppHandle,
     args: &[String],
-    streaming_progress: Option<(&str, &str)>,
+    streaming_progress: Option<(&str, &str, Option<&SidecarProcessRegistry>)>,
 ) -> Result<SidecarExecOutput, String> {
     let sidecar_res = if has_usable_sidecar("pdm-yt-dlp") {
         let sidecar_cmd = app.shell().sidecar("pdm-yt-dlp").map(|cmd| cmd.args(args));
         let res = match streaming_progress {
-            Some((task_id, progress_event)) => {
-                run_command_streaming_once(app, sidecar_cmd, "pdm-yt-dlp", task_id, progress_event)
-                    .await
+            Some((task_id, progress_event, registry)) => {
+                run_command_streaming_once(
+                    app,
+                    sidecar_cmd,
+                    "pdm-yt-dlp",
+                    task_id,
+                    progress_event,
+                    registry,
+                    SIDECAR_IDLE_STALL_TIMEOUT,
+                )
+                .await
             }
             None => run_command_buffered_once(sidecar_cmd, "pdm-yt-dlp").await,
         };
@@ -1419,8 +1684,17 @@ async fn run_ytdlp_with_fallback(
 
     let system_cmd = Ok(app.shell().command("yt-dlp").args(args));
     let system_res = match streaming_progress {
-        Some((task_id, progress_event)) => {
-            run_command_streaming_once(app, system_cmd, "yt-dlp", task_id, progress_event).await
+        Some((task_id, progress_event, registry)) => {
+            run_command_streaming_once(
+                app,
+                system_cmd,
+                "yt-dlp",
+                task_id,
+                progress_event,
+                registry,
+                SIDECAR_IDLE_STALL_TIMEOUT,
+            )
+            .await
         }
         None => run_command_buffered_once(system_cmd, "yt-dlp").await,
     };
@@ -1438,18 +1712,26 @@ async fn run_sidecar_streaming(
 ) -> Result<SidecarExecOutput, String> {
     let run_system = || async {
         let fallback = Ok(app.shell().command(fallback_cmd).args(args));
-        run_command_streaming_once(app, fallback, fallback_cmd, task_id, progress_event)
-            .await
-            .map_err(|err| {
-                if is_command_not_found_error(&err) {
-                    format!(
-                        "{} is not installed on this system. Install {} to enable media muxing.",
-                        fallback_cmd, fallback_cmd
-                    )
-                } else {
-                    format!("{} failed: {}", fallback_cmd, concise_stderr(&err))
-                }
-            })
+        run_command_streaming_once(
+            app,
+            fallback,
+            fallback_cmd,
+            task_id,
+            progress_event,
+            None,
+            SIDECAR_IDLE_STALL_TIMEOUT,
+        )
+        .await
+        .map_err(|err| {
+            if is_command_not_found_error(&err) {
+                format!(
+                    "{} is not installed on this system. Install {} to enable media muxing.",
+                    fallback_cmd, fallback_cmd
+                )
+            } else {
+                format!("{} failed: {}", fallback_cmd, concise_stderr(&err))
+            }
+        })
     };
 
     if !has_usable_sidecar(sidecar_name) {
@@ -1461,10 +1743,22 @@ async fn run_sidecar_streaming(
     }
 
     let sidecar_cmd = app.shell().sidecar(sidecar_name).map(|cmd| cmd.args(args));
-    match run_command_streaming_once(app, sidecar_cmd, sidecar_name, task_id, progress_event).await
+    match run_command_streaming_once(
+        app,
+        sidecar_cmd,
+        sidecar_name,
+        task_id,
+        progress_event,
+        None,
+        SIDECAR_IDLE_STALL_TIMEOUT,
+    )
+    .await
     {
         Ok(out) => Ok(out),
         Err(sidecar_err) => {
+            if is_non_fallback_sidecar_error(&sidecar_err) {
+                return Err(sidecar_err);
+            }
             log::warn!(
                 "Sidecar '{}' spawn failed ({}), falling back to system '{}'",
                 sidecar_name,
@@ -1504,16 +1798,29 @@ pub async fn ytdlp_extract_info(
 }
 
 #[tauri::command]
+pub fn cancel_sidecar_task(
+    registry: tauri::State<'_, SidecarProcessRegistry>,
+    task_id: String,
+) -> Result<bool, String> {
+    let validated_task_id = validate_task_id(&task_id)?;
+    Ok(registry.cancel(&validated_task_id))
+}
+
+#[tauri::command]
 #[allow(clippy::too_many_arguments)]
 pub async fn ytdlp_download_media_stream(
     app: tauri::AppHandle,
     range_proxy: tauri::State<'_, Arc<RangeProxyState>>,
+    registry: tauri::State<'_, SidecarProcessRegistry>,
     task_id: String,
     stream_url: String,
     output_dir: Option<String>,
     filename: Option<String>,
     format_id: Option<String>,
     range_proxy_target: Option<String>,
+    cookies: Option<String>,
+    user_agent: Option<String>,
+    referrer: Option<String>,
 ) -> Result<YtdlpDownloadResult, String> {
     let validated_task_id = validate_task_id(&task_id)?;
     let validated_url =
@@ -1551,25 +1858,94 @@ pub async fn ytdlp_download_media_stream(
         _ => None,
     };
 
-    let args = build_ytdlp_download_args(
+    let cookie_file = match cookies.as_deref() {
+        Some(raw) => match format_netscape_cookies(raw, &validated_url)? {
+            Some(jar) => Some(TempCookieFile::create_for_app(&app, jar.as_bytes())?),
+            None => None,
+        },
+        None => None,
+    };
+    let ffmpeg_location = if has_usable_sidecar("pdm-ffmpeg") {
+        resolve_sidecar_binary_path("pdm-ffmpeg")
+    } else {
+        None
+    };
+
+    let options = YtdlpDownloadOptions {
+        cookies_path: cookie_file.as_ref().map(TempCookieFile::path),
+        user_agent: user_agent.as_deref(),
+        referrer: referrer.as_deref(),
+        ffmpeg_location: ffmpeg_location.as_deref(),
+    };
+
+    let args = build_ytdlp_download_args_with_options(
         validated_url.as_str(),
         &canon_dir,
         &safe_filename,
         validated_format_id.as_deref(),
+        has_node_on_path(),
+        &options,
     );
 
-    let out = run_ytdlp_with_fallback(
+    let res = run_ytdlp_with_fallback(
         &app,
         &args,
-        Some((&validated_task_id, "ytdlp-download-progress")),
+        Some((
+            &validated_task_id,
+            "ytdlp-download-progress",
+            Some(&registry),
+        )),
     )
-    .await?;
+    .await;
+    drop(cookie_file);
 
-    Ok(YtdlpDownloadResult {
-        code: out.code,
-        stdout: out.stdout,
-        stderr: out.stderr,
-    })
+    let resolved_path = if filename.as_deref().map(str::trim).is_some_and(|s| !s.is_empty()) {
+        Some(path_for_cli(&canon_dir.join(&safe_filename)))
+    } else {
+        None
+    };
+
+    match res {
+        Ok(out) => {
+            let status = if out.code == 0 { "complete" } else { "error" };
+            let _ = app.emit(
+                "ytdlp-download-terminal",
+                SidecarTerminalPayload {
+                    task_id: validated_task_id,
+                    status,
+                    code: Some(out.code),
+                    error: if out.code == 0 {
+                        None
+                    } else {
+                        Some(concise_stderr(&out.stderr))
+                    },
+                },
+            );
+            Ok(YtdlpDownloadResult {
+                code: out.code,
+                stdout: out.stdout,
+                stderr: out.stderr,
+                path: resolved_path,
+            })
+        }
+        Err(err) => {
+            let status = if err.to_ascii_lowercase().contains("cancelled") {
+                "cancelled"
+            } else {
+                "error"
+            };
+            let _ = app.emit(
+                "ytdlp-download-terminal",
+                SidecarTerminalPayload {
+                    task_id: validated_task_id,
+                    status,
+                    code: None,
+                    error: Some(err.clone()),
+                },
+            );
+            Err(err)
+        }
+    }
 }
 
 #[tauri::command]
@@ -2202,5 +2578,121 @@ mod tests {
         }
         drop(guard);
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn test_validate_task_id_strict_pattern() {
+        assert_eq!(validate_task_id("task_1-ABC").unwrap(), "task_1-ABC");
+        assert_eq!(validate_task_id(&"a".repeat(64)).unwrap().len(), 64);
+        assert!(validate_task_id("").is_err());
+        assert!(validate_task_id("   ").is_err());
+        assert!(validate_task_id(&"a".repeat(65)).is_err());
+        assert!(validate_task_id("task:1").is_err());
+        assert!(validate_task_id("task/1").is_err());
+        assert!(validate_task_id("task 1").is_err());
+        assert!(validate_task_id("task\n1").is_err());
+    }
+
+    #[test]
+    fn test_sidecar_process_registry_lifecycle() {
+        let registry = SidecarProcessRegistry::default();
+        assert!(!registry.is_registered("missing"));
+        assert!(!registry.cancel("missing"));
+
+        let guard = RegistryCleanupGuard {
+            registry: &registry,
+            task_id: "never-inserted".to_string(),
+            token: 999,
+        };
+        drop(guard);
+        assert!(!registry.is_registered("never-inserted"));
+
+        // Stale cleanup guard for run #1 must NOT evict resumed run #2 sharing the same task_id.
+        let tok1 = registry.insert_token_only("shared-task");
+        let tok2 = registry.insert_token_only("shared-task");
+        assert_ne!(tok1, tok2);
+        {
+            let stale_guard = RegistryCleanupGuard {
+                registry: &registry,
+                task_id: "shared-task".to_string(),
+                token: tok1,
+            };
+            drop(stale_guard);
+        }
+        assert!(registry.is_registered("shared-task"));
+        assert!(registry.take_child_for_token("shared-task", tok1).is_none());
+
+        // Matching guard for run #2 removes the entry cleanly.
+        {
+            let current_guard = RegistryCleanupGuard {
+                registry: &registry,
+                task_id: "shared-task".to_string(),
+                token: tok2,
+            };
+            drop(current_guard);
+        }
+        assert!(!registry.is_registered("shared-task"));
+
+        // kill_all on empty registry is safe and idempotent.
+        registry.kill_all();
+    }
+
+    #[test]
+    fn test_should_fallback_to_system_ytdlp_blocks_cancel_and_stall() {
+        assert!(!should_fallback_to_system_ytdlp(&Err(
+            "Download cancelled".to_string()
+        )));
+        assert!(!should_fallback_to_system_ytdlp(&Err(
+            "pdm-yt-dlp stalled (no output for 120s)".to_string()
+        )));
+        assert!(!should_fallback_to_system_ytdlp(&Err(
+            "yt-dlp timed out after 60s".to_string()
+        )));
+        assert!(!should_fallback_to_system_ytdlp(&Err(
+            "stdout exceeded maximum allowed size".to_string()
+        )));
+        assert!(should_fallback_to_system_ytdlp(&Err(
+            "Failed to spawn pdm-yt-dlp: No such file or directory".to_string()
+        )));
+    }
+
+    #[test]
+    fn test_build_ytdlp_download_args_with_options() {
+        let cookie_path = Path::new("/tmp/pdm-ytdlp-cookies-dl.txt");
+        let ffmpeg_path = Path::new("/opt/pdm/pdm-ffmpeg");
+        let out_dir = Path::new("/tmp/downloads");
+        let opts = YtdlpDownloadOptions {
+            cookies_path: Some(cookie_path),
+            user_agent: Some("TestUA/1.0\r\nBad: 1"),
+            referrer: Some("https://example.com/watch"),
+            ffmpeg_location: Some(ffmpeg_path),
+        };
+        let args = build_ytdlp_download_args_with_options(
+            "https://cdn.example.com/live/master.m3u8",
+            out_dir,
+            "stream.mp4",
+            Some("best"),
+            false,
+            &opts,
+        );
+        let dash_dash = args.iter().position(|a| a == "--").unwrap();
+        assert!(args.contains(&"--newline".to_string()));
+        assert!(args.contains(&"--progress-template".to_string()));
+        assert!(args.contains(&YTDLP_PROGRESS_TEMPLATE.to_string()));
+        assert!(args.contains(&"--merge-output-format".to_string()));
+        assert!(args.contains(&"mp4".to_string()));
+        assert!(args.contains(&"--continue".to_string()));
+        let ffmpeg_pos = args.iter().position(|a| a == "--ffmpeg-location").unwrap();
+        assert_eq!(args[ffmpeg_pos + 1], path_for_cli(ffmpeg_path));
+        let cookies_pos = args.iter().position(|a| a == "--cookies").unwrap();
+        assert!(cookies_pos < dash_dash);
+        assert_eq!(args[cookies_pos + 1], path_for_cli(cookie_path));
+        let ua_pos = args.iter().position(|a| a == "--user-agent").unwrap();
+        assert_eq!(args[ua_pos + 1], "TestUA/1.0Bad: 1");
+        let ref_pos = args.iter().position(|a| a == "--referer").unwrap();
+        assert_eq!(args[ref_pos + 1], "https://example.com/watch");
+        assert!(!args
+            .iter()
+            .any(|a| a.to_ascii_lowercase().contains("cookie:")));
     }
 }

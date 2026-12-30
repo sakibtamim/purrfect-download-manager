@@ -6,7 +6,11 @@ import type { DownloadMetadata } from '../../types';
 import { type CachedMeta, getMuxAudioGids } from '../muxRunner';
 import { LOOPBACK_RANGE_PROXY_RE } from '../rangeProxyHelpers';
 import { getCachedFileExists, parseSafeInt, recordFileExists } from '../downloadMetaCache';
-import { BINARY_MEDIA_EXTENSIONS, type DownloadSliceContext } from './runtimeState';
+import {
+  BINARY_MEDIA_EXTENSIONS,
+  isYtdlpGid,
+  type DownloadSliceContext,
+} from './runtimeState';
 
 export async function rehydrateMissingDownloads(params: {
   ctx: DownloadSliceContext;
@@ -16,6 +20,7 @@ export async function rehydrateMissingDownloads(params: {
   metaStore: Store;
   allDownloads: Aria2Download[];
   audioGidSet: Set<string>;
+  filteredActive: Aria2Download[];
   filteredCompleted: Aria2Download[];
   filteredFailed: Aria2Download[];
   fetchedMetadataUpdates: Record<string, DownloadMetadata>;
@@ -30,6 +35,7 @@ export async function rehydrateMissingDownloads(params: {
     metaStore,
     allDownloads,
     audioGidSet,
+    filteredActive,
     filteredCompleted,
     filteredFailed,
     fetchedMetadataUpdates,
@@ -254,6 +260,51 @@ export async function rehydrateMissingDownloads(params: {
               ...(cached.maxDownloadLimit !== undefined ? { maxDownloadLimit: cached.maxDownloadLimit } : {}),
             };
           }
+        } else if (
+          (isYtdlpGid(key) || cached.engine === 'ytdlp') &&
+          (cached.status === 'active' || cached.status === 'waiting' || cached.status === 'paused')
+        ) {
+          // On startup/crash recovery, never leave a native sidecar entry spinning 'active'.
+          if (cached.status === 'active' || cached.status === 'waiting') {
+            await setCachedMeta(key, { ...cached, status: 'paused', downloadSpeed: '0' });
+            storeMutated = true;
+          }
+          const rehydratedPaused: Aria2Download = {
+            gid: key,
+            status: 'paused',
+            totalLength: cached.totalLength || '0',
+            completedLength: cached.completedLength || '0',
+            downloadSpeed: '0',
+            dir: cached.outputDir || cached.dir || get().defaultDownloadDir || '',
+            files:
+              cached.files && cached.files.length > 0
+                ? cached.files
+                : [
+                    {
+                      path: cached.path || '',
+                      length: cached.totalLength || '0',
+                      completedLength: cached.completedLength || '0',
+                      uris:
+                        cached.downloadUrl || cached.sourceUrl
+                          ? [{ status: 'used', uri: (cached.downloadUrl || cached.sourceUrl)! }]
+                          : [],
+                    },
+                  ],
+            addedAt: cached.addedAt || Date.now(),
+          };
+          if (!filteredActive.some((d) => d.gid === key)) {
+            filteredActive.push(rehydratedPaused);
+          }
+          const safePausedDownloadUrl =
+            cached.downloadUrl && !LOOPBACK_RANGE_PROXY_RE.test(cached.downloadUrl)
+              ? cached.downloadUrl
+              : undefined;
+          fetchedMetadataUpdates[key] = {
+            ...(cached.sourceUrl ? { sourceUrl: cached.sourceUrl } : {}),
+            ...(safeTitle ? { title: safeTitle } : {}),
+            ...(safePausedDownloadUrl ? { downloadUrl: safePausedDownloadUrl } : {}),
+            ...(cached.maxDownloadLimit !== undefined ? { maxDownloadLimit: cached.maxDownloadLimit } : {}),
+          };
         }
       }
     }

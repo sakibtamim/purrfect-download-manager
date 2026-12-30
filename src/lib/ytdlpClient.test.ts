@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { ytdlpClient, downloadMediaStream, isDirectHttp, groupAudioTracksByLanguage, RawFormat } from './ytdlpClient';
+import { ytdlpClient, downloadMediaStream, cancelSidecarTask, isDirectHttp, getStreamProtocol, parseYtdlpProgressLine, groupAudioTracksByLanguage, RawFormat } from './ytdlpClient';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 
@@ -303,6 +303,75 @@ describe('ytdlpClient.extractVideoInfo', () => {
         },
       },
     ]);
+  });
+});
+
+describe('getStreamProtocol and parseYtdlpProgressLine', () => {
+  it('classifies http, hls, and dash protocols accurately', () => {
+    expect(getStreamProtocol({ url: 'https://cdn.example.com/video.mp4', protocol: 'https' })).toBe('http');
+    expect(getStreamProtocol({ url: 'https://cdn.example.com/master.m3u8', protocol: 'm3u8_native' })).toBe('hls');
+    expect(getStreamProtocol({ url: 'https://cdn.example.com/manifest.mpd', protocol: 'http_dash_segments' })).toBe('dash');
+    expect(getStreamProtocol({ url: 'https://cdn.example.com/manifest.mpd?alt=x.m3u8', protocol: 'https' })).toBe('dash');
+    expect(getStreamProtocol({ url: 'javascript:alert(1)', protocol: 'https' })).toBeNull();
+  });
+
+  it('parses structured PDM_PROGRESS lines', () => {
+    expect(parseYtdlpProgressLine('PDM_PROGRESS:1024|4096|4200|512.4| 25.0%')).toEqual({
+      downloadedBytes: 1024,
+      totalBytes: 4096,
+      speedBytesPerSec: 512,
+      percent: 25,
+    });
+    expect(parseYtdlpProgressLine('PDM_PROGRESS:500|NA|2000|NA|NA')).toEqual({
+      downloadedBytes: 500,
+      totalBytes: 2000,
+    });
+    expect(parseYtdlpProgressLine('[download] Destination: out.mp4')).toBeNull();
+  });
+
+  it('falls back to HLS/DASH formats when no direct HTTP formats exist', async () => {
+    vi.mocked(invoke).mockResolvedValueOnce(
+      JSON.stringify({
+        title: 'Live Replay',
+        duration: 120,
+        formats: [
+          {
+            format_id: 'hls-1080',
+            url: 'https://cdn.example.com/live/1080.m3u8',
+            protocol: 'm3u8_native',
+            vcodec: 'avc1',
+            acodec: 'mp4a',
+            width: 1920,
+            height: 1080,
+            tbr: 2500,
+          },
+          {
+            format_id: 'dash-720',
+            url: 'https://cdn.example.com/live/720.mpd',
+            protocol: 'http_dash_segments',
+            vcodec: 'avc1',
+            acodec: 'mp4a',
+            width: 1280,
+            height: 720,
+            tbr: 1500,
+          },
+        ],
+      })
+    );
+
+    const info = await ytdlpClient.extractVideoInfo('https://example.com/live/replay');
+    expect(info.formats).toHaveLength(2);
+    expect(info.formats[0].format_id).toBe('hls-1080');
+    expect(info.formats[0].streamProtocol).toBe('hls');
+    expect(info.formats[1].format_id).toBe('dash-720');
+    expect(info.formats[1].streamProtocol).toBe('dash');
+    expect(info.url).toBe('https://cdn.example.com/live/1080.m3u8');
+  });
+
+  it('calls cancel_sidecar_task with taskId', async () => {
+    vi.mocked(invoke).mockResolvedValueOnce(true);
+    await expect(cancelSidecarTask('task-123')).resolves.toBe(true);
+    expect(invoke).toHaveBeenCalledWith('cancel_sidecar_task', { taskId: 'task-123' });
   });
 });
 

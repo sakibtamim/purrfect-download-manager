@@ -19,9 +19,43 @@ const MAX_CANCELLED_COMPANION_GIDS = 500;
 const BENIGN_ARIA2_TRANSITION_RE =
   /cannot be (?:paused|unpaused) now|is not (?:active|paused)|not found|download result .* not found|active download .* not found/i;
 
+export const YTDLP_GID_PREFIX = 'ytdlp:';
+
+export function isYtdlpGid(gid: string): boolean {
+  return typeof gid === 'string' && gid.startsWith(YTDLP_GID_PREFIX);
+}
+
+export function extractYtdlpTaskId(gid: string): string {
+  return isYtdlpGid(gid) ? gid.slice(YTDLP_GID_PREFIX.length) : gid;
+}
+
+export function createYtdlpTaskId(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  return `ytdlp-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
 const mockMetaStore = new Map<string, unknown>();
 export const activeMuxLocks = new Set<string>();
 export const cancelledCompanionAudioGids = new Set<string>();
+export const activeYtdlpDownloads = new Map<string, Aria2Download>();
+const ytdlpRunTokens = new Map<string, number>();
+let nextYtdlpRunToken = 1;
+
+export function bumpYtdlpRunToken(gid: string): number {
+  const token = nextYtdlpRunToken++;
+  ytdlpRunTokens.set(gid, token);
+  return token;
+}
+
+export function invalidateYtdlpRunToken(gid: string): void {
+  ytdlpRunTokens.delete(gid);
+}
+
+export function isCurrentYtdlpRunToken(gid: string, token: number): boolean {
+  return ytdlpRunTokens.get(gid) === token;
+}
 
 let metaStoreCache: Store | null = null;
 let isInitialFetch = true;
@@ -120,5 +154,8 @@ export function _resetMetaStoreForTesting(): void {
   clearActiveHeaders();
   invalidateFileExists();
   cancelledCompanionAudioGids.clear();
+  activeYtdlpDownloads.clear();
+  ytdlpRunTokens.clear();
+  nextYtdlpRunToken = 1;
   isInitialFetch = false;
 }

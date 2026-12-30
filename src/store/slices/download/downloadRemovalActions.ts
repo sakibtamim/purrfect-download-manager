@@ -1,5 +1,6 @@
 import { invoke } from '@tauri-apps/api/core';
 import { aria2Client, type Aria2Download } from '@/lib/aria2Client';
+import { ytdlpClient } from '@/lib/ytdlpClient';
 import { isTauri } from '@/lib/platform';
 import { decodeFilename } from '@/lib/utils';
 import { toIso639_2 } from '@/lib/audioLanguages';
@@ -14,8 +15,12 @@ import {
 import { pruneReboundProxyGid } from '../rangeProxyHelpers';
 import { deleteActiveHeaders, invalidateFileExists } from '../downloadMetaCache';
 import {
+  activeYtdlpDownloads,
+  extractYtdlpTaskId,
   getMetaStore,
+  invalidateYtdlpRunToken,
   isBenignAria2TransitionError,
+  isYtdlpGid,
   markCancelledCompanionAudioGids,
   type DownloadSliceContext,
 } from './runtimeState';
@@ -25,6 +30,31 @@ export function createDownloadRemovalActions(ctx: DownloadSliceContext) {
 
   const cancelDownload = async (gid: string): Promise<void> => {
     bumpMutationGeneration();
+    if (isYtdlpGid(gid)) {
+      invalidateYtdlpRunToken(gid);
+      try {
+        await ytdlpClient.cancelSidecarTask(extractYtdlpTaskId(gid));
+      } catch (e) {
+        console.warn('Failed to cancel yt-dlp sidecar task:', e);
+      }
+      const current = activeYtdlpDownloads.get(gid);
+      if (current) {
+        activeYtdlpDownloads.set(gid, { ...current, status: 'paused', downloadSpeed: '0' });
+      }
+      try {
+        const metaStore = await getMetaStore();
+        const cached = await metaStore.get<CachedMeta>(gid);
+        if (cached) {
+          await metaStore.set(gid, { ...cached, status: 'paused', downloadSpeed: '0' });
+          await metaStore.save();
+        }
+      } catch (e) {
+        console.warn('Failed to persist paused status for cancelled yt-dlp task:', e);
+      }
+      await get().fetchDownloads();
+      return;
+    }
+
     pruneReboundProxyGid(gid);
     const state = get();
     const pendingMuxes = state.pendingMuxes || [];
@@ -143,6 +173,58 @@ export function createDownloadRemovalActions(ctx: DownloadSliceContext) {
 
   const deleteDownload = async (gid: string, removeLocalFile: boolean): Promise<void> => {
     bumpMutationGeneration();
+    if (isYtdlpGid(gid)) {
+      const state = get();
+      const allDownloads = [...state.active, ...state.completed, ...state.failed];
+      const dl = allDownloads.find((d) => d.gid === gid) || activeYtdlpDownloads.get(gid);
+      if (!dl || dl.status === 'active' || dl.status === 'waiting') {
+        invalidateYtdlpRunToken(gid);
+        try {
+          await ytdlpClient.cancelSidecarTask(extractYtdlpTaskId(gid));
+        } catch (e) {
+          console.warn('Failed to cancel yt-dlp sidecar task on delete:', e);
+        }
+      } else {
+        invalidateYtdlpRunToken(gid);
+      }
+      activeYtdlpDownloads.delete(gid);
+      const metaStore = await getMetaStore();
+      const cachedMeta = await metaStore.get<CachedMeta>(gid);
+      if (removeLocalFile && isTauri()) {
+        const taskDir =
+          cachedMeta?.outputDir || cachedMeta?.dir || dl?.dir || get().defaultDownloadDir || undefined;
+        const targetPath =
+          cachedMeta?.path ||
+          dl?.files?.[0]?.path ||
+          (taskDir && (cachedMeta?.filename || cachedMeta?.title)
+            ? `${taskDir.replace(/\\/g, '/').replace(/\/+$/, '')}/${cachedMeta.filename || cachedMeta.title}`
+            : '');
+        if (targetPath) {
+          invalidateFileExists(targetPath);
+          try {
+            await invoke('delete_sidecar_fragments', { path: targetPath, customDir: taskDir });
+          } catch (e) {
+            console.warn('Failed to delete sidecar fragments, falling back to delete_downloaded_file:', e);
+            await invoke('delete_downloaded_file', { path: targetPath, customDir: taskDir }).catch(
+              (err) => console.error('Failed to delete local file:', targetPath, err)
+            );
+          }
+        }
+      }
+      deleteActiveHeaders(gid);
+      const nextMeta = { ...get().downloadMetadata };
+      delete nextMeta[gid];
+      try {
+        await metaStore.delete(gid);
+        await metaStore.save();
+      } catch (e) {
+        console.warn('Failed to delete yt-dlp metadata from store:', e);
+      }
+      set({ downloadMetadata: nextMeta });
+      await get().fetchDownloads();
+      return;
+    }
+
     pruneReboundProxyGid(gid);
     const state = get();
     const pendingMuxes = state.pendingMuxes || [];
@@ -401,6 +483,10 @@ export function createDownloadRemovalActions(ctx: DownloadSliceContext) {
     }
 
     for (const gid of completedGidsToRemove) {
+      if (isYtdlpGid(gid)) {
+        activeYtdlpDownloads.delete(gid);
+        continue;
+      }
       try {
         await aria2Client.removeDownloadResult(gid);
       } catch (err) {
@@ -443,6 +529,9 @@ export function createDownloadRemovalActions(ctx: DownloadSliceContext) {
 
       if (gidsToDelete.size > 0) {
         for (const gid of gidsToDelete) {
+          if (isYtdlpGid(gid)) {
+            activeYtdlpDownloads.delete(gid);
+          }
           pruneReboundProxyGid(gid);
           deleteActiveHeaders(gid);
           await metaStore.delete(gid);

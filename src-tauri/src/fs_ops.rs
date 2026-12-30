@@ -602,6 +602,142 @@ pub fn delete_downloaded_file(
     )
 }
 
+fn is_matching_sidecar_fragment(entry_name: &str, file_name: &str, stem: &str) -> bool {
+    if entry_name == file_name {
+        return true;
+    }
+    if entry_name == format!("{}.part", file_name) || entry_name == format!("{}.ytdl", file_name) {
+        return true;
+    }
+    if entry_name.starts_with(&format!("{}.part-Frag", file_name)) {
+        return true;
+    }
+    if !stem.is_empty() {
+        if entry_name.starts_with(&format!("{}.part-Frag", stem)) {
+            return true;
+        }
+        let prefix = format!("{}.f", stem);
+        if let Some(rest) = entry_name.strip_prefix(&prefix) {
+            let digits_len = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+            if digits_len > 0 && rest.as_bytes().get(digits_len) == Some(&b'.') {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub(crate) fn delete_sidecar_fragments_in_roots(
+    raw_path: &str,
+    allowed_roots: &[std::path::PathBuf],
+    home_dir: Option<&std::path::Path>,
+) -> Result<usize, String> {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control()) {
+        return Err("Invalid target path".to_string());
+    }
+    let p = std::path::Path::new(trimmed);
+    if !p.is_absolute() {
+        return Err("Permission denied: Target path must be absolute".to_string());
+    }
+    if p.components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err("Permission denied: Target path must not contain '..'".to_string());
+    }
+
+    let parent = p
+        .parent()
+        .ok_or_else(|| "Target path must have a parent directory".to_string())?;
+    let file_name = p
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| "Target path is missing filename".to_string())?;
+    if file_name.is_empty()
+        || file_name == "."
+        || file_name == ".."
+        || file_name.contains('/')
+        || file_name.contains('\\')
+    {
+        return Err("Invalid target filename".to_string());
+    }
+
+    let canon_parent = match std::fs::canonicalize(parent) {
+        Ok(cp) => cp,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(format!("Failed to resolve parent directory: {}", e)),
+    };
+    if !canon_parent.is_dir()
+        || is_forbidden_download_root(&canon_parent, home_dir)
+        || !allowed_roots
+            .iter()
+            .any(|root| canon_parent == *root || canon_parent.starts_with(root))
+    {
+        return Err(
+            "Permission denied: Target directory is outside allowed download directories"
+                .to_string(),
+        );
+    }
+
+    let stem = p
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(file_name);
+
+    let entries = std::fs::read_dir(&canon_parent)
+        .map_err(|e| format!("Failed to read target directory: {}", e))?;
+
+    let mut deleted = 0usize;
+    for entry in entries.flatten() {
+        let entry_path = entry.path();
+        let Some(entry_name) = entry_path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !is_matching_sidecar_fragment(entry_name, file_name, stem) {
+            continue;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(&entry_path) else {
+            continue;
+        };
+        // Reject symlinks and non-regular files to stay strictly inside the canonical parent dir.
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            continue;
+        }
+        if safe_remove_file(&entry_path).is_ok() {
+            deleted += 1;
+        }
+    }
+
+    Ok(deleted)
+}
+
+#[tauri::command]
+pub fn delete_sidecar_fragments(
+    app: tauri::AppHandle,
+    path: String,
+    custom_dir: Option<String>,
+) -> Result<usize, String> {
+    if path.trim().is_empty() {
+        return Ok(0);
+    }
+    let home_dir = app
+        .path()
+        .home_dir()
+        .ok()
+        .and_then(|h| h.canonicalize().ok());
+    let mut allowed_roots = resolve_allowed_download_roots(&app);
+    if let Some(safe_custom) = validate_custom_dir_against_allowed_roots(
+        custom_dir.as_deref(),
+        &allowed_roots,
+        home_dir.as_deref(),
+    ) {
+        if !allowed_roots.contains(&safe_custom) {
+            allowed_roots.push(safe_custom);
+        }
+    }
+    delete_sidecar_fragments_in_roots(&path, &allowed_roots, home_dir.as_deref())
+}
+
 /// Builds an `xdg-open` command without `--`, which `xdg-open` rejects as an unexpected option.
 /// Callers pass validated absolute canonical paths, so arguments always start with `/` on Unix.
 #[cfg(not(any(target_os = "windows", target_os = "macos")))]
@@ -1741,5 +1877,99 @@ mod tests {
         assert!(read_bounded_queue_file(&link, &[], None).is_err());
         assert!(write_bounded_queue_file(&link, "overwrite", "txt", &[], None).is_err());
         assert_eq!(fs::read_to_string(&target).unwrap(), "https://example.com/secret");
+    }
+
+    #[test]
+    fn test_delete_sidecar_fragments_same_dir_and_root_boundaries() {
+        let tmp = TempTestDir::new("fragments");
+        let dl_dir = tmp.0.join("downloads");
+        let outside_dir = tmp.0.join("outside");
+        fs::create_dir_all(&dl_dir).unwrap();
+        fs::create_dir_all(&outside_dir).unwrap();
+        let dl_canon = dl_dir.canonicalize().unwrap();
+
+        let main_file = dl_dir.join("movie.mp4");
+        let part_file = dl_dir.join("movie.mp4.part");
+        let ytdl_file = dl_dir.join("movie.mp4.ytdl");
+        let frag_file = dl_dir.join("movie.part-Frag42");
+        let fmt_file = dl_dir.join("movie.f137.mp4");
+        let fmt_part = dl_dir.join("movie.f140.m4a.part");
+        let unrelated = dl_dir.join("other.mp4");
+        let outside_target = outside_dir.join("movie.mp4");
+
+        for f in [
+            &main_file,
+            &part_file,
+            &ytdl_file,
+            &frag_file,
+            &fmt_file,
+            &fmt_part,
+            &unrelated,
+            &outside_target,
+        ] {
+            fs::write(f, "data").unwrap();
+        }
+
+        // Outside root must be rejected
+        assert!(delete_sidecar_fragments_in_roots(
+            outside_target.to_str().unwrap(),
+            &[dl_canon.clone()],
+            None
+        )
+        .is_err());
+        assert!(outside_target.exists());
+
+        // Parent traversal must be rejected
+        let traversal = dl_dir.join("..").join("outside").join("movie.mp4");
+        assert!(delete_sidecar_fragments_in_roots(
+            traversal.to_str().unwrap(),
+            &[dl_canon.clone()],
+            None
+        )
+        .is_err());
+
+        // Valid same-dir cleanup deletes only matching fragments
+        let deleted = delete_sidecar_fragments_in_roots(
+            main_file.to_str().unwrap(),
+            &[dl_canon.clone()],
+            None,
+        )
+        .unwrap();
+        assert_eq!(deleted, 6);
+        assert!(!main_file.exists());
+        assert!(!part_file.exists());
+        assert!(!ytdl_file.exists());
+        assert!(!frag_file.exists());
+        assert!(!fmt_file.exists());
+        assert!(!fmt_part.exists());
+        assert!(unrelated.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_delete_sidecar_fragments_skips_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = TempTestDir::new("fragments_symlink");
+        let dl_dir = tmp.0.join("downloads");
+        let outside_dir = tmp.0.join("outside");
+        fs::create_dir_all(&dl_dir).unwrap();
+        fs::create_dir_all(&outside_dir).unwrap();
+        let dl_canon = dl_dir.canonicalize().unwrap();
+
+        let outside_secret = outside_dir.join("secret.txt");
+        fs::write(&outside_secret, "keep").unwrap();
+        let symlink_part = dl_dir.join("clip.mp4.part");
+        symlink(&outside_secret, &symlink_part).unwrap();
+
+        let deleted = delete_sidecar_fragments_in_roots(
+            dl_dir.join("clip.mp4").to_str().unwrap(),
+            &[dl_canon],
+            None,
+        )
+        .unwrap();
+        assert_eq!(deleted, 0);
+        assert!(symlink_part.symlink_metadata().is_ok());
+        assert!(outside_secret.exists());
     }
 }
