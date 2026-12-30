@@ -1197,15 +1197,27 @@ pub fn resolve_credentials_path(app: &tauri::AppHandle) -> Result<PathBuf, Strin
 #[tauri::command]
 pub async fn update_proxy_config(
     state: tauri::State<'_, Arc<ProxyRouterState>>,
+    log_buf: tauri::State<'_, crate::diagnostics::DiagnosticsLogBuffer>,
     config: serde_json::Value,
 ) -> Result<ProxyConfigStatus, String> {
     let state_arc = Arc::clone(state.inner());
-    tauri::async_runtime::spawn_blocking(move || {
+    let status = tauri::async_runtime::spawn_blocking(move || {
         let validated = parse_and_validate_proxy_config_json(&config)?;
         state_arc.set_config(validated)
     })
     .await
-    .map_err(|e| format!("Proxy config update task failed: {}", e))?
+    .map_err(|e| format!("Proxy config update task failed: {}", e))??;
+    log_buf.push(
+        "info",
+        "proxy",
+        &format!(
+            "Updated proxy configuration (enabled={}, proxies={}, rules={})",
+            status.config.enabled,
+            status.config.proxies.len(),
+            status.config.rules.len()
+        ),
+    );
+    Ok(status)
 }
 
 #[tauri::command]

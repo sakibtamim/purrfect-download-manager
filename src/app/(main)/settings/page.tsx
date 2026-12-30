@@ -14,6 +14,7 @@ import { BandwidthScheduleCard } from "@/components/settings/bandwidth-schedule-
 import { FolderRoutingCard } from "@/components/settings/folder-routing-card";
 import { ProxyRoutingCard } from "@/components/settings/proxy-routing-card";
 import { ExtensionBridgeCard } from "@/components/settings/extension-bridge-card";
+import { DiagnosticsCard } from "@/components/settings/diagnostics-card";
 import {
   FolderOpen,
   HardDrive,
@@ -482,6 +483,9 @@ export default function SettingsPage() {
 
         {/* Section 4b: Native Messaging & Legacy Bridge */}
         <ExtensionBridgeCard />
+
+        {/* Section 5: Diagnostics / Health & Managed yt-dlp */}
+        <DiagnosticsCard />
       </div>
     </div>
   );

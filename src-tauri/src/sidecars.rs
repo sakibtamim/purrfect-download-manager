@@ -1316,6 +1316,125 @@ pub(crate) fn resolve_sidecar_binary_path(sidecar_name: &str) -> Option<PathBuf>
     Some(command_path)
 }
 
+#[cfg(windows)]
+pub(crate) const YTDLP_MANAGED_BIN_NAME: &str = "yt-dlp.exe";
+#[cfg(not(windows))]
+pub(crate) const YTDLP_MANAGED_BIN_NAME: &str = "yt-dlp";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum YtdlpBinarySource {
+    Managed(PathBuf),
+    Bundled(PathBuf),
+    System(PathBuf),
+    Missing,
+}
+
+/// Checks that a user-managed override binary exists inside a real (non-symlink) parent
+/// directory, is a regular non-symlink non-empty file, and on Unix is executable and
+/// neither group- nor world-writable.
+pub(crate) fn is_valid_managed_binary(path: &Path) -> bool {
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    let Ok(parent_meta) = fs::symlink_metadata(parent) else {
+        return false;
+    };
+    if parent_meta.file_type().is_symlink() || !parent_meta.is_dir() {
+        return false;
+    }
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if !meta.file_type().is_file() || meta.len() == 0 {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = meta.permissions().mode();
+        (mode & 0o111) != 0 && (mode & 0o022) == 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+/// Ensures `app_local_data_dir()/bin` exists, is not a symlink, and has `0700` permissions on Unix.
+pub(crate) fn ensure_managed_bin_dir(dir: &Path) -> Result<(), String> {
+    if let Ok(meta) = fs::symlink_metadata(dir) {
+        if !meta.file_type().is_dir() {
+            return Err(format!(
+                "Managed bin path '{}' exists and is not a regular directory",
+                dir.display()
+            ));
+        }
+    } else {
+        fs::create_dir_all(dir).map_err(|e| {
+            format!(
+                "Failed to create managed bin directory '{}': {}",
+                dir.display(),
+                e
+            )
+        })?;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let meta = fs::symlink_metadata(dir).map_err(|e| {
+            format!(
+                "Failed to inspect managed bin directory '{}': {}",
+                dir.display(),
+                e
+            )
+        })?;
+        if !meta.file_type().is_dir() {
+            return Err(format!(
+                "Managed bin path '{}' is not a regular directory",
+                dir.display()
+            ));
+        }
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).map_err(|e| {
+            format!(
+                "Failed to enforce 0700 permissions on '{}': {}",
+                dir.display(),
+                e
+            )
+        })?;
+    }
+    Ok(())
+}
+
+pub(crate) fn managed_ytdlp_path(app: &tauri::AppHandle) -> Option<PathBuf> {
+    app.path()
+        .app_local_data_dir()
+        .ok()
+        .map(|d| d.join("bin").join(YTDLP_MANAGED_BIN_NAME))
+}
+
+#[allow(dead_code)]
+pub(crate) fn is_managed_ytdlp_present(app: &tauri::AppHandle) -> bool {
+    managed_ytdlp_path(app).is_some_and(|p| is_valid_managed_binary(&p))
+}
+
+/// Resolution order for `yt-dlp`: (1) managed override -> (2) bundled `pdm-yt-dlp` -> (3) system `yt-dlp`.
+pub(crate) fn resolve_ytdlp_binary_order(
+    managed: Option<&Path>,
+    bundled: Option<&Path>,
+    system: Option<&Path>,
+) -> YtdlpBinarySource {
+    if let Some(m) = managed.filter(|p| is_valid_managed_binary(p)) {
+        return YtdlpBinarySource::Managed(m.to_path_buf());
+    }
+    if let Some(b) = bundled.filter(|p| is_usable_sidecar_binary(p)) {
+        return YtdlpBinarySource::Bundled(b.to_path_buf());
+    }
+    if let Some(s) = system.filter(|p| is_usable_sidecar_binary(p)) {
+        return YtdlpBinarySource::System(s.to_path_buf());
+    }
+    YtdlpBinarySource::Missing
+}
+
 pub(crate) fn has_usable_sidecar(sidecar_name: &str) -> bool {
     resolve_sidecar_binary_path(sidecar_name).is_some_and(|path| is_usable_sidecar_binary(&path))
 }
@@ -1884,6 +2003,36 @@ async fn run_ytdlp_with_fallback(
     args: &[String],
     streaming_progress: Option<(&str, &str, Option<&SidecarProcessRegistry>)>,
 ) -> Result<SidecarExecOutput, String> {
+    // 1. User-managed yt-dlp override (never mutates system binaries)
+    if let Some(managed_path) = managed_ytdlp_path(app).filter(|p| is_valid_managed_binary(p)) {
+        let managed_cmd = Ok(app.shell().command(managed_path.as_os_str()).args(args));
+        let res = match streaming_progress {
+            Some((task_id, progress_event, registry)) => {
+                run_command_streaming_once(
+                    app,
+                    managed_cmd,
+                    "yt-dlp (managed)",
+                    task_id,
+                    progress_event,
+                    registry,
+                    SIDECAR_IDLE_STALL_TIMEOUT,
+                )
+                .await
+            }
+            None => run_command_buffered_once(managed_cmd, "yt-dlp (managed)").await,
+        };
+        if !should_fallback_to_system_ytdlp(&res) {
+            return select_ytdlp_outcome(Some(res), None);
+        }
+        if let Err(err) = &res {
+            log::warn!(
+                "Managed yt-dlp override failed to spawn ({}), falling back to bundled/system yt-dlp",
+                err
+            );
+        }
+    }
+
+    // 2. Bundled pdm-yt-dlp sidecar
     let sidecar_res = if has_usable_sidecar("pdm-yt-dlp") {
         let sidecar_cmd = app.shell().sidecar("pdm-yt-dlp").map(|cmd| cmd.args(args));
         let res = match streaming_progress {
@@ -3324,5 +3473,99 @@ mod tests {
             &YtdlpExtractOptions::default(),
         )
         .is_ok());
+    }
+
+    #[test]
+    fn test_resolve_ytdlp_binary_order_managed_bundled_system() {
+        let unique = format!(
+            "pdm-ytdlp-order-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let dir = std::env::temp_dir().join(unique);
+        fs::create_dir_all(&dir).unwrap();
+
+        let make_exec = |name: &str| {
+            let p = dir.join(name);
+            fs::write(&p, b"#!/bin/sh\necho 2025.01.01\n").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            p
+        };
+
+        let managed = make_exec("managed-yt-dlp");
+        let bundled = make_exec("bundled-yt-dlp");
+        let system = make_exec("system-yt-dlp");
+
+        // All three present -> managed wins
+        assert_eq!(
+            resolve_ytdlp_binary_order(Some(&managed), Some(&bundled), Some(&system)),
+            YtdlpBinarySource::Managed(managed.clone())
+        );
+
+        // Managed absent -> bundled wins
+        assert_eq!(
+            resolve_ytdlp_binary_order(None, Some(&bundled), Some(&system)),
+            YtdlpBinarySource::Bundled(bundled.clone())
+        );
+
+        // Only system present -> system wins
+        assert_eq!(
+            resolve_ytdlp_binary_order(None, None, Some(&system)),
+            YtdlpBinarySource::System(system.clone())
+        );
+
+        // None present -> missing
+        assert_eq!(
+            resolve_ytdlp_binary_order(None, None, None),
+            YtdlpBinarySource::Missing
+        );
+
+        // Symlinked managed override must be ignored
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            let link = dir.join("managed-link");
+            std::os::unix::fs::symlink(&system, &link).unwrap();
+            assert!(!is_valid_managed_binary(&link));
+            assert_eq!(
+                resolve_ytdlp_binary_order(Some(&link), Some(&bundled), Some(&system)),
+                YtdlpBinarySource::Bundled(bundled.clone())
+            );
+
+            // Group/world-writable managed override (0o777) must be rejected
+            let writable = dir.join("managed-writable");
+            fs::write(&writable, b"#!/bin/sh\necho 2025.01.01\n").unwrap();
+            fs::set_permissions(&writable, fs::Permissions::from_mode(0o777)).unwrap();
+            assert!(!is_valid_managed_binary(&writable));
+            assert_eq!(
+                resolve_ytdlp_binary_order(Some(&writable), Some(&bundled), Some(&system)),
+                YtdlpBinarySource::Bundled(bundled.clone())
+            );
+
+            // Managed binary inside a symlinked parent bin/ directory must be rejected
+            let real_bin = dir.join("real-bin");
+            fs::create_dir_all(&real_bin).unwrap();
+            let inside_real = real_bin.join("yt-dlp");
+            fs::write(&inside_real, b"#!/bin/sh\necho 2025.01.01\n").unwrap();
+            fs::set_permissions(&inside_real, fs::Permissions::from_mode(0o755)).unwrap();
+            let link_bin = dir.join("link-bin");
+            std::os::unix::fs::symlink(&real_bin, &link_bin).unwrap();
+            let via_symlink_dir = link_bin.join("yt-dlp");
+            assert!(!is_valid_managed_binary(&via_symlink_dir));
+            assert_eq!(
+                resolve_ytdlp_binary_order(Some(&via_symlink_dir), Some(&bundled), Some(&system)),
+                YtdlpBinarySource::Bundled(bundled.clone())
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

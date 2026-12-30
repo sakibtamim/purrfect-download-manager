@@ -84,7 +84,7 @@ impl Aria2Lifecycle {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum Aria2BinaryChoice {
+pub(crate) enum Aria2BinaryChoice {
     Sidecar,
     System(PathBuf),
 }
@@ -226,7 +226,7 @@ fn probe_aria2_binary_version(program: &std::ffi::OsStr) -> Option<(u32, u32, u3
     parse_aria2_version(&stdout)
 }
 
-fn select_aria2_binary() -> Aria2BinaryChoice {
+pub(crate) fn select_aria2_binary() -> Aria2BinaryChoice {
     let trusted_system = resolve_trusted_system_aria2_path();
     let Some(sidecar_path) = crate::sidecars::resolve_sidecar_binary_path("pdm-aria2c")
         .filter(|p| crate::sidecars::is_usable_sidecar_binary(p))
@@ -651,6 +651,17 @@ pub(crate) fn start_aria2_daemon(
     }
 
     let binary_choice = select_aria2_binary();
+    if let Some(log_buf) = app.try_state::<crate::diagnostics::DiagnosticsLogBuffer>() {
+        let src_label = match &binary_choice {
+            Aria2BinaryChoice::Sidecar => "bundled sidecar",
+            Aria2BinaryChoice::System(_) => "system binary",
+        };
+        log_buf.push(
+            "info",
+            "aria2",
+            &format!("Starting aria2 daemon ({}) on port {}", src_label, aria2_port),
+        );
+    }
     let initial_spawn =
         lifecycle.spawn_if_not_shutdown(|| spawn_aria2_process(app, &aria2_args, &binary_choice));
 
@@ -778,6 +789,18 @@ pub(crate) fn start_aria2_daemon(
                                 ARIA2_RESTART_MAX_ATTEMPTS,
                                 aria2_port
                             );
+                            if let Some(log_buf) = app_handle_for_events
+                                .try_state::<crate::diagnostics::DiagnosticsLogBuffer>()
+                            {
+                                log_buf.push(
+                                    "info",
+                                    "aria2",
+                                    &format!(
+                                        "Restarted aria2 daemon (attempt {}/{}) on port {}",
+                                        attempt, ARIA2_RESTART_MAX_ATTEMPTS, aria2_port
+                                    ),
+                                );
+                            }
                             current_rx = Some(next_rx);
                         }
                         Err(err) => {

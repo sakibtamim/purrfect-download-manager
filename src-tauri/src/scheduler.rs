@@ -6,7 +6,7 @@ use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tauri::Emitter;
+use tauri::{Emitter, Manager};
 
 const RPC_TIMEOUT: Duration = Duration::from_secs(3);
 const TICK_INTERVAL_SECS: u64 = 15;
@@ -643,6 +643,16 @@ pub fn apply_schedule_now(
     };
 
     if should_emit {
+        if let Some(log_buf) = app.try_state::<crate::diagnostics::DiagnosticsLogBuffer>() {
+            log_buf.push(
+                "info",
+                "scheduler",
+                &format!(
+                    "Schedule state updated (active={}, action={:?}, limit_kbps={})",
+                    decision.status.active, decision.status.action, decision.status.limit_kbps
+                ),
+            );
+        }
         let _ = app.emit("scheduler-state-changed", &decision.status);
     }
 

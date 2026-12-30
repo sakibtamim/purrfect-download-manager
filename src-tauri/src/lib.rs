@@ -6,6 +6,7 @@ use tauri_plugin_store::StoreExt;
 mod aria2;
 mod bridge;
 mod desktop;
+mod diagnostics;
 mod drives;
 mod fs_ops;
 pub mod native_messaging;
@@ -185,6 +186,7 @@ pub fn run() {
             })?;
             let error_state = aria2::Aria2ErrorState::default();
             app.manage(error_state.clone());
+            app.manage(diagnostics::DiagnosticsLogBuffer::default());
 
             let initial_proxy_config = app
                 .store("settings.json")
@@ -276,7 +278,11 @@ pub fn run() {
             proxy::get_proxy_config_status,
             proxy::set_proxy_credential,
             proxy::delete_proxy_credential,
-            proxy::resolve_aria2_proxy_options
+            proxy::resolve_aria2_proxy_options,
+            diagnostics::get_diagnostics_report,
+            diagnostics::update_ytdlp_managed,
+            diagnostics::reset_ytdlp_managed,
+            diagnostics::check_pdm_latest_release
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
