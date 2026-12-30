@@ -2,7 +2,6 @@
 
 import { useCallback, useEffect, useId, useRef, useState } from "react";
 import {
-  Activity,
   AlertCircle,
   Check,
   ChevronDown,
@@ -276,9 +275,11 @@ export function DiagnosticsCard({
               <p className="text-[11px] text-muted-foreground">
                 {report
                   ? "Desktop runtime health and release status."
-                  : isDesktop
-                    ? "Loading desktop diagnostics…"
-                    : "Runtime diagnostics and updates require the desktop app."}
+                  : diagError
+                    ? "Could not load desktop diagnostics."
+                    : isDesktop
+                      ? "Loading desktop diagnostics…"
+                      : "Runtime diagnostics and updates require the desktop app."}
               </p>
             </div>
           </div>
@@ -360,6 +361,20 @@ export function DiagnosticsCard({
           >
             <AlertCircle className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
             <span className="min-w-0 break-words">{updateError}</span>
+          </div>
+        )}
+
+        {loading && !report && (
+          <div
+            role="status"
+            aria-live="polite"
+            className="flex items-center gap-1.5 text-[11px] text-muted-foreground pt-0.5"
+          >
+            <Loader2
+              className="h-3.5 w-3.5 animate-spin shrink-0"
+              aria-hidden="true"
+            />
+            <span>Loading diagnostics…</span>
           </div>
         )}
 
@@ -449,30 +464,49 @@ export function DiagnosticsCard({
             </div>
 
             <div>
-              <button
-                type="button"
-                onClick={() => setTechDetailsOpen((prev) => !prev)}
-                className="inline-flex items-center gap-1 rounded-md px-1 py-0.5 text-[11px] font-medium text-muted-foreground hover:text-foreground hover:bg-muted/50 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                aria-expanded={techDetailsOpen}
-                aria-controls={techDetailsPanelId}
-              >
-                {techDetailsOpen ? (
-                  <ChevronDown
-                    className="h-3.5 w-3.5 shrink-0"
-                    aria-hidden="true"
-                  />
-                ) : (
-                  <ChevronRight
-                    className="h-3.5 w-3.5 shrink-0"
-                    aria-hidden="true"
-                  />
-                )}
-                <span>
-                  {techDetailsOpen
-                    ? "Hide technical details"
-                    : "Show technical details"}
-                </span>
-              </button>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <button
+                  type="button"
+                  onClick={() => setTechDetailsOpen((prev) => !prev)}
+                  className="inline-flex items-center gap-1 rounded-md px-1 py-0.5 text-[11px] font-medium text-muted-foreground hover:text-foreground hover:bg-muted/50 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  aria-expanded={techDetailsOpen}
+                  aria-controls={techDetailsPanelId}
+                >
+                  {techDetailsOpen ? (
+                    <ChevronDown
+                      className="h-3.5 w-3.5 shrink-0"
+                      aria-hidden="true"
+                    />
+                  ) : (
+                    <ChevronRight
+                      className="h-3.5 w-3.5 shrink-0"
+                      aria-hidden="true"
+                    />
+                  )}
+                  <span>
+                    {techDetailsOpen
+                      ? "Hide technical details"
+                      : "Show technical details"}
+                  </span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => void handleCopyBundle()}
+                  className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] font-medium text-muted-foreground hover:text-foreground hover:bg-muted/50 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring shrink-0"
+                  title="Copy safe system info and redacted logs for bug reports"
+                >
+                  {copiedBundle ? (
+                    <Check
+                      className="h-3 w-3 text-emerald-500 shrink-0"
+                      aria-hidden="true"
+                    />
+                  ) : (
+                    <Copy className="h-3 w-3 shrink-0" aria-hidden="true" />
+                  )}
+                  <span>{copiedBundle ? "Copied" : "Copy report"}</span>
+                </button>
+              </div>
 
               {techDetailsOpen && (
                 <dl
@@ -519,6 +553,19 @@ export function DiagnosticsCard({
                 </dl>
               )}
             </div>
+          </div>
+        )}
+
+        {diagError && (
+          <div
+            role="alert"
+            className="flex items-start gap-1.5 rounded-lg border border-destructive/35 bg-destructive/10 px-2.5 py-1.5 text-xs text-destructive"
+          >
+            <AlertCircle
+              className="h-3.5 w-3.5 shrink-0 mt-0.5"
+              aria-hidden="true"
+            />
+            <span className="min-w-0 break-words">{diagError}</span>
           </div>
         )}
       </section>
@@ -753,72 +800,6 @@ export function DiagnosticsCard({
           </div>
         </section>
       )}
-
-      {/* Card 3: Diagnostics */}
-      <section className="bg-card/70 border border-border rounded-xl p-3.5 space-y-2.5 min-w-0">
-        <div className="flex flex-wrap items-center justify-between gap-2.5 min-w-0">
-          <div className="flex items-start gap-2 text-indigo-500 dark:text-indigo-400 min-w-0">
-            <Activity className="h-4 w-4 shrink-0 mt-0.5" aria-hidden="true" />
-            <div className="min-w-0 space-y-0.5">
-              <h2 className="text-xs font-semibold uppercase tracking-wider text-foreground truncate">
-                Diagnostics
-              </h2>
-              <p className="text-[11px] text-muted-foreground">
-                Copy safe system info if you&apos;re reporting an issue.
-              </p>
-            </div>
-          </div>
-
-          <div className="flex flex-wrap items-center gap-1.5 shrink-0">
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              className="h-7 px-2.5 text-xs gap-1.5"
-              onClick={() => void refreshReport()}
-              disabled={!isDesktop || loading}
-            >
-              {loading ? (
-                <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
-              ) : (
-                <RefreshCw className="h-3 w-3" aria-hidden="true" />
-              )}
-              Refresh
-            </Button>
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              className="h-7 px-2.5 text-xs gap-1.5"
-              onClick={() => void handleCopyBundle()}
-              disabled={!report}
-            >
-              {copiedBundle ? (
-                <Check
-                  className="h-3 w-3 text-emerald-500"
-                  aria-hidden="true"
-                />
-              ) : (
-                <Copy className="h-3 w-3" aria-hidden="true" />
-              )}
-              {copiedBundle ? "Copied" : "Copy Redacted Report"}
-            </Button>
-          </div>
-        </div>
-
-        {diagError && (
-          <div
-            role="alert"
-            className="flex items-start gap-1.5 rounded-lg border border-destructive/35 bg-destructive/10 px-2.5 py-2 text-xs text-destructive"
-          >
-            <AlertCircle
-              className="h-3.5 w-3.5 shrink-0 mt-0.5"
-              aria-hidden="true"
-            />
-            <span className="min-w-0 break-words">{diagError}</span>
-          </div>
-        )}
-      </section>
     </div>
   );
 }

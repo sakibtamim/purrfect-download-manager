@@ -44,24 +44,33 @@ describe("DiagnosticsCard", () => {
       React.createElement(DiagnosticsCard, { initialReport: baseReport })
     );
 
-    expect(html).toContain("Diagnostics");
-    expect(html).toContain(
-      "Copy safe system info if you&#x27;re reporting an issue."
-    );
+    expect(html).toContain("PDM v0.1.2");
     expect(html).toContain("Healthy");
     expect(html).toContain("Ready to download");
     expect(html).toContain("Connected");
     expect(html).toContain("Browser integration ready");
     expect(html).toContain("Show technical details");
+    expect(html).toContain("Copy report");
     expect(html).toContain("Show paths");
     expect(html).toContain("Helper tools that power downloads and media.");
     expect(html).toContain("Installed on your system");
     expect(html).toContain("Managed by system package manager");
     expect(html).toContain("Install Managed Override");
-    expect(html).toContain("Refresh");
-    expect(html).toContain("Copy Redacted Report");
     expect(html).toContain("Check for Updates");
 
+    // Verify 3rd Diagnostics card and manual Refresh button are removed
+    const sectionCount = (html.match(/<section\b/g) ?? []).length;
+    expect(sectionCount).toBe(2);
+    const firstCard = html.split("</section>")[0];
+    expect(firstCard).toContain("Show technical details");
+    expect(firstCard).toContain("Copy report");
+
+    expect(html).not.toContain(">Diagnostics<");
+    expect(html).not.toContain(
+      "Copy safe system info if you&#x27;re reporting an issue."
+    );
+    expect(html).not.toContain("Refresh");
+    expect(html).not.toContain("Copy Redacted Report");
     expect(html).not.toContain("Diagnostics &amp; Health");
     expect(html).not.toContain("Redacted Logs");
     expect(html).not.toContain("Recent app events (personal info hidden).");
@@ -90,8 +99,10 @@ describe("DiagnosticsCard", () => {
       React.createElement(DiagnosticsCard, { initialReport: reportWithLogs })
     );
 
-    expect(html).toContain("Refresh");
-    expect(html).toContain("Copy Redacted Report");
+    expect(html).toContain("Copy report");
+    expect(html).not.toContain(">Diagnostics<");
+    expect(html).not.toContain("Refresh");
+    expect(html).not.toContain("Copy Redacted Report");
     expect(html).not.toContain("Redacted Logs");
     expect(html).not.toContain("Schedule state updated");
     expect(html).not.toContain("Bounded 200-entry buffer");
