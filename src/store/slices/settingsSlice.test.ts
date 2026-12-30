@@ -113,6 +113,7 @@ describe('settingsSlice - autostart sync', () => {
     );
 
     await useTestStore.getState().initSettings();
+    expect(useTestStore.getState().autoStart).toBe(false);
     expect(autostartPlugin.isEnabled).not.toHaveBeenCalled();
     expect(coreApi.invoke).not.toHaveBeenCalledWith('sync_tray_autostart', expect.anything());
   });
@@ -166,5 +167,60 @@ describe('settingsSlice - autostart sync', () => {
     await useTestStore.getState().setShowCompletionDialog(false);
     expect(useTestStore.getState().autoOpenProgressWindow).toBe(false);
     expect(useTestStore.getState().showCompletionDialog).toBe(false);
+  });
+
+  it('defaults, hydrates, validates, and persists bandwidthSchedule', async () => {
+    (globalThis as unknown as { window: unknown }).window = { __TAURI_INTERNALS__: {} };
+    const storedSchedule = {
+      enabled: true,
+      defaultLimitKbps: 500,
+      rules: [
+        {
+          id: 'night',
+          days: [0, 1, 2, 3, 4],
+          startMin: 23 * 60,
+          endMin: 6 * 60,
+          action: 'unlimited' as const,
+          label: 'Night',
+        },
+      ],
+    };
+    const storePlugin = await import('@tauri-apps/plugin-store');
+    vi.mocked(storePlugin.load).mockResolvedValueOnce({
+      get: vi.fn().mockImplementation(async (key: string) => {
+        if (key === 'bandwidthSchedule') return storedSchedule;
+        return null;
+      }),
+      set: vi.fn().mockResolvedValue(undefined),
+      save: vi.fn().mockResolvedValue(undefined),
+    } as unknown as Awaited<ReturnType<typeof storePlugin.load>>);
+
+    const useTestStore = create<SettingsSlice>()((set, get, api) =>
+      createSettingsSlice(set, get as () => DownloadState, api as unknown as StoreApi<DownloadState>)
+    );
+
+    expect(useTestStore.getState().bandwidthSchedule).toEqual({
+      enabled: false,
+      defaultLimitKbps: 0,
+      rules: [],
+    });
+
+    await useTestStore.getState().initSettings();
+    expect(useTestStore.getState().bandwidthSchedule).toEqual(storedSchedule);
+    await vi.waitFor(() => {
+      expect(coreApi.invoke).toHaveBeenCalledWith('update_bandwidth_schedule', {
+        config: storedSchedule,
+      });
+    });
+
+    await expect(
+      useTestStore.getState().setBandwidthSchedule({
+        enabled: true,
+        defaultLimitKbps: 0,
+        rules: [
+          { id: 'bad', days: [], startMin: 60, endMin: 120, action: 'limit', limitKbps: 100 },
+        ],
+      })
+    ).rejects.toThrow(/at least one day/i);
   });
 });

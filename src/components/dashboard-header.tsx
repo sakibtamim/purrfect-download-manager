@@ -3,6 +3,7 @@
 import { useAppStore, type PostQueueAction } from "@/store";
 import { useThemeStore } from "@/store/themeStore";
 import { aria2Client } from "@/lib/aria2Client";
+import type { SchedulerStatus } from "@/lib/bandwidthSchedule";
 import { isTauri } from "@/lib/platform";
 import {
   parseQueueFileContent,
@@ -25,6 +26,7 @@ import {
   FileDown,
   FileUp,
   ArrowUpDown,
+  CalendarClock,
   Check,
   Bell,
   LogOut,
@@ -69,11 +71,13 @@ export function DashboardHeader() {
   const stageBatch = useAppStore((state) => state.stageBatch);
   const postQueueAction = useAppStore((state) => state.postQueueAction);
   const setPostQueueAction = useAppStore((state) => state.setPostQueueAction);
+  const bandwidthScheduleEnabled = useAppStore((state) => state.bandwidthSchedule.enabled);
 
   const resolvedTheme = useThemeStore((state) => state.resolvedTheme);
   const setTheme = useThemeStore((state) => state.setTheme);
 
   const [limitInput, setLimitInput] = useState("");
+  const [schedulerStatus, setSchedulerStatus] = useState<SchedulerStatus | null>(null);
   const [confirmClearOpen, setConfirmClearOpen] = useState(false);
   const [isClearing, setIsClearing] = useState(false);
   const [clearError, setClearError] = useState("");
@@ -81,6 +85,7 @@ export function DashboardHeader() {
   const [queueBusy, setQueueBusy] = useState(false);
   const [queueNotice, setQueueNotice] = useState<{ kind: "ok" | "error"; text: string } | null>(null);
   const queueMenuRef = useRef<HTMLDivElement>(null);
+  const limitOnFocusRef = useRef("");
 
   useEffect(() => {
     let isMounted = true;
@@ -92,7 +97,9 @@ export function DashboardHeader() {
         if (typeof raw === "string") {
           const bytes = parseInt(raw, 10);
           if (Number.isFinite(bytes) && bytes > 0) {
-            setLimitInput(String(Math.round(bytes / 1024)));
+            const val = String(Math.round(bytes / 1024));
+            setLimitInput(val);
+            limitOnFocusRef.current = val;
           }
         }
       })
@@ -101,6 +108,51 @@ export function DashboardHeader() {
       });
     return () => {
       isMounted = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!isTauri()) return;
+    let unlisten: (() => void) | undefined;
+    let isMounted = true;
+
+    (async () => {
+      try {
+        const [{ invoke }, { listen }] = await Promise.all([
+          import("@tauri-apps/api/core"),
+          import("@tauri-apps/api/event"),
+        ]);
+        const initial = await invoke<SchedulerStatus>("get_scheduler_status");
+        if (isMounted && initial) {
+          setSchedulerStatus(initial);
+          if (initial.windowKey !== "disabled" && initial.action !== "pause_queue") {
+            const val = initial.limitKbps > 0 ? String(initial.limitKbps) : "";
+            setLimitInput(val);
+            limitOnFocusRef.current = val;
+          }
+        }
+        const stop = await listen<SchedulerStatus>("scheduler-state-changed", (event) => {
+          if (!isMounted || !event.payload) return;
+          setSchedulerStatus(event.payload);
+          if (event.payload.windowKey !== "disabled" && event.payload.action !== "pause_queue") {
+            const val = event.payload.limitKbps > 0 ? String(event.payload.limitKbps) : "";
+            setLimitInput(val);
+            limitOnFocusRef.current = val;
+          }
+        });
+        if (isMounted) {
+          unlisten = stop;
+        } else {
+          stop();
+        }
+      } catch (err) {
+        console.debug("Could not subscribe to scheduler status:", err);
+      }
+    })();
+
+    return () => {
+      isMounted = false;
+      unlisten?.();
     };
   }, []);
 
@@ -248,7 +300,19 @@ export function DashboardHeader() {
             className="text-muted-foreground hover:text-emerald-500 hover:bg-emerald-500/10"
             title="Resume All"
             aria-label="Resume all downloads"
-            onClick={() => void resumeAllDownloads().catch(console.warn)}
+            onClick={() => {
+              void (async () => {
+                if (
+                  bandwidthScheduleEnabled &&
+                  schedulerStatus?.action === "pause_queue" &&
+                  isTauri()
+                ) {
+                  const { invoke } = await import("@tauri-apps/api/core");
+                  await invoke("set_scheduler_override", { limitKbps: 0 });
+                }
+                await resumeAllDownloads();
+              })().catch(console.warn);
+            }}
           >
             <Play className="h-3.5 w-3.5" />
           </Button>
@@ -384,7 +448,7 @@ export function DashboardHeader() {
           <span>{formatSpeed(globalSpeed, speedUnit)}</span>
         </div>
 
-        <div className="flex items-center bg-muted/50 rounded-md border border-border px-1.5 lg:px-2 py-0.5 focus-within:border-primary/50 focus-within:ring-1 focus-within:ring-primary/20 transition-all text-xs h-7">
+        <div className="relative flex items-center bg-muted/50 rounded-md border border-border px-1.5 lg:px-2 py-0.5 focus-within:border-primary/50 focus-within:ring-1 focus-within:ring-primary/20 transition-all text-xs h-7">
           <Gauge className="w-3.5 h-3.5 text-muted-foreground mr-1 shrink-0" />
           <input
             type="number"
@@ -393,12 +457,29 @@ export function DashboardHeader() {
             aria-label="Download speed limit in kilobytes per second"
             className="bg-transparent border-none outline-none text-xs text-foreground placeholder:text-muted-foreground/60 w-12 lg:w-18"
             value={limitInput}
+            onFocus={() => {
+              limitOnFocusRef.current = limitInput;
+            }}
             onChange={(e) => setLimitInput(e.target.value)}
             onBlur={(e) => {
               const kb = parseInt(e.target.value, 10);
               const normalized = isNaN(kb) || kb <= 0 ? "" : String(kb);
               setLimitInput(normalized);
-              void setSpeedLimit(normalized ? String(kb * 1024) : "0").catch(console.warn);
+              if (normalized === limitOnFocusRef.current) {
+                return;
+              }
+              limitOnFocusRef.current = normalized;
+              if (bandwidthScheduleEnabled && isTauri()) {
+                void import("@tauri-apps/api/core")
+                  .then(({ invoke }) =>
+                    invoke("set_scheduler_override", {
+                      limitKbps: normalized ? kb : 0,
+                    })
+                  )
+                  .catch(console.warn);
+              } else {
+                void setSpeedLimit(normalized ? String(kb * 1024) : "0").catch(console.warn);
+              }
             }}
             onKeyDown={(e) => {
               if (e.key === "Enter") {
@@ -406,6 +487,39 @@ export function DashboardHeader() {
               }
             }}
           />
+          {bandwidthScheduleEnabled && schedulerStatus && (
+            <button
+              type="button"
+              onClick={() => {
+                if (!schedulerStatus.manualOverride || !isTauri()) return;
+                import("@tauri-apps/api/core")
+                  .then(({ invoke }) => invoke("clear_scheduler_override"))
+                  .catch(console.warn);
+              }}
+              title={
+                schedulerStatus.manualOverride
+                  ? "Manual override active — click to clear and resume schedule"
+                  : schedulerStatus.active
+                    ? `Schedule active: ${schedulerStatus.label || schedulerStatus.action}`
+                    : "Bandwidth scheduler enabled (default limit)"
+              }
+              aria-label={
+                schedulerStatus.manualOverride
+                  ? "Clear manual scheduler override"
+                  : "Bandwidth scheduler status"
+              }
+              className={cn(
+                "ml-0.5 shrink-0 flex items-center justify-center rounded",
+                schedulerStatus.manualOverride
+                  ? "text-amber-500 hover:text-amber-400 cursor-pointer"
+                  : schedulerStatus.active
+                    ? "text-violet-500 cursor-default"
+                    : "text-muted-foreground/70 cursor-default"
+              )}
+            >
+              <CalendarClock className="w-3 h-3" />
+            </button>
+          )}
         </div>
 
         <div className="w-px h-4 bg-border shrink-0 hidden sm:block" />

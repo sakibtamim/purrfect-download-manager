@@ -547,6 +547,7 @@ pub(crate) fn start_aria2_daemon(
     secret_token: &str,
     conf_cleanup: &Arc<std::sync::Mutex<Option<std::path::PathBuf>>>,
     lifecycle: &Aria2Lifecycle,
+    scheduler_state: &crate::scheduler::BandwidthSchedulerState,
 ) -> std::io::Result<u16> {
     let aria2_port_opt = find_available_port(6800, 6820);
     let aria2_port = match aria2_port_opt {
@@ -656,6 +657,8 @@ pub(crate) fn start_aria2_daemon(
     let app_handle_for_events = app.clone();
     let error_state_for_events = error_state.clone();
     let lifecycle_for_events = lifecycle.clone();
+    let scheduler_state_for_events = scheduler_state.clone();
+    let secret_for_events = secret_token.to_string();
     match initial_spawn {
         Ok(None) => {
             log::info!("Skipping aria2 daemon launch because shutdown is already in progress");
@@ -753,6 +756,22 @@ pub(crate) fn start_aria2_daemon(
                         Ok(Some(next_rx)) => {
                             set_aria2_error(&error_state_for_events, None);
                             let _ = app_handle_for_events.emit("aria2-restarted", aria2_port);
+                            let app_for_sched = app_handle_for_events.clone();
+                            let sched_for_restart = scheduler_state_for_events.clone();
+                            let secret_for_restart = secret_for_events.clone();
+                            let lifecycle_for_restart = lifecycle_for_events.clone();
+                            std::thread::spawn(move || {
+                                std::thread::sleep(Duration::from_millis(400));
+                                if !lifecycle_for_restart.is_shutdown() {
+                                    crate::scheduler::apply_schedule_now(
+                                        &app_for_sched,
+                                        aria2_port,
+                                        &secret_for_restart,
+                                        &sched_for_restart,
+                                        true,
+                                    );
+                                }
+                            });
                             log::info!(
                                 "aria2 daemon restarted successfully (attempt {}/{}) on port {}",
                                 attempt,

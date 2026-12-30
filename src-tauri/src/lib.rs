@@ -11,6 +11,7 @@ mod fs_ops;
 pub mod native_messaging;
 mod net_security;
 mod range_proxy;
+mod scheduler;
 mod sidecars;
 mod single_instance;
 
@@ -187,17 +188,35 @@ pub fn run() {
             app.manage(range_proxy_state);
             app.manage(sidecar_registry.clone());
 
+            let scheduler_state = scheduler::BandwidthSchedulerState::default();
+            let initial_schedule = app
+                .store("settings.json")
+                .ok()
+                .and_then(|store| store.get("bandwidthSchedule"));
+            scheduler_state.set_initial_config(scheduler::load_config_from_json(
+                initial_schedule.as_ref(),
+            ));
+            app.manage(scheduler_state.clone());
+
             let aria2_port = aria2::start_aria2_daemon(
                 app.handle(),
                 &error_state,
                 &secret_token,
                 &aria2_conf_for_setup,
                 &aria2_lifecycle_for_setup,
+                &scheduler_state,
             )?;
             app.manage(aria2::Aria2Config {
                 port: aria2_port,
-                secret: secret_token,
+                secret: secret_token.clone(),
             });
+            scheduler::start_background_loop(
+                app.handle().clone(),
+                aria2_port,
+                secret_token,
+                aria2_lifecycle_for_setup.clone(),
+                scheduler_state,
+            );
 
             Ok(())
         })
@@ -229,7 +248,11 @@ pub fn run() {
             sidecars::ytdlp_extract_playlist,
             sidecars::ytdlp_download_media_stream,
             sidecars::cancel_sidecar_task,
-            sidecars::ffmpeg_mux
+            sidecars::ffmpeg_mux,
+            scheduler::update_bandwidth_schedule,
+            scheduler::get_scheduler_status,
+            scheduler::set_scheduler_override,
+            scheduler::clear_scheduler_override
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")

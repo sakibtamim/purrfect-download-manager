@@ -3,6 +3,12 @@ import { enable as enableAutostart, disable as disableAutostart, isEnabled as is
 import { aria2Client } from '@/lib/aria2Client';
 import { isMainTauriWindow, isTauri } from '@/lib/platform';
 import { getSettingsStore, _resetSettingsStoreForTesting } from '@/lib/settingsStore';
+import {
+  DEFAULT_BANDWIDTH_SCHEDULE,
+  normalizeBandwidthSchedule,
+  validateBandwidthSchedule,
+  type BandwidthScheduleConfig,
+} from '@/lib/bandwidthSchedule';
 import type { SpeedUnit } from '@/lib/utils';
 import type { DownloadState } from '../types';
 
@@ -28,6 +34,7 @@ export interface SettingsSlice {
   showTaskbarProgress: boolean;
   autoOpenProgressWindow: boolean;
   showCompletionDialog: boolean;
+  bandwidthSchedule: BandwidthScheduleConfig;
 
   initSettings: () => Promise<void>;
   setDefaultDownloadDir: (dir: string) => Promise<void>;
@@ -42,6 +49,7 @@ export interface SettingsSlice {
   setShowTaskbarProgress: (enabled: boolean) => Promise<void>;
   setAutoOpenProgressWindow: (enabled: boolean) => Promise<void>;
   setShowCompletionDialog: (enabled: boolean) => Promise<void>;
+  setBandwidthSchedule: (config: BandwidthScheduleConfig) => Promise<void>;
 }
 
 export const createSettingsSlice: StateCreator<DownloadState, [], [], SettingsSlice> = (set, get) => ({
@@ -57,6 +65,7 @@ export const createSettingsSlice: StateCreator<DownloadState, [], [], SettingsSl
   showTaskbarProgress: true,
   autoOpenProgressWindow: true,
   showCompletionDialog: true,
+  bandwidthSchedule: DEFAULT_BANDWIDTH_SCHEDULE,
 
   initSettings: async () => {
     if (initSettingsInFlight) {
@@ -89,6 +98,8 @@ export const createSettingsSlice: StateCreator<DownloadState, [], [], SettingsSl
       const storedShowCompletionDialog = await store.get<boolean>('showCompletionDialog');
       const showCompletionDialog =
         storedShowCompletionDialog !== null && storedShowCompletionDialog !== undefined ? storedShowCompletionDialog : true;
+      const storedSchedule = await store.get<unknown>('bandwidthSchedule');
+      const bandwidthSchedule = normalizeBandwidthSchedule(storedSchedule);
 
       const shouldSyncAutostart = isMainTauriWindow();
       let autoStartEnabled = get().autoStart;
@@ -114,11 +125,13 @@ export const createSettingsSlice: StateCreator<DownloadState, [], [], SettingsSl
         showTaskbarProgress,
         autoOpenProgressWindow,
         showCompletionDialog,
+        bandwidthSchedule,
       });
 
       if (shouldSyncAutostart) {
         import('@tauri-apps/api/core').then(({ invoke }) => {
           invoke('sync_tray_autostart', { enabled: autoStartEnabled }).catch(console.warn);
+          invoke('update_bandwidth_schedule', { config: bandwidthSchedule }).catch(console.warn);
         }).catch(console.warn);
       }
 
@@ -254,5 +267,20 @@ export const createSettingsSlice: StateCreator<DownloadState, [], [], SettingsSl
     await store.set('showCompletionDialog', enabled);
     await store.save();
     set({ showCompletionDialog: enabled });
+  },
+
+  setBandwidthSchedule: async (config: BandwidthScheduleConfig) => {
+    const validationError = validateBandwidthSchedule(config);
+    if (validationError) {
+      throw new Error(validationError);
+    }
+    if (isTauri()) {
+      const { invoke } = await import('@tauri-apps/api/core');
+      await invoke('update_bandwidth_schedule', { config });
+    }
+    const store = await getSettingsStore();
+    await store.set('bandwidthSchedule', config);
+    await store.save();
+    set({ bandwidthSchedule: config });
   },
 });
