@@ -87,7 +87,7 @@ export default function SettingsPage() {
   const [browserTab, setBrowserTab] = useState<"firefox" | "chromium">("firefox");
   const [drives, setDrives] = useState<SystemDrive[]>([]);
   const tabRefs = useRef<Partial<Record<SettingsTabId, HTMLButtonElement | null>>>({});
-  const headerRef = useRef<HTMLDivElement | null>(null);
+  const scrollRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     const syncFromHash = () => {
@@ -116,10 +116,10 @@ export default function SettingsPage() {
     if (focusTab) {
       tabRefs.current[id]?.focus();
     }
-    const scrollContainer = headerRef.current?.closest("main");
+    const scrollContainer = scrollRef.current;
     if (scrollContainer && scrollContainer.scrollTop > 0) {
       if (typeof scrollContainer.scrollTo === "function") {
-        scrollContainer.scrollTo({ top: 0, behavior: "smooth" });
+        scrollContainer.scrollTo({ top: 0 });
       } else {
         scrollContainer.scrollTop = 0;
       }
@@ -203,13 +203,10 @@ export default function SettingsPage() {
   ];
 
   return (
-    <div className="space-y-4 -mt-4 md:-mt-5 pb-12">
+    <div className="absolute inset-0 flex flex-col overflow-hidden bg-background">
       {/* Page Header */}
-      <div
-        ref={headerRef}
-        className="sticky top-0 -mx-4 md:-mx-5 px-4 md:px-5 pt-4 md:pt-5 pb-3 z-20 bg-background/95 backdrop-blur-md border-b border-border/60"
-      >
-        <div className="max-w-4xl space-y-3">
+      <div className="shrink-0 bg-background border-b border-border/60 px-4 md:px-5 pt-3 pb-2.5">
+        <div className="max-w-4xl space-y-2">
           <div>
             <h1 className="text-lg font-semibold tracking-tight text-foreground">Settings</h1>
             <p className="text-xs text-muted-foreground mt-0.5">
@@ -218,7 +215,7 @@ export default function SettingsPage() {
           </div>
 
           {/* Sub-Settings Navigation */}
-          <div className="space-y-1.5">
+          <div className="space-y-1">
             <div
               role="tablist"
               aria-label="Settings categories"
@@ -259,12 +256,14 @@ export default function SettingsPage() {
         </div>
       </div>
 
-      <div
-        role="tabpanel"
-        id={`settings-panel-${activeTab}`}
-        aria-labelledby={`settings-tab-${activeTab}`}
-        className="grid gap-3.5 max-w-4xl"
-      >
+      {/* Scrollable Tab Body */}
+      <div ref={scrollRef} className="flex-1 min-h-0 overflow-y-auto px-4 md:px-5 py-4">
+        <div
+          role="tabpanel"
+          id={`settings-panel-${activeTab}`}
+          aria-labelledby={`settings-tab-${activeTab}`}
+          className="max-w-4xl pb-8 grid gap-3.5"
+        >
         {activeTab === "general" && (
           <>
             {/* Appearance & Theme */}
@@ -629,6 +628,7 @@ export default function SettingsPage() {
         {activeTab === "advanced" && (
           <DiagnosticsCard />
         )}
+        </div>
       </div>
     </div>
   );
