@@ -27,6 +27,7 @@ export interface AddDownloadOptions {
   embedChapters?: boolean;
   embedThumbnail?: boolean;
   skipAutoRoute?: boolean;
+  skipFilenameTemplate?: boolean;
 }
 
 export interface StagedDownload {

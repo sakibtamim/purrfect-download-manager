@@ -14,6 +14,7 @@ import {
 import { calculateOptimalSplit } from '@/lib/networkOptimizer';
 import { toIso639_2 } from '@/lib/audioLanguages';
 import { resolveTargetDownloadDir } from '@/lib/folderRouting';
+import { applyFilenameTemplate } from '@/lib/filenameTemplate';
 import type {
   AddDownloadOptions,
   AudioDownloadInput,
@@ -652,6 +653,14 @@ export function createAddDownloadAction(ctx: DownloadSliceContext) {
         }
 
         if (finalFilename) {
+          const activeTemplate = get().filenameTemplate;
+          if (!addOptions?.skipFilenameTemplate && activeTemplate && activeTemplate.trim()) {
+            finalFilename = applyFilenameTemplate(activeTemplate, {
+              filename: finalFilename,
+              url: resolvedHeadUrl,
+              sourceUrl: safeSourceUrl,
+            });
+          }
           if (isTauri()) {
             const sRes = await resolveUniqueFilename(finalFilename, targetDir, true);
             finalFilename = sRes.uniqueName;

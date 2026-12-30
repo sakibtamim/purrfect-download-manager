@@ -53,6 +53,7 @@ export interface SettingsSlice {
   autoRouteByCategory: boolean;
   categoryFolders: CategoryFolders;
   folderRules: FolderRule[];
+  filenameTemplate: string;
 
   initSettings: () => Promise<void>;
   setDefaultDownloadDir: (dir: string) => Promise<void>;
@@ -72,6 +73,7 @@ export interface SettingsSlice {
   setAutoRouteByCategory: (enabled: boolean) => Promise<void>;
   setCategoryFolder: (category: keyof CategoryFolders, dir: string) => Promise<void>;
   setFolderRules: (rules: FolderRule[]) => Promise<void>;
+  setFilenameTemplate: (template: string) => Promise<void>;
 }
 
 export const createSettingsSlice: StateCreator<DownloadState, [], [], SettingsSlice> = (set, get) => ({
@@ -92,6 +94,7 @@ export const createSettingsSlice: StateCreator<DownloadState, [], [], SettingsSl
   autoRouteByCategory: false,
   categoryFolders: {},
   folderRules: [],
+  filenameTemplate: '',
 
   initSettings: async () => {
     if (initSettingsInFlight) {
@@ -134,6 +137,8 @@ export const createSettingsSlice: StateCreator<DownloadState, [], [], SettingsSl
       const categoryFolders = normalizeCategoryFolders(storedCategoryFolders);
       const storedFolderRules = await store.get<unknown>('folderRules');
       const folderRules = normalizeFolderRules(storedFolderRules);
+      const storedFilenameTemplate = await store.get<string>('filenameTemplate');
+      const filenameTemplate = typeof storedFilenameTemplate === 'string' ? storedFilenameTemplate : '';
 
       const shouldSyncAutostart = isMainTauriWindow();
       let autoStartEnabled = get().autoStart;
@@ -164,6 +169,7 @@ export const createSettingsSlice: StateCreator<DownloadState, [], [], SettingsSl
         autoRouteByCategory,
         categoryFolders,
         folderRules,
+        filenameTemplate,
       });
 
       if (shouldSyncAutostart) {
@@ -376,5 +382,12 @@ export const createSettingsSlice: StateCreator<DownloadState, [], [], SettingsSl
     await store.set('folderRules', normalized);
     await store.save();
     set({ folderRules: normalized });
+  },
+
+  setFilenameTemplate: async (template: string) => {
+    const store = await getSettingsStore();
+    await store.set('filenameTemplate', template);
+    await store.save();
+    set({ filenameTemplate: template });
   },
 });

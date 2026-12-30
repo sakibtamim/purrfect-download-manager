@@ -26,6 +26,18 @@ import {
   type FolderRuleMatchType,
   type RoutableCategory,
 } from "@/lib/folderRouting";
+import {
+  FILENAME_TEMPLATE_TOKENS,
+  applyFilenameTemplate,
+  validateFilenameTemplate,
+} from "@/lib/filenameTemplate";
+
+const SAMPLE_TEMPLATE_CTX = {
+  filename: "ubuntu-24.04-desktop-amd64.iso",
+  url: "https://releases.ubuntu.com/ubuntu-24.04-desktop-amd64.iso",
+  resolution: "1080p",
+  date: "2026-12-30",
+};
 
 function makeRuleId(): string {
   return `frule-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
@@ -46,9 +58,25 @@ export function FolderRoutingCard() {
   const setAutoRouteByCategory = useDownloadStore((state) => state.setAutoRouteByCategory);
   const setCategoryFolder = useDownloadStore((state) => state.setCategoryFolder);
   const setFolderRules = useDownloadStore((state) => state.setFolderRules);
+  const filenameTemplate = useDownloadStore((state) => state.filenameTemplate);
+  const setFilenameTemplate = useDownloadStore((state) => state.setFilenameTemplate);
 
   const [error, setError] = useState("");
   const [invalidPaths, setInvalidPaths] = useState<Record<string, string>>({});
+  const [templateDraft, setTemplateDraft] = useState<string | null>(null);
+  const [templateSavedMsg, setTemplateSavedMsg] = useState("");
+
+  const activeTemplateDraft = templateDraft ?? filenameTemplate;
+
+  const templateValidation = useMemo(
+    () => validateFilenameTemplate(activeTemplateDraft),
+    [activeTemplateDraft]
+  );
+  const templatePreview = useMemo(
+    () => applyFilenameTemplate(activeTemplateDraft, SAMPLE_TEMPLATE_CTX),
+    [activeTemplateDraft]
+  );
+  const isTemplateDirty = templateDraft !== null && templateDraft !== filenameTemplate;
 
   const [newMatchType, setNewMatchType] = useState<FolderRuleMatchType>("domain");
   const [newPattern, setNewPattern] = useState("");
@@ -225,6 +253,35 @@ export function FolderRoutingCard() {
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to remove routing rule.");
     }
+  };
+
+  const handleSaveTemplate = async () => {
+    setError("");
+    setTemplateSavedMsg("");
+    try {
+      await setFilenameTemplate(activeTemplateDraft.trim());
+      setTemplateDraft(null);
+      setTemplateSavedMsg("Saved");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to save filename template.");
+    }
+  };
+
+  const handleClearTemplate = async () => {
+    setError("");
+    setTemplateSavedMsg("");
+    try {
+      setTemplateDraft(null);
+      await setFilenameTemplate("");
+      setTemplateSavedMsg("Cleared");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to clear filename template.");
+    }
+  };
+
+  const handleInsertToken = (token: string) => {
+    setTemplateSavedMsg("");
+    setTemplateDraft((prev) => `${prev ?? filenameTemplate}{${token}}`);
   };
 
   return (
@@ -427,6 +484,88 @@ export function FolderRoutingCard() {
             Add
           </Button>
         </div>
+      </div>
+
+      {/* Smart Filename Template */}
+      <div className="space-y-2 pt-2 border-t border-border/50">
+        <div className="flex items-center justify-between gap-2">
+          <Label
+            htmlFor="filename-template"
+            className="text-[11px] font-medium text-muted-foreground uppercase tracking-wide"
+          >
+            Filename Template
+          </Label>
+          {templateSavedMsg && (
+            <span className="text-[10px] text-emerald-600 dark:text-emerald-400 font-medium">
+              {templateSavedMsg}
+            </span>
+          )}
+        </div>
+
+        <div className="flex flex-wrap sm:flex-nowrap items-center gap-2">
+          <Input
+            id="filename-template"
+            aria-label="Filename template"
+            value={activeTemplateDraft}
+            onChange={(e) => {
+              setTemplateSavedMsg("");
+              setTemplateDraft(e.target.value);
+            }}
+            placeholder="{name}.{ext} (leave empty to keep original)"
+            className="h-8 text-xs font-mono bg-background border-border flex-1 min-w-0"
+          />
+          <Button
+            type="button"
+            size="sm"
+            onClick={() => void handleSaveTemplate()}
+            disabled={!isTemplateDirty}
+            className="h-8 px-2.5 text-xs shrink-0"
+          >
+            Save
+          </Button>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            onClick={() => void handleClearTemplate()}
+            disabled={!activeTemplateDraft && !filenameTemplate}
+            className="h-8 px-2.5 text-xs shrink-0"
+          >
+            Clear
+          </Button>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-1.5">
+          <span className="text-[10px] text-muted-foreground mr-0.5">Tokens:</span>
+          {FILENAME_TEMPLATE_TOKENS.map((token) => (
+            <button
+              key={token}
+              type="button"
+              onClick={() => handleInsertToken(token)}
+              className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-muted/60 hover:bg-muted border border-border/70 text-foreground transition-colors"
+            >
+              {`{${token}}`}
+            </button>
+          ))}
+        </div>
+
+        <p className="text-[11px] text-muted-foreground truncate" title={templatePreview}>
+          Preview: <span className="font-mono text-foreground">{templatePreview}</span>
+        </p>
+
+        {!templateValidation.valid && (
+          <div role="alert" className="space-y-0.5">
+            {templateValidation.warnings.map((warning) => (
+              <p
+                key={warning}
+                className="text-[11px] text-amber-600 dark:text-amber-400 flex items-start gap-1.5"
+              >
+                <AlertTriangle className="w-3 h-3 shrink-0 mt-0.5" />
+                <span>{warning}</span>
+              </p>
+            ))}
+          </div>
+        )}
       </div>
 
       {error && (
