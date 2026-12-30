@@ -563,6 +563,45 @@ fn has_node_on_path() -> bool {
         .any(|dir| bin_names.iter().any(|name| dir.join(name).is_file()))
 }
 
+fn has_binary_on_path(bin_names: &[&str]) -> bool {
+    let Some(path_var) = std::env::var_os("PATH") else {
+        return false;
+    };
+    std::env::split_paths(&path_var).any(|dir| {
+        bin_names
+            .iter()
+            .any(|name| is_usable_sidecar_binary(&dir.join(name)))
+    })
+}
+
+fn has_system_ffmpeg_and_ffprobe() -> bool {
+    #[cfg(windows)]
+    let (ffmpeg_names, ffprobe_names) = (["ffmpeg.exe", "ffmpeg"], ["ffprobe.exe", "ffprobe"]);
+    #[cfg(not(windows))]
+    let (ffmpeg_names, ffprobe_names) = (["ffmpeg"], ["ffprobe"]);
+    has_binary_on_path(&ffmpeg_names) && has_binary_on_path(&ffprobe_names)
+}
+
+pub(crate) fn should_use_bundled_ffmpeg_location(
+    ffmpeg_path: &Path,
+    system_ffmpeg_available: bool,
+) -> bool {
+    if !is_usable_sidecar_binary(ffmpeg_path) {
+        return false;
+    }
+    #[cfg(windows)]
+    let ffprobe_names = ["ffprobe.exe", "ffprobe"];
+    #[cfg(not(windows))]
+    let ffprobe_names = ["ffprobe"];
+
+    let has_sibling_ffprobe = ffmpeg_path.parent().is_some_and(|dir| {
+        ffprobe_names
+            .iter()
+            .any(|name| is_usable_sidecar_binary(&dir.join(name)))
+    });
+    has_sibling_ffprobe || !system_ffmpeg_available
+}
+
 #[derive(Default)]
 pub(crate) struct YtdlpExtractOptions<'a> {
     pub(crate) cookies_path: Option<&'a Path>,
@@ -746,6 +785,31 @@ pub(crate) fn prune_orphaned_cookie_files_in_dir(dir: &Path) {
 pub(crate) fn prune_orphaned_cookie_files(app: &tauri::AppHandle) {
     if let Ok(base) = app.path().app_local_data_dir() {
         prune_orphaned_cookie_files_in_dir(&base.join("cookies"));
+    }
+}
+
+pub(crate) fn prune_orphaned_proxy_config_files_in_dir(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let is_proxy_file = entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| name.starts_with("pdm-ytdlp-proxy-") && name.ends_with(".conf"));
+        if !is_proxy_file {
+            continue;
+        }
+        if fs::symlink_metadata(&path).is_ok_and(|meta| meta.file_type().is_file()) {
+            let _ = fs::remove_file(&path);
+        }
+    }
+}
+
+pub(crate) fn prune_orphaned_proxy_config_files(app: &tauri::AppHandle) {
+    if let Ok(base) = app.path().app_local_data_dir() {
+        prune_orphaned_proxy_config_files_in_dir(&base.join("proxy-tmp"));
     }
 }
 
@@ -1727,7 +1791,10 @@ async fn run_command_streaming_once(
     while let Some(event) = rx.recv().await {
         match event {
             CommandEvent::Stdout(bytes) => {
-                last_activity_ms.store(start_instant.elapsed().as_millis() as u64, Ordering::Release);
+                last_activity_ms.store(
+                    start_instant.elapsed().as_millis() as u64,
+                    Ordering::Release,
+                );
                 let line = String::from_utf8_lossy(&bytes).into_owned();
                 append_bounded_line(&mut stdout, &line);
                 let _ = app.emit(
@@ -1739,7 +1806,10 @@ async fn run_command_streaming_once(
                 );
             }
             CommandEvent::Stderr(bytes) => {
-                last_activity_ms.store(start_instant.elapsed().as_millis() as u64, Ordering::Release);
+                last_activity_ms.store(
+                    start_instant.elapsed().as_millis() as u64,
+                    Ordering::Release,
+                );
                 let line = String::from_utf8_lossy(&bytes).into_owned();
                 append_bounded_line(&mut stderr, &line);
                 let _ = app.emit(
@@ -2363,11 +2433,8 @@ pub async fn ytdlp_download_media_stream(
         },
         None => None,
     };
-    let ffmpeg_location = if has_usable_sidecar("pdm-ffmpeg") {
-        resolve_sidecar_binary_path("pdm-ffmpeg")
-    } else {
-        None
-    };
+    let ffmpeg_location = resolve_sidecar_binary_path("pdm-ffmpeg")
+        .filter(|path| should_use_bundled_ffmpeg_location(path, has_system_ffmpeg_and_ffprobe()));
 
     let validated_subtitle_langs: Option<Vec<String>> = match subtitle_langs {
         Some(langs) if !langs.is_empty() => {
@@ -2418,7 +2485,11 @@ pub async fn ytdlp_download_media_stream(
     drop(cookie_file);
     drop(proxy_config_file);
 
-    let resolved_path = if filename.as_deref().map(str::trim).is_some_and(|s| !s.is_empty()) {
+    let resolved_path = if filename
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty())
+    {
         Some(path_for_cli(&canon_dir.join(&safe_filename)))
     } else {
         None
@@ -2618,7 +2689,10 @@ mod tests {
             }
             p
         };
-        assert!(!path.exists(), "TempProxyConfigFile must be removed on Drop");
+        assert!(
+            !path.exists(),
+            "TempProxyConfigFile must be removed on Drop"
+        );
     }
 
     #[test]
@@ -2992,6 +3066,70 @@ mod tests {
         prune_orphaned_cookie_files_in_dir(&temp_dir);
         assert!(!orphan.exists());
         assert!(keep.exists());
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_prune_orphaned_proxy_config_files_removes_only_pdm_confs() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("pdm_test_proxy_prune_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp_dir);
+        fs::create_dir_all(&temp_dir).unwrap();
+
+        let orphan = temp_dir.join("pdm-ytdlp-proxy-deadbeef.conf");
+        let keep = temp_dir.join("unrelated-file.conf");
+        fs::write(&orphan, b"--proxy http://127.0.0.1:8080\n").unwrap();
+        fs::write(&keep, b"keep").unwrap();
+
+        #[cfg(unix)]
+        let symlink_path = {
+            let link = temp_dir.join("pdm-ytdlp-proxy-link.conf");
+            std::os::unix::fs::symlink(&keep, &link).unwrap();
+            link
+        };
+
+        prune_orphaned_proxy_config_files_in_dir(&temp_dir);
+        assert!(!orphan.exists());
+        assert!(keep.exists());
+        #[cfg(unix)]
+        assert!(fs::symlink_metadata(&symlink_path).is_ok());
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_should_use_bundled_ffmpeg_location_checks_sibling_ffprobe() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("pdm_test_ffmpeg_loc_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp_dir);
+        fs::create_dir_all(&temp_dir).unwrap();
+
+        let ffmpeg = temp_dir.join("pdm-ffmpeg");
+        assert!(!should_use_bundled_ffmpeg_location(&ffmpeg, false));
+
+        fs::write(&ffmpeg, b"#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&ffmpeg, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        // No sibling ffprobe: omit if system ffmpeg/ffprobe exists, use otherwise.
+        assert!(!should_use_bundled_ffmpeg_location(&ffmpeg, true));
+        assert!(should_use_bundled_ffmpeg_location(&ffmpeg, false));
+
+        let ffprobe = temp_dir.join("ffprobe");
+        fs::write(&ffprobe, b"#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&ffprobe, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        // With sibling ffprobe: use bundled ffmpeg even when system ffmpeg exists.
+        assert!(should_use_bundled_ffmpeg_location(&ffmpeg, true));
+        assert!(should_use_bundled_ffmpeg_location(&ffmpeg, false));
 
         let _ = fs::remove_dir_all(&temp_dir);
     }

@@ -32,12 +32,10 @@ const MAX_YTDLP_BINARY_BYTES: u64 = 64 * 1024 * 1024; // 64 MiB
 const GITHUB_API_TIMEOUT: Duration = Duration::from_secs(10);
 const YTDLP_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(120);
 const YTDLP_LATEST_RELEASE_URL: &str = "https://api.github.com/repos/yt-dlp/yt-dlp/releases/latest";
-const YTDLP_RELEASE_DOWNLOAD_PREFIX: &str =
-    "https://github.com/yt-dlp/yt-dlp/releases/download/";
+const YTDLP_RELEASE_DOWNLOAD_PREFIX: &str = "https://github.com/yt-dlp/yt-dlp/releases/download/";
 const PDM_LATEST_RELEASE_URL: &str =
     "https://api.github.com/repos/sakibtamim/purrfect-download-manager/releases/latest";
-const PDM_RELEASE_URL_PREFIX: &str =
-    "https://github.com/sakibtamim/purrfect-download-manager/";
+const PDM_RELEASE_URL_PREFIX: &str = "https://github.com/sakibtamim/purrfect-download-manager/";
 const YTDLP_WRITE_FLUSH_BYTES: usize = 256 * 1024;
 
 static YTDLP_OP_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
@@ -251,9 +249,7 @@ pub struct DiagnosticsLogBuffer {
 fn current_home_dir() -> Option<String> {
     #[cfg(windows)]
     {
-        std::env::var("USERPROFILE")
-            .ok()
-            .filter(|s| !s.is_empty())
+        std::env::var("USERPROFILE").ok().filter(|s| !s.is_empty())
     }
     #[cfg(not(windows))]
     {
@@ -329,9 +325,7 @@ fn redact_urls(input: &str) -> String {
         let url_body = &after_scheme[..url_end];
 
         // Redact authority userinfo (user:pass@ -> <redacted>@)
-        let auth_end = url_body
-            .find(['/', '?', '#'])
-            .unwrap_or(url_body.len());
+        let auth_end = url_body.find(['/', '?', '#']).unwrap_or(url_body.len());
         let authority = &url_body[..auth_end];
         if let Some(at_pos) = authority.rfind('@') {
             out.push_str("<redacted>@");
@@ -381,7 +375,16 @@ fn redact_header_values(input: &str) -> String {
                 let prev_ok = i == 0
                     || matches!(
                         bytes[i - 1],
-                        b' ' | b'\t' | b'\r' | b'\n' | b',' | b';' | b'{' | b'[' | b'(' | b'"' | b'\''
+                        b' ' | b'\t'
+                            | b'\r'
+                            | b'\n'
+                            | b','
+                            | b';'
+                            | b'{'
+                            | b'['
+                            | b'('
+                            | b'"'
+                            | b'\''
                     );
                 if prev_ok {
                     matched = Some(h);
@@ -402,7 +405,10 @@ fn redact_header_values(input: &str) -> String {
                 // Preserve optional scheme word (e.g. Bearer/Basic/Digest) and redact remainder.
                 let tok_start = j;
                 while j < bytes.len()
-                    && !matches!(bytes[j], b' ' | b'\t' | b'\r' | b'\n' | b';' | b',' | b'"' | b'}')
+                    && !matches!(
+                        bytes[j],
+                        b' ' | b'\t' | b'\r' | b'\n' | b';' | b',' | b'"' | b'}'
+                    )
                 {
                     j += 1;
                 }
@@ -510,9 +516,14 @@ fn redact_secret_kv(input: &str) -> String {
         for flag in FLAG_KEYS {
             let fb = flag.as_bytes();
             if lower_bytes[i..].starts_with(fb) {
-                let prev_ok = i == 0 || matches!(bytes[i - 1], b' ' | b'\t' | b'\r' | b'\n' | b'"' | b'\'' | b'(' | b'[');
+                let prev_ok = i == 0
+                    || matches!(
+                        bytes[i - 1],
+                        b' ' | b'\t' | b'\r' | b'\n' | b'"' | b'\'' | b'(' | b'['
+                    );
                 let after = i + fb.len();
-                if prev_ok && after < bytes.len() && (bytes[after] == b' ' || bytes[after] == b'\t') {
+                if prev_ok && after < bytes.len() && (bytes[after] == b' ' || bytes[after] == b'\t')
+                {
                     matched_flag_len = Some(fb.len());
                     break;
                 }
@@ -545,7 +556,19 @@ fn redact_secret_kv(input: &str) -> String {
                         if b == q {
                             break;
                         }
-                    } else if matches!(b, b' ' | b'\t' | b'\r' | b'\n' | b';' | b',' | b')' | b']' | b'}' | b'"' | b'\'') {
+                    } else if matches!(
+                        b,
+                        b' ' | b'\t'
+                            | b'\r'
+                            | b'\n'
+                            | b';'
+                            | b','
+                            | b')'
+                            | b']'
+                            | b'}'
+                            | b'"'
+                            | b'\''
+                    ) {
                         break;
                     }
                     j += 1;
@@ -671,7 +694,19 @@ fn redact_home_prefix(input: &str, home_dir: Option<&str>) -> String {
         let next_ok = after_pos >= remaining.len()
             || matches!(
                 remaining.as_bytes()[after_pos],
-                b'/' | b'\\' | b' ' | b'\t' | b'\r' | b'\n' | b'"' | b'\'' | b')' | b']' | b'}' | b',' | b';' | b':'
+                b'/' | b'\\'
+                    | b' '
+                    | b'\t'
+                    | b'\r'
+                    | b'\n'
+                    | b'"'
+                    | b'\''
+                    | b')'
+                    | b']'
+                    | b'}'
+                    | b','
+                    | b';'
+                    | b':'
             );
         if prev_ok && next_ok {
             out.push_str(&remaining[..pos]);
@@ -749,10 +784,7 @@ pub fn is_allowed_github_host(host: &str) -> bool {
     is_allowed_host(host, ALLOWED_GITHUB_HOSTS)
 }
 
-fn validate_allowed_https_url(
-    raw_url: &str,
-    allowlist: &[&str],
-) -> Result<reqwest::Url, String> {
+fn validate_allowed_https_url(raw_url: &str, allowlist: &[&str]) -> Result<reqwest::Url, String> {
     let parsed = validate_public_url_syntax(raw_url)?;
     if parsed.scheme() != "https" {
         return Err(format!(
@@ -1086,7 +1118,8 @@ pub(crate) fn run_probe_with_timeout(
 }
 
 pub fn parse_aria2_version_string(output: &str) -> Option<String> {
-    crate::aria2::parse_aria2_version(output).map(|(maj, min, pat)| format!("{}.{}.{}", maj, min, pat))
+    crate::aria2::parse_aria2_version(output)
+        .map(|(maj, min, pat)| format!("{}.{}.{}", maj, min, pat))
 }
 
 pub fn parse_ytdlp_version_string(output: &str) -> Option<String> {
@@ -1436,7 +1469,11 @@ pub async fn get_diagnostics_report(
             extra_origin_count: status.extra_origins.len(),
         },
         Err(err) => {
-            log_buf.push("warn", "diagnostics", &format!("Native messaging probe failed: {}", err));
+            log_buf.push(
+                "warn",
+                "diagnostics",
+                &format!("Native messaging probe failed: {}", err),
+            );
             NativeMessagingSummary {
                 registered: false,
                 host_name: String::new(),
@@ -1555,7 +1592,8 @@ pub async fn update_ytdlp_managed(
     let api_client = build_github_client(GITHUB_API_TIMEOUT, 3, ALLOWED_GITHUB_API_HOSTS)?;
     let dl_client = build_github_client(YTDLP_DOWNLOAD_TIMEOUT, 5, ALLOWED_GITHUB_HOSTS)?;
 
-    let release_url = validate_allowed_https_url(YTDLP_LATEST_RELEASE_URL, ALLOWED_GITHUB_API_HOSTS)?;
+    let release_url =
+        validate_allowed_https_url(YTDLP_LATEST_RELEASE_URL, ALLOWED_GITHUB_API_HOSTS)?;
     let release_resp = api_client
         .get(release_url)
         .send()
@@ -1580,7 +1618,9 @@ pub async fn update_ytdlp_managed(
         .assets
         .iter()
         .find(|a| a.name == "SHA2-256SUMS")
-        .ok_or_else(|| "Release is missing SHA2-256SUMS; refusing unverified download".to_string())?;
+        .ok_or_else(|| {
+            "Release is missing SHA2-256SUMS; refusing unverified download".to_string()
+        })?;
 
     let asset_url = validate_ytdlp_release_download_url(&asset.browser_download_url)?;
     let sums_url = validate_ytdlp_release_download_url(&sums_asset.browser_download_url)?;
@@ -1714,11 +1754,12 @@ pub async fn update_ytdlp_managed(
                 .map_err(|e| format!("Failed to mark yt-dlp executable: {}", e))?;
         }
 
-        let probed_version = run_probe_with_timeout(&tmp_path_for_finalize, &["--version"], PROBE_TIMEOUT)
-            .and_then(|out| parse_ytdlp_version_string(&out))
-            .ok_or_else(|| {
-                "Downloaded yt-dlp binary failed '--version' verification probe".to_string()
-            })?;
+        let probed_version =
+            run_probe_with_timeout(&tmp_path_for_finalize, &["--version"], PROBE_TIMEOUT)
+                .and_then(|out| parse_ytdlp_version_string(&out))
+                .ok_or_else(|| {
+                    "Downloaded yt-dlp binary failed '--version' verification probe".to_string()
+                })?;
 
         if !ensure_parent_dir_not_symlink(&target_path_for_finalize)? {
             return Err("Managed yt-dlp parent directory disappeared before install".to_string());
@@ -1777,9 +1818,10 @@ pub async fn reset_ytdlp_managed(
     let _op_guard = YtdlpOpGuard::try_acquire()?;
     let target_path = sidecars::managed_ytdlp_path(&app)
         .ok_or_else(|| "Failed to resolve app_local_data_dir for managed yt-dlp".to_string())?;
-    let removed = tauri::async_runtime::spawn_blocking(move || remove_managed_ytdlp_at(&target_path))
-        .await
-        .map_err(|e| format!("yt-dlp reset task failed: {}", e))??;
+    let removed =
+        tauri::async_runtime::spawn_blocking(move || remove_managed_ytdlp_at(&target_path))
+            .await
+            .map_err(|e| format!("yt-dlp reset task failed: {}", e))??;
     if removed {
         log_buf.push(
             "info",
@@ -1796,15 +1838,26 @@ pub async fn check_pdm_latest_release(
 ) -> Result<PdmReleaseCheck, String> {
     let client = build_github_client(GITHUB_API_TIMEOUT, 3, ALLOWED_GITHUB_API_HOSTS)?;
     let url = validate_allowed_https_url(PDM_LATEST_RELEASE_URL, ALLOWED_GITHUB_API_HOSTS)?;
-    let resp = client
-        .get(url)
-        .send()
-        .await
-        .map_err(|e| {
-            let msg = format!("Failed to check latest PDM release: {}", e);
-            log_buf.push("warn", "updater", &msg);
-            msg
-        })?;
+    let resp = client.get(url).send().await.map_err(|e| {
+        let msg = format!("Failed to check latest PDM release: {}", e);
+        log_buf.push("warn", "updater", &msg);
+        msg
+    })?;
+    if resp.status() == reqwest::StatusCode::NOT_FOUND {
+        let current_version = env!("CARGO_PKG_VERSION").to_string();
+        log_buf.push(
+            "info",
+            "updater",
+            "No GitHub release published yet (HTTP 404); treating current version as latest",
+        );
+        return Ok(PdmReleaseCheck {
+            current_version: current_version.clone(),
+            latest_version: current_version,
+            update_available: false,
+            release_url: "https://github.com/sakibtamim/purrfect-download-manager/releases"
+                .to_string(),
+        });
+    }
     if !resp.status().is_success() {
         let msg = format!(
             "GitHub API returned status {} while checking PDM updates",
@@ -1920,8 +1973,7 @@ mod tests {
         assert!(parse_sha256_sums_for_asset(
             &format!(
                 "{}  yt-dlp_linux\n{}  yt-dlp_linux\n",
-                valid_hash,
-                "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+                valid_hash, "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
             ),
             "yt-dlp_linux"
         )
@@ -1941,7 +1993,10 @@ mod tests {
         assert!(!redacted.contains("s3cr3t"), "got: {redacted}");
         assert!(!redacted.contains("token=abc"), "got: {redacted}");
         assert!(!redacted.contains("sig=xyz"), "got: {redacted}");
-        assert!(!redacted.contains("eyJhbGciOiJIUzI1NiJ9"), "got: {redacted}");
+        assert!(
+            !redacted.contains("eyJhbGciOiJIUzI1NiJ9"),
+            "got: {redacted}"
+        );
         assert!(!redacted.contains("YWJjOmRlZg=="), "got: {redacted}");
         assert!(!redacted.contains("supersecret"), "got: {redacted}");
         assert!(!redacted.contains("val2"), "got: {redacted}");
@@ -2072,7 +2127,9 @@ mod tests {
         assert!(is_allowed_github_host("API.GITHUB.COM."));
         assert!(is_allowed_github_host("github.com"));
         assert!(is_allowed_github_host("objects.githubusercontent.com"));
-        assert!(is_allowed_github_host("release-assets.githubusercontent.com"));
+        assert!(is_allowed_github_host(
+            "release-assets.githubusercontent.com"
+        ));
         assert!(!is_allowed_github_host("api.github.com.evil.com"));
         assert!(!is_allowed_github_host(
             "release-assets.githubusercontent.com.evil.com"

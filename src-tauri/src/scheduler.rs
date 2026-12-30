@@ -298,7 +298,8 @@ fn resolve_inner(inner: &mut InnerState, day: u8, minute: u16) -> ResolvedDecisi
         };
 
     let eval_is_pause = inner.config.enabled && eval.action == BandwidthScheduleAction::PauseQueue;
-    let want_pause = inner.config.enabled && effective_action == BandwidthScheduleAction::PauseQueue;
+    let want_pause =
+        inner.config.enabled && effective_action == BandwidthScheduleAction::PauseQueue;
     let should_pause_queue = want_pause;
     // Do not silently unpause scheduler-paused GIDs while a manual speed override is active inside a pause_queue window.
     let hold_paused_for_override = inner.in_pause_window && manual_override && eval_is_pause;
@@ -384,9 +385,7 @@ fn decode_chunked_body(raw: &[u8]) -> Result<Vec<u8>, String> {
         }
         out.extend_from_slice(&raw[pos..chunk_end]);
         pos = chunk_end;
-        if pos.checked_add(2).is_some_and(|end| end <= raw.len())
-            && &raw[pos..pos + 2] == b"\r\n"
-        {
+        if pos.checked_add(2).is_some_and(|end| end <= raw.len()) && &raw[pos..pos + 2] == b"\r\n" {
             pos += 2;
         }
     }
@@ -452,7 +451,12 @@ fn parse_http_response(raw: &[u8], secret: &str) -> Result<Value, String> {
     Ok(parsed.get("result").cloned().unwrap_or(Value::Null))
 }
 
-fn aria2_rpc_call(port: u16, secret: &str, method: &str, extra_params: Vec<Value>) -> Result<Value, String> {
+fn aria2_rpc_call(
+    port: u16,
+    secret: &str,
+    method: &str,
+    extra_params: Vec<Value>,
+) -> Result<Value, String> {
     if port == 0 {
         return Err("aria2 daemon port is unavailable".to_string());
     }
@@ -471,7 +475,10 @@ fn aria2_rpc_call(port: u16, secret: &str, method: &str, extra_params: Vec<Value
         body
     );
     stream.write_all(req.as_bytes()).map_err(|err| {
-        redact_secret(&format!("Failed to write aria2 RPC request: {}", err), secret)
+        redact_secret(
+            &format!("Failed to write aria2 RPC request: {}", err),
+            secret,
+        )
     })?;
 
     let mut response = Vec::new();
@@ -521,12 +528,22 @@ fn aria2_tell_active_gids(port: u16, secret: &str) -> Result<Vec<String>, String
 }
 
 fn aria2_pause_gid(port: u16, secret: &str, gid: &str) -> Result<(), String> {
-    aria2_rpc_call(port, secret, "aria2.pause", vec![Value::String(gid.to_string())])?;
+    aria2_rpc_call(
+        port,
+        secret,
+        "aria2.pause",
+        vec![Value::String(gid.to_string())],
+    )?;
     Ok(())
 }
 
 fn aria2_unpause_gid(port: u16, secret: &str, gid: &str) -> Result<(), String> {
-    aria2_rpc_call(port, secret, "aria2.unpause", vec![Value::String(gid.to_string())])?;
+    aria2_rpc_call(
+        port,
+        secret,
+        "aria2.unpause",
+        vec![Value::String(gid.to_string())],
+    )?;
     Ok(())
 }
 
@@ -1043,12 +1060,18 @@ mod tests {
     fn test_scheduler_paused_gids_excludes_user_paused_tasks() {
         let state = BandwidthSchedulerState::default();
         // Suppose user paused "user-gid-1" earlier; scheduler only records active GIDs it paused.
-        record_paused_gids(&state, vec!["sched-gid-1".to_string(), "sched-gid-2".to_string()]);
+        record_paused_gids(
+            &state,
+            vec!["sched-gid-1".to_string(), "sched-gid-2".to_string()],
+        );
         let to_unpause: HashSet<String> = snapshot_paused_gids(&state).into_iter().collect();
         assert!(to_unpause.contains("sched-gid-1"));
         assert!(to_unpause.contains("sched-gid-2"));
         assert!(!to_unpause.contains("user-gid-1"));
-        remove_paused_gids(&state, &["sched-gid-1".to_string(), "sched-gid-2".to_string()]);
+        remove_paused_gids(
+            &state,
+            &["sched-gid-1".to_string(), "sched-gid-2".to_string()],
+        );
         assert!(snapshot_paused_gids(&state).is_empty());
     }
 
@@ -1107,7 +1130,9 @@ mod tests {
         );
 
         unpause_tracked_with(&state, |gid| match gid {
-            "transient-err" => Err("Failed to connect to aria2 RPC: connection refused".to_string()),
+            "transient-err" => {
+                Err("Failed to connect to aria2 RPC: connection refused".to_string())
+            }
             "stale-gid" => Err("aria2 RPC error: GID stale-gid is not found".to_string()),
             _ => Ok(()),
         });

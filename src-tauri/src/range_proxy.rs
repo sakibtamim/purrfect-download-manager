@@ -3590,15 +3590,24 @@ mod tests {
         let rev_after = state.client_cache_rev.load(Ordering::Acquire);
         assert!(rev_after > rev_before);
         let cache = state.client_cache.read().unwrap();
-        assert_eq!(cache.len(), 1, "stale direct client must be evicted on revision bump");
+        assert_eq!(
+            cache.len(),
+            1,
+            "stale direct client must be evicted on revision bump"
+        );
         assert!(cache.contains_key(&Some("p1".to_string())));
         drop(cache);
 
         // Ensure stale revision never downgrades cache.
-        state.client_cache_rev.store(rev_after + 5, Ordering::Release);
+        state
+            .client_cache_rev
+            .store(rev_after + 5, Ordering::Release);
         let _ = state
             .get_client_for_url("https://rr1---sn-test.googlevideo.com/videoplayback")
             .expect("call with older router rev");
-        assert_eq!(state.client_cache_rev.load(Ordering::Acquire), rev_after + 5);
+        assert_eq!(
+            state.client_cache_rev.load(Ordering::Acquire),
+            rev_after + 5
+        );
     }
 }

@@ -125,6 +125,7 @@ pub fn run() {
             }
 
             sidecars::prune_orphaned_cookie_files(app.handle());
+            sidecars::prune_orphaned_proxy_config_files(app.handle());
 
             if let Err(err) =
                 native_messaging::register_native_messaging_manifests(app.handle(), None)
@@ -213,9 +214,8 @@ pub fn run() {
                 .store("settings.json")
                 .ok()
                 .and_then(|store| store.get("bandwidthSchedule"));
-            scheduler_state.set_initial_config(scheduler::load_config_from_json(
-                initial_schedule.as_ref(),
-            ));
+            scheduler_state
+                .set_initial_config(scheduler::load_config_from_json(initial_schedule.as_ref()));
             app.manage(scheduler_state.clone());
 
             let aria2_port = aria2::start_aria2_daemon(

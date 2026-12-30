@@ -395,7 +395,13 @@ fn resolve_allowed_download_roots_from_parts(
     if let Some(cd) = configured_dir {
         push_unique_allowed_root(&mut roots, cd, home_dir, app_dirs);
     }
-    collect_configured_routing_dirs(category_folders, folder_rules, &mut roots, home_dir, app_dirs);
+    collect_configured_routing_dirs(
+        category_folders,
+        folder_rules,
+        &mut roots,
+        home_dir,
+        app_dirs,
+    );
     for dir in collect_persisted_meta_dirs(meta_entries, home_dir, app_dirs) {
         if !roots.contains(&dir) {
             roots.push(dir);
@@ -770,10 +776,7 @@ pub(crate) fn delete_sidecar_fragments_in_roots(
         );
     }
 
-    let stem = p
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or(file_name);
+    let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or(file_name);
 
     let entries = std::fs::read_dir(&canon_parent)
         .map_err(|e| format!("Failed to read target directory: {}", e))?;
@@ -1072,11 +1075,15 @@ fn validate_queue_file_path(
 
     let is_home_root = is_direct_home_dir(&canon_parent, home_dir);
     if !is_home_root && is_forbidden_download_root(&canon_parent, home_dir) {
-        return Err("Refusing to access queue file inside a restricted system directory.".to_string());
+        return Err(
+            "Refusing to access queue file inside a restricted system directory.".to_string(),
+        );
     }
     for app_dir in app_dirs {
         if is_path_inside_dir(&canon_parent, app_dir) || is_path_inside_dir(path, app_dir) {
-            return Err("Refusing to access queue file inside application data directory.".to_string());
+            return Err(
+                "Refusing to access queue file inside application data directory.".to_string(),
+            );
         }
     }
 
@@ -1239,7 +1246,11 @@ pub async fn import_queue_file(app: tauri::AppHandle) -> Result<Option<QueueFile
     use tauri_plugin_dialog::DialogExt;
 
     let app_dirs = collect_app_data_dirs(&app);
-    let home_dir = app.path().home_dir().ok().and_then(|p| p.canonicalize().ok());
+    let home_dir = app
+        .path()
+        .home_dir()
+        .ok()
+        .and_then(|p| p.canonicalize().ok());
 
     tauri::async_runtime::spawn_blocking(move || {
         let Some(picked) = app
@@ -1275,7 +1286,11 @@ pub async fn export_queue_file(
     }
 
     let app_dirs = collect_app_data_dirs(&app);
-    let home_dir = app.path().home_dir().ok().and_then(|p| p.canonicalize().ok());
+    let home_dir = app
+        .path()
+        .home_dir()
+        .ok()
+        .and_then(|p| p.canonicalize().ok());
 
     tauri::async_runtime::spawn_blocking(move || {
         let default_name = if fmt == "json" {
@@ -1972,7 +1987,10 @@ mod tests {
 
         assert!(read_bounded_queue_file(&link, &[], None).is_err());
         assert!(write_bounded_queue_file(&link, "overwrite", "txt", &[], None).is_err());
-        assert_eq!(fs::read_to_string(&target).unwrap(), "https://example.com/secret");
+        assert_eq!(
+            fs::read_to_string(&target).unwrap(),
+            "https://example.com/secret"
+        );
     }
 
     #[test]
@@ -2009,7 +2027,7 @@ mod tests {
         // Outside root must be rejected
         assert!(delete_sidecar_fragments_in_roots(
             outside_target.to_str().unwrap(),
-            &[dl_canon.clone()],
+            std::slice::from_ref(&dl_canon),
             None
         )
         .is_err());
@@ -2019,7 +2037,7 @@ mod tests {
         let traversal = dl_dir.join("..").join("outside").join("movie.mp4");
         assert!(delete_sidecar_fragments_in_roots(
             traversal.to_str().unwrap(),
-            &[dl_canon.clone()],
+            std::slice::from_ref(&dl_canon),
             None
         )
         .is_err());
@@ -2027,7 +2045,7 @@ mod tests {
         // Valid same-dir cleanup deletes only matching fragments
         let deleted = delete_sidecar_fragments_in_roots(
             main_file.to_str().unwrap(),
-            &[dl_canon.clone()],
+            std::slice::from_ref(&dl_canon),
             None,
         )
         .unwrap();
@@ -2191,7 +2209,10 @@ mod tests {
             &app_dirs,
         )
         .unwrap();
-        assert_eq!(validated, valid_dir.canonicalize().unwrap().to_string_lossy());
+        assert_eq!(
+            validated,
+            valid_dir.canonicalize().unwrap().to_string_lossy()
+        );
 
         #[cfg(unix)]
         {

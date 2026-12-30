@@ -659,7 +659,10 @@ pub(crate) fn start_aria2_daemon(
         log_buf.push(
             "info",
             "aria2",
-            &format!("Starting aria2 daemon ({}) on port {}", src_label, aria2_port),
+            &format!(
+                "Starting aria2 daemon ({}) on port {}",
+                src_label, aria2_port
+            ),
         );
     }
     let initial_spawn =
@@ -790,8 +793,8 @@ pub(crate) fn start_aria2_daemon(
                                 aria2_port
                             );
                             if let Some(log_buf) = app_handle_for_events
-                                .try_state::<crate::diagnostics::DiagnosticsLogBuffer>()
-                            {
+                                .try_state::<crate::diagnostics::DiagnosticsLogBuffer>(
+                            ) {
                                 log_buf.push(
                                     "info",
                                     "aria2",

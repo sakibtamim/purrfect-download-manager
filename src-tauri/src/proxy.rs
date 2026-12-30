@@ -177,15 +177,26 @@ impl ResolvedProxy {
                 )
             }
             (Some(u), None) if !u.is_empty() => {
-                format!("{}://{}@{}:{}", scheme, percent_encode_userinfo(u), host, self.port)
+                format!(
+                    "{}://{}@{}:{}",
+                    scheme,
+                    percent_encode_userinfo(u),
+                    host,
+                    self.port
+                )
             }
             _ => format!("{}://{}:{}", scheme, host, self.port),
         }
     }
 
     pub fn to_reqwest_proxy(&self) -> Result<reqwest::Proxy, String> {
-        let mut proxy = reqwest::Proxy::all(self.sanitized_url())
-            .map_err(|e| format!("Invalid proxy URL '{}': {}", self.sanitized_url(), redact_proxy_userinfo(&e.to_string())))?;
+        let mut proxy = reqwest::Proxy::all(self.sanitized_url()).map_err(|e| {
+            format!(
+                "Invalid proxy URL '{}': {}",
+                self.sanitized_url(),
+                redact_proxy_userinfo(&e.to_string())
+            )
+        })?;
         if let Some(ref user) = self.username {
             let pass = self.password.as_deref().unwrap_or("");
             if !user.is_empty() || !pass.is_empty() {
@@ -199,7 +210,8 @@ impl ResolvedProxy {
 fn percent_encode_userinfo(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for byte in input.bytes() {
-        let is_unreserved = byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~');
+        let is_unreserved =
+            byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~');
         if is_unreserved {
             out.push(byte as char);
         } else {
@@ -318,14 +330,20 @@ pub fn validate_proxy_entry(entry: &ProxyEntry, allow_local_proxy: bool) -> Resu
     }
 
     if entry.port == 0 {
-        return Err(format!("Proxy '{}': port must be between 1 and 65535", entry.name));
+        return Err(format!(
+            "Proxy '{}': port must be between 1 and 65535",
+            entry.name
+        ));
     }
 
     let host_raw = entry.host.trim();
     if host_raw.is_empty() {
         return Err(format!("Proxy '{}': host must not be empty", entry.name));
     }
-    if host_raw.chars().any(|c| c.is_whitespace() || c.is_control()) {
+    if host_raw
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control())
+    {
         return Err(format!(
             "Proxy '{}': host must not contain whitespace or control characters",
             entry.name
@@ -445,10 +463,20 @@ pub fn validate_proxy_config(config: &ProxyConfig) -> Result<(), String> {
     }
 
     if config.default_mode == ProxyDefaultMode::Proxy {
-        if let Some(ref pid) = config.default_proxy_id {
-            if !pid.trim().is_empty() && !seen_ids.contains(pid.as_str()) {
-                return Err(format!("Default proxy ID '{}' does not exist", pid));
+        let pid = config.default_proxy_id.as_deref().map(str::trim);
+        match pid {
+            Some(id) if !id.is_empty() => {
+                if !seen_ids.contains(id) {
+                    return Err(format!("Default proxy ID '{}' does not exist", id));
+                }
             }
+            _ if config.enabled => {
+                return Err(
+                    "Default proxy ID is required when defaultMode is 'proxy' and proxy routing is enabled"
+                        .to_string(),
+                );
+            }
+            _ => {}
         }
     }
 
@@ -456,7 +484,9 @@ pub fn validate_proxy_config(config: &ProxyConfig) -> Result<(), String> {
 }
 
 /// Checks raw JSON before typed deserialization so `socks5` yields a clear Gate G3 message.
-pub fn parse_and_validate_proxy_config_json(raw: &serde_json::Value) -> Result<ProxyConfig, String> {
+pub fn parse_and_validate_proxy_config_json(
+    raw: &serde_json::Value,
+) -> Result<ProxyConfig, String> {
     if let Some(proxies) = raw.get("proxies").and_then(|v| v.as_array()) {
         for p in proxies {
             if let Some(proto) = p.get("protocol").and_then(|v| v.as_str()) {
@@ -493,7 +523,9 @@ pub fn match_domain_pattern(pattern: &str, host: &str) -> bool {
             return false;
         }
         // Matches subdomains like `sub.example.com` or `a.b.example.com`, not `notexample.com`
-        h.len() > suffix.len() + 1 && h.ends_with(suffix) && h.as_bytes()[h.len() - suffix.len() - 1] == b'.'
+        h.len() > suffix.len() + 1
+            && h.ends_with(suffix)
+            && h.as_bytes()[h.len() - suffix.len() - 1] == b'.'
     } else {
         h == pat
     }
@@ -579,7 +611,11 @@ pub(crate) fn resolve_checked_upstream_addrs(
     port: u16,
     allow_local_proxy: bool,
 ) -> Result<Vec<SocketAddr>, String> {
-    let addrs: Vec<SocketAddr> = (host, port)
+    let lookup_host = host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.');
+    let addrs: Vec<SocketAddr> = (lookup_host, port)
         .to_socket_addrs()
         .map_err(|e| format!("Failed to resolve upstream proxy host: {}", e))?
         .collect();
@@ -653,7 +689,8 @@ fn handle_forwarder_connection(
                     break pos;
                 }
                 if buf.len() > MAX_FORWARDER_HEAD_BYTES {
-                    let _ = client.write_all(b"HTTP/1.1 431 Request Header Fields Too Large\r\n\r\n");
+                    let _ =
+                        client.write_all(b"HTTP/1.1 431 Request Header Fields Too Large\r\n\r\n");
                     return;
                 }
             }
@@ -829,7 +866,10 @@ fn spawn_forwarder(proxy: &ResolvedProxy, revision: u64) -> Result<ForwarderInst
     let auth_header = if proxy.has_credentials() {
         let user = proxy.username.as_deref().unwrap_or("");
         let pass = proxy.password.as_deref().unwrap_or("");
-        Some(format!("Basic {}", base64_encode(format!("{}:{}", user, pass).as_bytes())))
+        Some(format!(
+            "Basic {}",
+            base64_encode(format!("{}:{}", user, pass).as_bytes())
+        ))
     } else {
         None
     };
@@ -946,7 +986,11 @@ impl ProxyRouterState {
         validate_proxy_id(proxy_id)?;
         let normalized_user = username.and_then(|u| {
             let t = u.trim().to_string();
-            if t.is_empty() { None } else { Some(t) }
+            if t.is_empty() {
+                None
+            } else {
+                Some(t)
+            }
         });
         if let Some(ref u) = normalized_user {
             if u.chars().any(|c| c.is_control()) || u.contains(':') {
@@ -1018,11 +1062,7 @@ impl ProxyRouterState {
     }
 
     fn build_status_with_rev(&self, revision: u64) -> ProxyConfigStatus {
-        let mut config = self
-            .config
-            .read()
-            .map(|g| g.clone())
-            .unwrap_or_default();
+        let mut config = self.config.read().map(|g| g.clone()).unwrap_or_default();
         let creds = self.credentials.read().ok();
         for entry in &mut config.proxies {
             let has_pw = creds
@@ -1047,8 +1087,12 @@ impl ProxyRouterState {
         &self,
         target_url: &str,
     ) -> Result<(Option<ResolvedProxy>, u64), String> {
-        let parsed = reqwest::Url::parse(target_url.trim())
-            .map_err(|e| format!("Invalid target URL: {}", redact_proxy_userinfo(&e.to_string())))?;
+        let parsed = reqwest::Url::parse(target_url.trim()).map_err(|e| {
+            format!(
+                "Invalid target URL: {}",
+                redact_proxy_userinfo(&e.to_string())
+            )
+        })?;
         let Some(host) = parsed.host_str() else {
             return Ok((None, self.revision()));
         };
@@ -1142,9 +1186,10 @@ impl ProxyRouterState {
     }
 
     pub fn ensure_aria2_forwarder(&self, proxy: &ResolvedProxy) -> Result<String, String> {
-        if proxy.protocol == ProxyProtocol::Https && proxy.has_credentials() {
+        if proxy.protocol == ProxyProtocol::Https {
             return Err(
-                "Authenticated HTTPS-upstream proxies for aria2c require a TLS proxy feature gate; use an HTTP proxy for aria2c downloads.".to_string(),
+                "HTTPS-upstream proxies are not supported by aria2c (it does not speak TLS to proxies); use an HTTP proxy for aria2c downloads."
+                    .to_string(),
             );
         }
         if !proxy.has_credentials() {
@@ -1434,7 +1479,10 @@ mod tests {
             let n = sock.read(&mut buf).expect("read request");
             let req = String::from_utf8_lossy(&buf[..n]);
             for line in req.lines() {
-                if line.to_ascii_lowercase().starts_with("proxy-authorization:") {
+                if line
+                    .to_ascii_lowercase()
+                    .starts_with("proxy-authorization:")
+                {
                     *captured_for_thread.lock().unwrap() = line.to_string();
                 }
             }
@@ -1452,7 +1500,9 @@ mod tests {
             allow_local_proxy: true,
         };
 
-        let fwd_url = state.ensure_aria2_forwarder(&proxy).expect("start forwarder");
+        let fwd_url = state
+            .ensure_aria2_forwarder(&proxy)
+            .expect("start forwarder");
         assert!(!fwd_url.contains("alice"));
         assert!(!fwd_url.contains("pw123"));
         assert!(fwd_url.starts_with("http://127.0.0.1:"));
@@ -1468,7 +1518,10 @@ mod tests {
         assert!(resp.ends_with("ok"));
 
         upstream_thread.join().expect("upstream join");
-        let expected = format!("Proxy-Authorization: Basic {}", base64_encode(b"alice:pw123"));
+        let expected = format!(
+            "Proxy-Authorization: Basic {}",
+            base64_encode(b"alice:pw123")
+        );
         assert_eq!(*captured_auth.lock().unwrap(), expected);
 
         state.shutdown_all_forwarders();
@@ -1476,7 +1529,13 @@ mod tests {
 
     #[test]
     fn test_obfuscated_ip_hosts_and_dns_guard_rejected() {
-        for bad_host in ["2130706433", "0x7f000001", "127.1", "0177.0.0.1", "bad host"] {
+        for bad_host in [
+            "2130706433",
+            "0x7f000001",
+            "127.1",
+            "0177.0.0.1",
+            "bad host",
+        ] {
             let entry = sample_proxy("p", bad_host, 8080, 1);
             assert!(
                 validate_proxy_entry(&entry, false).is_err(),
@@ -1486,18 +1545,82 @@ mod tests {
         }
         assert!(resolve_checked_upstream_addrs("127.0.0.1", 8080, false).is_err());
         assert!(resolve_checked_upstream_addrs("127.0.0.1", 8080, true).is_ok());
+        assert!(resolve_checked_upstream_addrs("[::1]", 8080, false).is_err());
+        assert!(resolve_checked_upstream_addrs("[::1]", 8080, true).is_ok());
+    }
+
+    #[test]
+    fn test_https_proxy_rejected_unconditionally_for_aria2c() {
+        let state = ProxyRouterState::default();
+        let unauth_https = ResolvedProxy {
+            id: "h1".to_string(),
+            protocol: ProxyProtocol::Https,
+            host: "127.0.0.1".to_string(),
+            port: 8443,
+            username: None,
+            password: None,
+            allow_local_proxy: true,
+        };
+        let auth_https = ResolvedProxy {
+            id: "h2".to_string(),
+            protocol: ProxyProtocol::Https,
+            host: "127.0.0.1".to_string(),
+            port: 8443,
+            username: Some("alice".to_string()),
+            password: Some("secret".to_string()),
+            allow_local_proxy: true,
+        };
+        assert!(state.ensure_aria2_forwarder(&unauth_https).is_err());
+        assert!(state.ensure_aria2_forwarder(&auth_https).is_err());
+    }
+
+    #[test]
+    fn test_default_mode_proxy_requires_default_proxy_id_when_enabled() {
+        let mut cfg = ProxyConfig {
+            enabled: true,
+            allow_local_proxy: false,
+            default_mode: ProxyDefaultMode::Proxy,
+            default_proxy_id: None,
+            proxies: vec![sample_proxy("p1", "1.1.1.1", 8080, 1)],
+            rules: vec![],
+        };
+        assert!(validate_proxy_config(&cfg).is_err());
+
+        cfg.default_proxy_id = Some("   ".to_string());
+        assert!(validate_proxy_config(&cfg).is_err());
+
+        cfg.enabled = false;
+        assert!(validate_proxy_config(&cfg).is_ok());
+
+        cfg.enabled = true;
+        cfg.default_proxy_id = Some("p1".to_string());
+        assert!(validate_proxy_config(&cfg).is_ok());
     }
 
     #[test]
     fn test_forwarder_security_checks_and_strict_status() {
-        assert!(has_disallowed_browser_origin_headers(&["Origin: http://evil.example"]));
-        assert!(has_disallowed_browser_origin_headers(&["Sec-Fetch-Site: cross-site"]));
-        assert!(has_disallowed_browser_origin_headers(&["Sec-Fetch-Mode: cors"]));
-        assert!(!has_disallowed_browser_origin_headers(&["Referer: https://example.com/"]));
-        assert!(!has_disallowed_browser_origin_headers(&["Host: example.com"]));
+        assert!(has_disallowed_browser_origin_headers(&[
+            "Origin: http://evil.example"
+        ]));
+        assert!(has_disallowed_browser_origin_headers(&[
+            "Sec-Fetch-Site: cross-site"
+        ]));
+        assert!(has_disallowed_browser_origin_headers(&[
+            "Sec-Fetch-Mode: cors"
+        ]));
+        assert!(!has_disallowed_browser_origin_headers(&[
+            "Referer: https://example.com/"
+        ]));
+        assert!(!has_disallowed_browser_origin_headers(&[
+            "Host: example.com"
+        ]));
 
-        assert!(is_http_status_200("HTTP/1.1 200 Connection Established\r\n\r\n"));
-        assert!(!is_http_status_200("HTTP/1.1 403 Error 200 Not Allowed\r\n\r\n"));
+        assert!(is_http_status_200(
+            "HTTP/1.1 200 Connection Established\r\n\r\n"
+        ));
+        assert!(!is_http_status_200(
+            "HTTP/1.1 403 Error 200 Not Allowed\r\n\r\n"
+        ));
         assert!(!is_http_status_200("HTTP/1.1 2000 Weird\r\n\r\n"));
 
         // Verify symlink credential file is refused
@@ -1531,13 +1654,15 @@ mod tests {
         let fwd_port: u16 = fwd_url.rsplit(':').next().unwrap().parse().unwrap();
 
         let mut c1 = TcpStream::connect(("127.0.0.1", fwd_port)).unwrap();
-        c1.write_all(b"GET http://example.com/ HTTP/1.1\r\nOrigin: http://evil.com\r\n\r\n").unwrap();
+        c1.write_all(b"GET http://example.com/ HTTP/1.1\r\nOrigin: http://evil.com\r\n\r\n")
+            .unwrap();
         let mut r1 = String::new();
         c1.read_to_string(&mut r1).unwrap();
         assert!(r1.contains("403 Forbidden"));
 
         let mut c2 = TcpStream::connect(("127.0.0.1", fwd_port)).unwrap();
-        c2.write_all(b"GET http://example.com/ HTTP/1.1\r\nX-Smuggle: a\nb\r\n\r\n").unwrap();
+        c2.write_all(b"GET http://example.com/ HTTP/1.1\r\nX-Smuggle: a\nb\r\n\r\n")
+            .unwrap();
         let mut r2 = String::new();
         c2.read_to_string(&mut r2).unwrap();
         assert!(r2.contains("400 Bad Request"));
@@ -1553,7 +1678,9 @@ mod tests {
             crate::bridge::generate_ephemeral_token().unwrap()
         ));
         state.init_with_config(ProxyConfig::default(), tmp_dir.join("creds.json"));
-        let err = state.set_credential("p1", None, "secret".to_string()).unwrap_err();
+        let err = state
+            .set_credential("p1", None, "secret".to_string())
+            .unwrap_err();
         assert!(err.contains("Username is required"));
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }

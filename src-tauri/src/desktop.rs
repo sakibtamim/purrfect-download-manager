@@ -406,7 +406,10 @@ pub(crate) fn build_post_queue_command(
             }
             #[cfg(target_os = "macos")]
             {
-                Some(("osascript", &["-e", "tell app \"System Events\" to shut down"]))
+                Some((
+                    "osascript",
+                    &["-e", "tell app \"System Events\" to shut down"],
+                ))
             }
             #[cfg(target_os = "windows")]
             {
@@ -466,8 +469,9 @@ pub async fn execute_post_queue_action(
         let output = match run_command(program) {
             Ok(out) => out,
             Err(err) if cfg!(target_os = "linux") && err.kind() == std::io::ErrorKind::NotFound => {
-                run_command("/usr/bin/systemctl")
-                    .map_err(|fallback_err| format!("Failed to invoke systemctl: {}", fallback_err))?
+                run_command("/usr/bin/systemctl").map_err(|fallback_err| {
+                    format!("Failed to invoke systemctl: {}", fallback_err)
+                })?
             }
             Err(err) => return Err(format!("Failed to invoke {}: {}", program, err)),
         };
@@ -1203,7 +1207,10 @@ mod tests {
         {
             assert_eq!(
                 build_post_queue_command(PostQueueAction::Sleep),
-                Some(("rundll32.exe", &["powrprof.dll,SetSuspendState", "0,1,0"][..]))
+                Some((
+                    "rundll32.exe",
+                    &["powrprof.dll,SetSuspendState", "0,1,0"][..]
+                ))
             );
             assert_eq!(
                 build_post_queue_command(PostQueueAction::Shutdown),

@@ -180,14 +180,12 @@ pub(crate) fn build_reqwest_client_with_proxy(
             .dns_resolver(Arc::new(PublicIpOnlyResolver));
     }
 
-    builder
-        .build()
-        .map_err(|e| {
-            format!(
-                "Failed to build public HTTP client: {}",
-                crate::proxy::redact_proxy_userinfo(&e.to_string())
-            )
-        })
+    builder.build().map_err(|e| {
+        format!(
+            "Failed to build public HTTP client: {}",
+            crate::proxy::redact_proxy_userinfo(&e.to_string())
+        )
+    })
 }
 
 pub(crate) fn validate_public_url_syntax(raw_url: &str) -> Result<reqwest::Url, String> {
