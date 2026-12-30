@@ -3,6 +3,7 @@
 import { useState, useEffect, useMemo } from "react";
 import { AlertCircle, Film, ListVideo, Loader2, Upload, List } from "lucide-react";
 import { useAppStore } from "@/store";
+import { formatInvokeError } from "@/lib/diagnostics";
 import { isTauri } from "@/lib/platform";
 import { ytdlpClient } from "@/lib/ytdlpClient";
 import {
@@ -176,7 +177,7 @@ export function AddDownloadModal() {
       resetForm();
       setOpen(false);
     } catch (error) {
-      setFormError(error instanceof Error ? error.message : "Failed to add download.");
+      setFormError(formatInvokeError(error, "Failed to add download."));
     } finally {
       setIsSubmitting(false);
     }
@@ -215,7 +216,7 @@ export function AddDownloadModal() {
       resetForm();
       setOpen(false);
     } catch (error) {
-      setFormError(error instanceof Error ? error.message : "Failed to extract media info.");
+      setFormError(formatInvokeError(error, "Failed to extract media info."));
     } finally {
       setIsExtracting(false);
     }
@@ -240,7 +241,7 @@ export function AddDownloadModal() {
       resetForm();
       setOpen(false);
     } catch (error) {
-      setFormError(error instanceof Error ? error.message : "Failed to extract playlist info.");
+      setFormError(formatInvokeError(error, "Failed to extract playlist info."));
     } finally {
       setIsExtractingPlaylist(false);
     }

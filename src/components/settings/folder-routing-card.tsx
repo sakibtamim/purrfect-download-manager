@@ -12,6 +12,7 @@ import {
   X,
 } from "lucide-react";
 import { useDownloadStore } from "@/store/downloadStore";
+import { formatInvokeError } from "@/lib/diagnostics";
 import { isTauri } from "@/lib/platform";
 import { Switch } from "@/components/ui/switch";
 import { Input } from "@/components/ui/input";
@@ -119,8 +120,7 @@ export function FolderRoutingCard() {
           try {
             await invoke<string>("validate_download_folder", { path: p });
           } catch (err) {
-            nextInvalid[p] =
-              err instanceof Error ? err.message : typeof err === "string" ? err : "Folder unavailable";
+            nextInvalid[p] = formatInvokeError(err, "Folder unavailable");
           }
         }
         if (active) {
@@ -158,9 +158,7 @@ export function FolderRoutingCard() {
       clearInvalidPath(canonical);
       await setCategoryFolder(category, canonical);
     } catch (err) {
-      setError(
-        err instanceof Error ? err.message : typeof err === "string" ? err : "Failed to set category folder."
-      );
+      setError(formatInvokeError(err, "Failed to set category folder."));
     }
   };
 
@@ -169,7 +167,7 @@ export function FolderRoutingCard() {
     try {
       await setCategoryFolder(category, "");
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to clear category folder.");
+      setError(formatInvokeError(err, "Failed to clear category folder."));
     }
   };
 
@@ -182,9 +180,7 @@ export function FolderRoutingCard() {
       clearInvalidPath(canonical);
       setNewTargetDir(canonical);
     } catch (err) {
-      setError(
-        err instanceof Error ? err.message : typeof err === "string" ? err : "Invalid target folder."
-      );
+      setError(formatInvokeError(err, "Invalid target folder."));
     }
   };
 
@@ -214,9 +210,7 @@ export function FolderRoutingCard() {
       setNewPattern("");
       setNewTargetDir("");
     } catch (err) {
-      setError(
-        err instanceof Error ? err.message : typeof err === "string" ? err : "Failed to add routing rule."
-      );
+      setError(formatInvokeError(err, "Failed to add routing rule."));
     }
   };
 
@@ -225,7 +219,7 @@ export function FolderRoutingCard() {
     try {
       await setFolderRules(folderRules.map((r) => (r.id === id ? { ...r, enabled } : r)));
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to update routing rule.");
+      setError(formatInvokeError(err, "Failed to update routing rule."));
     }
   };
 
@@ -240,9 +234,7 @@ export function FolderRoutingCard() {
         folderRules.map((r) => (r.id === rule.id ? { ...r, targetDir: canonical } : r))
       );
     } catch (err) {
-      setError(
-        err instanceof Error ? err.message : typeof err === "string" ? err : "Invalid target folder."
-      );
+      setError(formatInvokeError(err, "Invalid target folder."));
     }
   };
 
@@ -251,7 +243,7 @@ export function FolderRoutingCard() {
     try {
       await setFolderRules(folderRules.filter((r) => r.id !== id));
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to remove routing rule.");
+      setError(formatInvokeError(err, "Failed to remove routing rule."));
     }
   };
 
@@ -263,7 +255,7 @@ export function FolderRoutingCard() {
       setTemplateDraft(null);
       setTemplateSavedMsg("Saved");
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to save filename template.");
+      setError(formatInvokeError(err, "Failed to save filename template."));
     }
   };
 
@@ -275,7 +267,7 @@ export function FolderRoutingCard() {
       await setFilenameTemplate("");
       setTemplateSavedMsg("Cleared");
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to clear filename template.");
+      setError(formatInvokeError(err, "Failed to clear filename template."));
     }
   };
 
@@ -303,7 +295,7 @@ export function FolderRoutingCard() {
             onCheckedChange={(checked) => {
               setError("");
               void setAutoRouteByCategory(checked).catch((err) => {
-                setError(err instanceof Error ? err.message : "Failed to toggle auto-routing.");
+                setError(formatInvokeError(err, "Failed to toggle auto-routing."));
               });
             }}
             aria-label="Toggle auto-route downloads by category"

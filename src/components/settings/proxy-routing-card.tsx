@@ -3,6 +3,7 @@
 import { useState, useEffect } from "react";
 import { AlertCircle, Check, Plus, Shield, Trash2, Waypoints } from "lucide-react";
 import { useDownloadStore } from "@/store/downloadStore";
+import { formatInvokeError } from "@/lib/diagnostics";
 import { isTauri } from "@/lib/platform";
 import { Switch } from "@/components/ui/switch";
 import { Input } from "@/components/ui/input";
@@ -12,11 +13,20 @@ import {
   previewProxyMatch,
   validateProxyConfig,
   type ProxyConfig,
+  type ProxyConfigStatus,
   type ProxyDefaultMode,
   type ProxyEntry,
   type ProxyProtocol,
   type ProxyRule,
 } from "@/lib/proxyConfig";
+
+function formatCredentialBackendLabel(backend: string | null): string {
+  if (backend === "file-0600") {
+    return "Stored (0600 file — OS keychain unavailable)";
+  }
+  const trimmed = backend?.trim();
+  return trimmed ? `Stored (${trimmed})` : "Stored";
+}
 
 function makeId(prefix: string): string {
   return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
@@ -34,10 +44,30 @@ export function ProxyRoutingCard() {
 
   const [passwordDrafts, setPasswordDrafts] = useState<Record<string, string>>({});
   const [deletedProxyIds, setDeletedProxyIds] = useState<string[]>([]);
+  const [credentialBackend, setCredentialBackend] = useState<string | null>(null);
   const [previewInput, setPreviewInput] = useState("https://cdn.example.com/file.zip");
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
   const [savedNotice, setSavedNotice] = useState(false);
+
+  useEffect(() => {
+    if (!isTauri()) return;
+    let active = true;
+    import("@tauri-apps/api/core")
+      .then(({ invoke }) => invoke<ProxyConfigStatus>("get_proxy_config_status"))
+      .then((status) => {
+        if (!active || !status) return;
+        if (typeof status.credentialBackend === "string") {
+          setCredentialBackend(status.credentialBackend);
+        }
+      })
+      .catch((err) => {
+        console.warn("Failed to read proxy credential backend status:", err);
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   useEffect(() => {
     if (!savedNotice) return;
@@ -111,6 +141,20 @@ export function ProxyRoutingCard() {
     }));
   };
 
+  const refreshProxyStatus = async (
+    invoke: <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>
+  ): Promise<boolean> => {
+    const status = await invoke<ProxyConfigStatus>("get_proxy_config_status");
+    if (typeof status?.credentialBackend === "string") {
+      setCredentialBackend(status.credentialBackend);
+    }
+    if (status?.config) {
+      useDownloadStore.setState({ proxyConfig: status.config });
+      return true;
+    }
+    return false;
+  };
+
   const handleSave = async () => {
     const validationErr = validateProxyConfig(draft);
     if (validationErr) {
@@ -119,12 +163,16 @@ export function ProxyRoutingCard() {
     }
     setSaving(true);
     setError("");
+    let configSaved = false;
     try {
       await setProxyConfig(draft);
+      configSaved = true;
       if (isTauri()) {
         const { invoke } = await import("@tauri-apps/api/core");
-        for (const deletedId of deletedProxyIds) {
+        const pendingDeleted = [...deletedProxyIds];
+        for (const deletedId of pendingDeleted) {
           await invoke("delete_proxy_credential", { proxyId: deletedId });
+          setDeletedProxyIds((prev) => prev.filter((id) => id !== deletedId));
         }
         for (const [proxyId, password] of Object.entries(passwordDrafts)) {
           if (!password) continue;
@@ -135,18 +183,31 @@ export function ProxyRoutingCard() {
             username: entry.username || null,
             password,
           });
+          setPasswordDrafts((prev) => {
+            const next = { ...prev };
+            delete next[proxyId];
+            return next;
+          });
         }
-        const status = await invoke<{ config: ProxyConfig }>("get_proxy_config_status");
-        if (status?.config) {
-          useDownloadStore.setState({ proxyConfig: status.config });
-        }
+        await refreshProxyStatus(invoke);
       }
       setDeletedProxyIds([]);
       setPasswordDrafts({});
       setEditedDraft(null);
       setSavedNotice(true);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to save proxy routing settings.");
+      if (configSaved && isTauri()) {
+        try {
+          const { invoke } = await import("@tauri-apps/api/core");
+          const synced = await refreshProxyStatus(invoke);
+          if (synced) {
+            setEditedDraft(null);
+          }
+        } catch (refreshErr) {
+          console.warn("Failed to refresh proxy status after partial save:", refreshErr);
+        }
+      }
+      setError(formatInvokeError(err, "Failed to save proxy routing settings."));
     } finally {
       setSaving(false);
     }
@@ -335,7 +396,7 @@ export function ProxyRoutingCard() {
                   {proxy.hasPassword && (
                     <span className="inline-flex items-center gap-1 rounded-md border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 text-[10px] font-medium text-emerald-600 dark:text-emerald-400">
                       <Shield className="h-3 w-3" />
-                      Stored (0600 file — OS keychain unavailable)
+                      {formatCredentialBackendLabel(credentialBackend)}
                     </span>
                   )}
                 </div>

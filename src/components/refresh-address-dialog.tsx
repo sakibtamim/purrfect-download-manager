@@ -3,6 +3,7 @@
 import { useState } from "react";
 import { ChevronDown, ChevronRight, Link2, ShieldAlert } from "lucide-react";
 import type { Aria2Download } from "@/lib/aria2Client";
+import { formatInvokeError } from "@/lib/diagnostics";
 import { getDownloadFileName } from "@/lib/downloadUiHelpers";
 import { isSafeHttpUrl, sanitizeHeaderLines } from "@/lib/utils";
 import { LOOPBACK_RANGE_PROXY_RE } from "@/store/slices/rangeProxyHelpers";
@@ -141,7 +142,7 @@ function RefreshAddressDialogBody({
       onClose();
     } catch (err) {
       setErrorMessage(
-        err instanceof Error ? err.message : "Failed to refresh download address."
+        formatInvokeError(err, "Failed to refresh download address.")
       );
     } finally {
       setIsSubmitting(false);

@@ -99,4 +99,23 @@ describe('proxyConfig', () => {
     expect(validateProxyConfig(bad as ProxyConfig)).toContain('unknown proxy');
     expect(normalizeProxyConfig(bad)).toEqual(DEFAULT_PROXY_CONFIG);
   });
+
+  it('rejects defaultMode "proxy" with empty defaultProxyId when enabled', () => {
+    const missingDefault: ProxyConfig = {
+      enabled: true,
+      allowLocalProxy: false,
+      defaultMode: 'proxy',
+      defaultProxyId: '   ',
+      proxies: [publicProxy],
+      rules: [],
+    };
+    expect(validateProxyConfig(missingDefault)).toContain('Default proxy is required');
+
+    const disabledMissingDefault: ProxyConfig = {
+      ...missingDefault,
+      enabled: false,
+      defaultProxyId: undefined,
+    };
+    expect(validateProxyConfig(disabledMissingDefault)).toBeNull();
+  });
 });

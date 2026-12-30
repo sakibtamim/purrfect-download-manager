@@ -11,6 +11,7 @@ import {
   Square,
 } from "lucide-react";
 import { useAppStore } from "@/store";
+import { formatInvokeError } from "@/lib/diagnostics";
 import {
   parseResolutionHeight,
   ytdlpClient,
@@ -324,7 +325,7 @@ function PlaylistDownloadDialogContent({
             );
           } catch (err) {
             failedIds.add(entry.id);
-            const reason = err instanceof Error ? err.message : "Failed to queue item";
+            const reason = formatInvokeError(err, "Failed to queue item");
             failureMessages.push(`${entry.title}: ${reason}`);
           } finally {
             finishedCount += 1;

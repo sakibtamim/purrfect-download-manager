@@ -616,7 +616,8 @@ describe('ConfirmDownloadModal submission guard & format_id selection', () => {
     const html = renderToStaticMarkup(React.createElement(ConfirmDownloadModal));
     expect(html).toContain('Duplicate Detected');
     expect(html).toContain('Download Anyway (Rename)');
-    expect(html).toContain('Replace Existing');
+    expect(html).toContain('Replace List Entry');
+    expect(html).toContain('previous file stays on disk');
 
     mockStoreState.stagedDownload = {
       ...mockStoreState.stagedDownload,

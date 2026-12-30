@@ -14,6 +14,7 @@ import { DriveQuickPicker } from "@/components/drive-quick-picker";
 import { FolderOpen, AlertCircle, AlertTriangle, Check } from "lucide-react";
 import { type DetectedChecksum, type SystemDrive, parseContentDispositionFilename, isPublicHttpUrl, isSafeHttpUrl, sanitizeHeaderLines } from "@/lib/utils";
 import { formatBytes, revealDownloadInFolder } from "@/lib/downloadUiHelpers";
+import { formatInvokeError } from "@/lib/diagnostics";
 import { loadSystemDrives } from "@/lib/drivePicker";
 import { resolveTargetDownloadDir } from "@/lib/folderRouting";
 import { applyFilenameTemplate } from "@/lib/filenameTemplate";
@@ -438,7 +439,7 @@ function ConfirmDownloadDialogContent({ stagedDownload, onClose }: ConfirmDownlo
         }
       }
     } catch (err) {
-      setSubmitError(err instanceof Error ? err.message : "Failed to start download.");
+      setSubmitError(formatInvokeError(err, "Failed to start download."));
     } finally {
       isSubmittingRef.current = false;
       setIsSubmitting(false);
@@ -478,8 +479,9 @@ function ConfirmDownloadDialogContent({ stagedDownload, onClose }: ConfirmDownlo
                 <p className="text-[11px] opacity-90">
                   Matches an existing {duplicateMatch.status} download by{" "}
                   {duplicateMatch.matchReason === "url" ? "URL" : "name and size"}.
-                  {isReplacingCurrent &&
-                    " Will replace existing entry on confirm."}
+                  {isReplacingCurrent
+                    ? " Will remove the previous list entry on confirm (the previous file stays on disk)."
+                    : " Replace List Entry removes only the old entry; the previous file stays on disk."}
                 </p>
               </div>
             </div>
@@ -507,7 +509,7 @@ function ConfirmDownloadDialogContent({ stagedDownload, onClose }: ConfirmDownlo
                 }
                 className="h-6 px-2 text-[11px]"
               >
-                Replace Existing
+                Replace List Entry
               </Button>
               {duplicateMatch.filePath && isTauri() && (
                 <Button

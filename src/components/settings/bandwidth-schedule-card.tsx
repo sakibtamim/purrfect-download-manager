@@ -3,6 +3,7 @@
 import { useState, useEffect } from "react";
 import { AlertCircle, CalendarClock, Plus, Trash2, Check } from "lucide-react";
 import { useDownloadStore } from "@/store/downloadStore";
+import { formatInvokeError } from "@/lib/diagnostics";
 import { Switch } from "@/components/ui/switch";
 import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
@@ -100,7 +101,7 @@ export function BandwidthScheduleCard() {
       setEditedDraft(null);
       setSavedNotice(true);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to save bandwidth schedule.");
+      setError(formatInvokeError(err, "Failed to save bandwidth schedule."));
     } finally {
       setSaving(false);
     }

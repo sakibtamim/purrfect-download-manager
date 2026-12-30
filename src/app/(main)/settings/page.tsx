@@ -40,6 +40,7 @@ import {
   type LucideIcon,
 } from "lucide-react";
 import { loadSystemDrives } from "@/lib/drivePicker";
+import { formatInvokeError } from "@/lib/diagnostics";
 import { cn, type SystemDrive } from "@/lib/utils";
 
 type ThemeMode = "dark" | "light" | "system";
@@ -145,7 +146,7 @@ export default function SettingsPage() {
     try {
       await setDefaultDownloadDir(dir);
     } catch (err) {
-      setSettingsError(err instanceof Error ? err.message : "Failed to update default download directory.");
+      setSettingsError(formatInvokeError(err, "Failed to update default download directory."));
     }
   };
 
@@ -154,7 +155,7 @@ export default function SettingsPage() {
     try {
       await setMaxConcurrentDownloads(value);
     } catch (err) {
-      setSettingsError(err instanceof Error ? err.message : "Failed to update max concurrent downloads.");
+      setSettingsError(formatInvokeError(err, "Failed to update max concurrent downloads."));
     }
   };
 
@@ -163,7 +164,7 @@ export default function SettingsPage() {
     try {
       await setSplitConnections(value);
     } catch (err) {
-      setSettingsError(err instanceof Error ? err.message : "Failed to update split connections.");
+      setSettingsError(formatInvokeError(err, "Failed to update split connections."));
     }
   };
 
@@ -181,7 +182,7 @@ export default function SettingsPage() {
       }
     } catch (e) {
       console.error("Failed to open dialog", e);
-      setSettingsError(e instanceof Error ? e.message : "Failed to open folder picker.");
+      setSettingsError(formatInvokeError(e, "Failed to open folder picker."));
     }
   };
 

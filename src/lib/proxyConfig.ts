@@ -130,8 +130,15 @@ export function validateProxyConfig(config: ProxyConfig): string | null {
     }
   }
 
-  if (config.defaultMode === 'proxy' && config.defaultProxyId && !seenIds.has(config.defaultProxyId)) {
-    return `Default proxy "${config.defaultProxyId}" does not exist.`;
+  if (config.defaultMode === 'proxy') {
+    const defaultId = config.defaultProxyId?.trim();
+    if (defaultId) {
+      if (!seenIds.has(defaultId)) {
+        return `Default proxy "${defaultId}" does not exist.`;
+      }
+    } else if (config.enabled) {
+      return 'Default proxy is required when defaultMode is "proxy" and proxy routing is enabled.';
+    }
   }
 
   return null;
