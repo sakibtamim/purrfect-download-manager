@@ -15,7 +15,22 @@
 - **SSRF Protection**: DNS-resolving outbound URL validation blocking loopback, private, and link-local IP ranges.
 - **Repo & Rules Hygiene**: Removed 8 unreferenced `public/` assets, `test_server.js`, and unused `types/` declarations; scoped task-specific `.agents/rules/` to `trigger: manual`; aligned `tsconfig.json`/`eslint.config.mjs` ignores and synced docs.
 
-### Empirical Quality Baseline
+### Empirical Quality Baseline (Milestone 2 / Audit Hardening)
 - **Automated Tests**: 252+ Vitest tests (`pnpm test`) and 63+ Rust tests (`cargo test --manifest-path src-tauri/Cargo.toml`).
 - **Static Quality**: `pnpm lint`, `pnpm typecheck`, and `cargo clippy --manifest-path src-tauri/Cargo.toml`.
 - **Runtime Build**: Clean Next.js 16 / Turbopack bundle verification.
+
+## Milestone 3 Phased Delivery (`feat/milestone-3-phased`, 2026-12-30)
+
+Shipped **13 atomic, independently reviewed commits** (`develop..HEAD`) with **zero new dependencies**:
+- **Phase 3A**: `7651dc7` (Refresh Download Address), `07f196f` (Per-download speed limit & priority reordering), `dfd53cc` (Multi-URL paste & hardened `.txt`/`.json` import/export), `1ff4723` (Post-queue actions & safety countdown).
+- **Phase 3B**: `249c034` (Native HLS/DASH engine & tokenized `SidecarProcessRegistry`), `9467cbe` (Subtitle discovery, sidecar download & metadata embedding), `7e5b5bd` (Opt-in playlist & channel queue picker).
+- **Phase 3C**: `1aed5c2` (Rust time-of-day bandwidth scheduler), `b3dd092` (HTTP/HTTPS proxy core, `0600` credential store & loopback forwarder).
+- **Phase 3D**: `1e0158f` (Category auto-routing & `fs_ops` whitelist + ancestor root guard), `b96584d` (Filename templates & duplicate detection), `f156a1d` (Diagnostics panel & managed `yt-dlp` updater with pure-Rust FIPS 180-4 SHA-256), `054d8d2` (Keyboard shortcuts & Command Palette).
+
+### Deferred / Dependency-Gated
+- BitTorrent / magnet support (deferred); PR 3A-5 clipboard monitor (**G1**), OS keychain via `keyring` (**G2**, using `0600` file fallback), SOCKS5 & pool failover (**G3**), and binary PDM self-updater (**G5**, read-only check shipped).
+
+### Empirical Quality Baseline (Milestone 3)
+- **Automated Tests**: 487 Vitest tests (48/48 files) and 146 Rust tests (`0` failed, `0` ignored).
+- **Static Quality & Build**: `pnpm lint`, `pnpm typecheck`, `pnpm build` (`14/14` static pages), and `cargo clippy --manifest-path src-tauri/Cargo.toml -- -D warnings` clean.
