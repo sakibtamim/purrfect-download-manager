@@ -34,12 +34,26 @@ import {
   isSafePdmReleaseUrl,
   resetYtdlpManaged,
   updateYtdlpManaged,
+  type BinarySource,
   type DiagnosticsReport,
   type PdmReleaseCheck,
 } from "@/lib/diagnostics";
 import { cn } from "@/lib/utils";
 
 const COPY_FEEDBACK_MS = 1800;
+
+export function getFriendlySourceLabel(source: BinarySource): string {
+  switch (source) {
+    case "managed":
+      return "Downloaded into app data (SHA-256 verified)";
+    case "bundled":
+      return "Built into Purrfect Download Manager";
+    case "system":
+      return "Installed on your system";
+    case "missing":
+      return "Not found on this device";
+  }
+}
 
 function getBinaryIcon(name: string): LucideIcon {
   switch (name) {
@@ -71,16 +85,27 @@ function getLogLevelBadgeClasses(level: string): string {
 
 export function DiagnosticsCard({
   initialReport = null,
+  defaultShowTechnicalDetails = false,
+  defaultShowPaths = false,
 }: {
   initialReport?: DiagnosticsReport | null;
+  defaultShowTechnicalDetails?: boolean;
+  defaultShowPaths?: boolean;
 }) {
   const isDesktop = isTauri();
+  const techDetailsPanelId = useId();
+  const pathsPanelId = useId();
   const logsPanelId = useId();
   const [report, setReport] = useState<DiagnosticsReport | null>(initialReport);
   const [loading, setLoading] = useState(false);
   const [diagError, setDiagError] = useState("");
+  const [pathCopyError, setPathCopyError] = useState("");
   const [copiedBundle, setCopiedBundle] = useState(false);
   const [copiedPathName, setCopiedPathName] = useState<string | null>(null);
+  const [techDetailsOpen, setTechDetailsOpen] = useState(
+    defaultShowTechnicalDetails
+  );
+  const [pathsOpen, setPathsOpen] = useState(defaultShowPaths);
   const [logsOpen, setLogsOpen] = useState(false);
 
   const [checkingUpdate, setCheckingUpdate] = useState(false);
@@ -99,6 +124,7 @@ export function DiagnosticsCard({
     if (!isDesktop) return;
     setLoading(true);
     setDiagError("");
+    setPathCopyError("");
     try {
       const next = await getDiagnosticsReport();
       if (next) setReport(next);
@@ -165,8 +191,10 @@ export function DiagnosticsCard({
   };
 
   const handleCopyPath = async (binaryName: string, path: string) => {
+    setPathCopyError("");
     try {
       await navigator.clipboard.writeText(path);
+      setDiagError("");
       if (copiedPathTimerRef.current !== null) {
         window.clearTimeout(copiedPathTimerRef.current);
       }
@@ -176,7 +204,7 @@ export function DiagnosticsCard({
         copiedPathTimerRef.current = null;
       }, COPY_FEEDBACK_MS);
     } catch (err) {
-      setDiagError(formatInvokeError(err, "Failed to copy binary path."));
+      setPathCopyError(formatInvokeError(err, "Failed to copy binary path."));
     }
   };
 
@@ -346,98 +374,165 @@ export function DiagnosticsCard({
             className="flex items-center gap-1.5 rounded-lg border border-destructive/35 bg-destructive/10 px-2.5 py-1.5 text-xs text-destructive"
           >
             <AlertCircle className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-            <span>{updateError}</span>
+            <span className="min-w-0 break-words">{updateError}</span>
           </div>
         )}
 
         {/* Live Engine & Bridge Strip */}
         {report && (
-          <div className="grid grid-cols-1 min-[440px]:grid-cols-2 gap-2 pt-0.5">
-            <div className="rounded-lg border border-border/60 bg-background/50 px-2.5 py-2 space-y-1 min-w-0">
-              <div className="flex items-center justify-between gap-2 min-w-0">
-                <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-foreground truncate">
-                  <HardDriveDownload
-                    className="h-3.5 w-3.5 text-muted-foreground shrink-0"
-                    aria-hidden="true"
-                  />
-                  Download Engine
-                </span>
-                <span
-                  className={cn(
-                    "inline-flex items-center gap-1 text-[10px] font-medium shrink-0",
-                    isAria2Healthy
-                      ? "text-emerald-600 dark:text-emerald-400"
-                      : "text-destructive"
-                  )}
-                >
+          <div className="space-y-2 pt-0.5">
+            <div className="grid grid-cols-1 min-[440px]:grid-cols-2 gap-2">
+              <div className="rounded-lg border border-border/60 bg-background/50 px-2.5 py-2 space-y-1 min-w-0">
+                <div className="flex items-center justify-between gap-2 min-w-0">
+                  <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-foreground truncate">
+                    <HardDriveDownload
+                      className="h-3.5 w-3.5 text-muted-foreground shrink-0"
+                      aria-hidden="true"
+                    />
+                    Download Engine
+                  </span>
                   <span
                     className={cn(
-                      "h-1.5 w-1.5 rounded-full shrink-0",
-                      isAria2Healthy ? "bg-emerald-500" : "bg-destructive"
+                      "inline-flex items-center gap-1 text-[10px] font-medium shrink-0",
+                      isAria2Healthy
+                        ? "text-emerald-600 dark:text-emerald-400"
+                        : "text-destructive"
                     )}
-                    aria-hidden="true"
-                  />
-                  {isAria2Healthy ? "Healthy" : "Offline"}
-                </span>
+                  >
+                    <span
+                      className={cn(
+                        "h-1.5 w-1.5 rounded-full shrink-0",
+                        isAria2Healthy ? "bg-emerald-500" : "bg-destructive"
+                      )}
+                      aria-hidden="true"
+                    />
+                    {isAria2Healthy ? "Healthy" : "Offline"}
+                  </span>
+                </div>
+                {isAria2Healthy ? (
+                  <p className="text-[11px] text-muted-foreground">
+                    Ready to download
+                  </p>
+                ) : report.aria2Error ? (
+                  <p className="text-[11px] text-destructive break-words leading-snug">
+                    {report.aria2Error}
+                  </p>
+                ) : (
+                  <p className="text-[11px] text-muted-foreground">
+                    Engine is not running
+                  </p>
+                )}
               </div>
-              <div className="flex items-center justify-between gap-2 text-[11px] text-muted-foreground min-w-0">
-                <span className="font-mono truncate tabular-nums">
-                  {report.aria2Port > 0
-                    ? `127.0.0.1:${report.aria2Port}`
-                    : "Not running"}
-                </span>
-                <span className="font-mono text-[10px] shrink-0">aria2c</span>
-              </div>
-              {report.aria2Error && (
-                <p className="text-[10px] text-destructive break-words leading-snug pt-0.5">
-                  {report.aria2Error}
+
+              <div className="rounded-lg border border-border/60 bg-background/50 px-2.5 py-2 space-y-1 min-w-0">
+                <div className="flex items-center justify-between gap-2 min-w-0">
+                  <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-foreground truncate">
+                    <Globe
+                      className="h-3.5 w-3.5 text-muted-foreground shrink-0"
+                      aria-hidden="true"
+                    />
+                    Browser Bridge
+                  </span>
+                  <span
+                    className={cn(
+                      "inline-flex items-center gap-1 text-[10px] font-medium shrink-0",
+                      report.nativeMessaging.registered
+                        ? "text-emerald-600 dark:text-emerald-400"
+                        : "text-muted-foreground"
+                    )}
+                  >
+                    <span
+                      className={cn(
+                        "h-1.5 w-1.5 rounded-full shrink-0",
+                        report.nativeMessaging.registered
+                          ? "bg-emerald-500"
+                          : "bg-muted-foreground/50"
+                      )}
+                      aria-hidden="true"
+                    />
+                    {report.nativeMessaging.registered
+                      ? "Connected"
+                      : "Not set up"}
+                  </span>
+                </div>
+                <p className="text-[11px] text-muted-foreground">
+                  {report.nativeMessaging.registered
+                    ? "Browser integration ready"
+                    : "Enable in Extension tab"}
                 </p>
-              )}
+              </div>
             </div>
 
-            <div className="rounded-lg border border-border/60 bg-background/50 px-2.5 py-2 space-y-1 min-w-0">
-              <div className="flex items-center justify-between gap-2 min-w-0">
-                <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-foreground truncate">
-                  <Globe
-                    className="h-3.5 w-3.5 text-muted-foreground shrink-0"
+            <div>
+              <button
+                type="button"
+                onClick={() => setTechDetailsOpen((prev) => !prev)}
+                className="inline-flex items-center gap-1 rounded-md px-1 py-0.5 text-[11px] font-medium text-muted-foreground hover:text-foreground hover:bg-muted/50 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                aria-expanded={techDetailsOpen}
+                aria-controls={techDetailsPanelId}
+              >
+                {techDetailsOpen ? (
+                  <ChevronDown
+                    className="h-3.5 w-3.5 shrink-0"
                     aria-hidden="true"
                   />
-                  Browser Bridge
-                </span>
-                <span
-                  className={cn(
-                    "inline-flex items-center gap-1 text-[10px] font-medium shrink-0",
-                    report.nativeMessaging.registered
-                      ? "text-emerald-600 dark:text-emerald-400"
-                      : "text-muted-foreground"
-                  )}
-                >
-                  <span
-                    className={cn(
-                      "h-1.5 w-1.5 rounded-full shrink-0",
-                      report.nativeMessaging.registered
-                        ? "bg-emerald-500"
-                        : "bg-muted-foreground/50"
-                    )}
+                ) : (
+                  <ChevronRight
+                    className="h-3.5 w-3.5 shrink-0"
                     aria-hidden="true"
                   />
-                  {report.nativeMessaging.registered
-                    ? "Connected"
-                    : "Not registered"}
+                )}
+                <span>
+                  {techDetailsOpen
+                    ? "Hide technical details"
+                    : "Show technical details"}
                 </span>
-              </div>
-              <div className="flex items-center justify-between gap-2 text-[11px] text-muted-foreground min-w-0">
-                <span className="shrink-0 tabular-nums">
-                  {report.nativeMessaging.manifestCount} manifest
-                  {report.nativeMessaging.manifestCount === 1 ? "" : "s"}
-                </span>
-                <span
-                  className="font-mono text-[10px] truncate min-w-0"
-                  title={report.nativeMessaging.hostName || undefined}
+              </button>
+
+              {techDetailsOpen && (
+                <dl
+                  id={techDetailsPanelId}
+                  className="mt-2 grid grid-cols-1 min-[440px]:grid-cols-2 gap-x-4 gap-y-1.5 rounded-lg border border-border/60 bg-muted/25 px-3 py-2 text-[11px]"
                 >
-                  {report.nativeMessaging.hostName || "—"}
-                </span>
-              </div>
+                  <div className="flex items-center justify-between gap-2 min-w-0">
+                    <dt className="text-muted-foreground shrink-0">
+                      Local RPC:
+                    </dt>
+                    <dd className="font-mono text-foreground/90 truncate tabular-nums">
+                      {report.aria2Port > 0
+                        ? `127.0.0.1:${report.aria2Port}`
+                        : "Not running"}
+                    </dd>
+                  </div>
+                  <div className="flex items-center justify-between gap-2 min-w-0">
+                    <dt className="text-muted-foreground shrink-0">
+                      Native Host:
+                    </dt>
+                    <dd
+                      className="font-mono text-foreground/90 truncate"
+                      title={report.nativeMessaging.hostName || undefined}
+                    >
+                      {report.nativeMessaging.hostName || "—"}
+                    </dd>
+                  </div>
+                  <div className="flex items-center justify-between gap-2 min-w-0">
+                    <dt className="text-muted-foreground shrink-0">
+                      Manifests:
+                    </dt>
+                    <dd className="font-mono text-foreground/90 tabular-nums">
+                      {report.nativeMessaging.manifestCount}
+                    </dd>
+                  </div>
+                  <div className="flex items-center justify-between gap-2 min-w-0">
+                    <dt className="text-muted-foreground shrink-0">
+                      Custom origins:
+                    </dt>
+                    <dd className="font-mono text-foreground/90 tabular-nums">
+                      {report.nativeMessaging.extraOriginCount}
+                    </dd>
+                  </div>
+                </dl>
+              )}
             </div>
           </div>
         )}
@@ -458,12 +553,45 @@ export function DiagnosticsCard({
                 </span>
               </div>
               <p className="text-[11px] text-muted-foreground">
-                Engines and helper tools detected on this device.
+                Helper tools that power downloads and media.
               </p>
             </div>
+            <button
+              type="button"
+              onClick={() => setPathsOpen((prev) => !prev)}
+              className="inline-flex items-center gap-1 rounded-md border border-border/60 bg-background/50 px-2 py-1 text-[11px] font-medium text-muted-foreground hover:text-foreground hover:bg-muted/60 transition-colors shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              aria-expanded={pathsOpen}
+              aria-controls={pathsPanelId}
+            >
+              {pathsOpen ? (
+                <ChevronDown
+                  className="h-3 w-3 shrink-0"
+                  aria-hidden="true"
+                />
+              ) : (
+                <ChevronRight
+                  className="h-3 w-3 shrink-0"
+                  aria-hidden="true"
+                />
+              )}
+              <span>{pathsOpen ? "Hide paths" : "Show paths"}</span>
+            </button>
           </div>
 
-          <div className="divide-y divide-border/50">
+          {pathCopyError && (
+            <div
+              role="alert"
+              className="flex items-start gap-1.5 rounded-lg border border-destructive/35 bg-destructive/10 px-2.5 py-1.5 text-[11px] text-destructive"
+            >
+              <AlertCircle
+                className="h-3.5 w-3.5 shrink-0 mt-0.5"
+                aria-hidden="true"
+              />
+              <span className="min-w-0 break-words">{pathCopyError}</span>
+            </div>
+          )}
+
+          <div id={pathsPanelId} className="divide-y divide-border/50">
             {report.binaries.map((bin) => {
               const Icon = getBinaryIcon(bin.name);
               const isYtdlp = bin.name === "yt-dlp";
@@ -505,37 +633,43 @@ export function DiagnosticsCard({
                         </Badge>
                       </div>
 
-                      <div className="flex items-center gap-1 min-w-0">
-                        <p
-                          className={cn(
-                            "font-mono text-[11px] truncate flex-1 min-w-0",
-                            bin.path
-                              ? "text-muted-foreground"
-                              : "text-muted-foreground/70 italic"
-                          )}
-                          title={bin.path || undefined}
-                        >
-                          {bin.path || "Not found"}
-                        </p>
-                        {bin.path && (
-                          <button
-                            type="button"
-                            onClick={() => void handleCopyPath(bin.name, bin.path!)}
-                            aria-label={`Copy ${bin.name} path`}
-                            title={isCopiedPath ? "Copied path" : "Copy path"}
-                            className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded text-muted-foreground hover:bg-muted/80 hover:text-foreground transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                          >
-                            {isCopiedPath ? (
-                              <Check
-                                className="h-3 w-3 text-emerald-500"
-                                aria-hidden="true"
-                              />
-                            ) : (
-                              <Copy className="h-3 w-3" aria-hidden="true" />
+                      <p className="text-[11px] text-muted-foreground">
+                        {getFriendlySourceLabel(bin.source)}
+                      </p>
+
+                      {pathsOpen && (
+                        <div className="flex items-center gap-1 min-w-0">
+                          <p
+                            className={cn(
+                              "font-mono text-[11px] truncate flex-1 min-w-0",
+                              bin.path
+                                ? "text-muted-foreground"
+                                : "text-muted-foreground/70 italic"
                             )}
-                          </button>
-                        )}
-                      </div>
+                            title={bin.path || undefined}
+                          >
+                            {bin.path || "Not found"}
+                          </p>
+                          {bin.path && (
+                            <button
+                              type="button"
+                              onClick={() => void handleCopyPath(bin.name, bin.path!)}
+                              aria-label={`Copy ${bin.name} path`}
+                              title={isCopiedPath ? "Copied path" : "Copy path"}
+                              className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded text-muted-foreground hover:bg-muted/80 hover:text-foreground transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                            >
+                              {isCopiedPath ? (
+                                <Check
+                                  className="h-3 w-3 text-emerald-500"
+                                  aria-hidden="true"
+                                />
+                              ) : (
+                                <Copy className="h-3 w-3" aria-hidden="true" />
+                              )}
+                            </button>
+                          )}
+                        </div>
+                      )}
                     </div>
                   </div>
 
@@ -611,7 +745,7 @@ export function DiagnosticsCard({
                             className="h-3.5 w-3.5 shrink-0 mt-0.5"
                             aria-hidden="true"
                           />
-                          <span>{ytdlpMessage}</span>
+                          <span className="min-w-0 break-words">{ytdlpMessage}</span>
                         </p>
                       )}
                       {ytdlpError && (
@@ -623,7 +757,7 @@ export function DiagnosticsCard({
                             className="h-3.5 w-3.5 shrink-0 mt-0.5"
                             aria-hidden="true"
                           />
-                          <span>{ytdlpError}</span>
+                          <span className="min-w-0 break-words">{ytdlpError}</span>
                         </div>
                       )}
                     </div>
@@ -691,7 +825,7 @@ export function DiagnosticsCard({
               className="h-3.5 w-3.5 shrink-0 mt-0.5"
               aria-hidden="true"
             />
-            <span>{diagError}</span>
+            <span className="min-w-0 break-words">{diagError}</span>
           </div>
         )}
 
@@ -700,25 +834,32 @@ export function DiagnosticsCard({
             <button
               type="button"
               onClick={() => setLogsOpen((prev) => !prev)}
-              className="w-full flex items-center justify-between gap-2 px-3 py-2 text-xs font-medium text-foreground bg-muted/35 hover:bg-muted/60 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              className="w-full flex items-center justify-between gap-2 px-3 py-2 text-left text-xs font-medium text-foreground bg-muted/35 hover:bg-muted/60 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
               aria-expanded={logsOpen}
               aria-controls={logsPanelId}
             >
-              <span className="inline-flex items-center gap-1.5 min-w-0">
+              <span className="flex items-start gap-1.5 min-w-0">
                 {logsOpen ? (
                   <ChevronDown
-                    className="h-3.5 w-3.5 text-muted-foreground shrink-0"
+                    className="h-3.5 w-3.5 text-muted-foreground shrink-0 mt-0.5"
                     aria-hidden="true"
                   />
                 ) : (
                   <ChevronRight
-                    className="h-3.5 w-3.5 text-muted-foreground shrink-0"
+                    className="h-3.5 w-3.5 text-muted-foreground shrink-0 mt-0.5"
                     aria-hidden="true"
                   />
                 )}
-                <span>Redacted Logs</span>
-                <span className="inline-flex items-center rounded-full border border-border/70 bg-background/80 px-1.5 py-0.5 font-mono text-[10px] leading-none text-muted-foreground tabular-nums">
-                  {logCount}
+                <span className="min-w-0">
+                  <span className="inline-flex items-center gap-1.5">
+                    <span>Redacted Logs</span>
+                    <span className="inline-flex items-center rounded-full border border-border/70 bg-background/80 px-1.5 py-0.5 font-mono text-[10px] leading-none text-muted-foreground tabular-nums">
+                      {logCount}
+                    </span>
+                  </span>
+                  <span className="block text-[10.5px] font-normal text-muted-foreground">
+                    Recent app events (personal info hidden).
+                  </span>
                 </span>
               </span>
               <span className="text-[10px] text-muted-foreground font-normal shrink-0">

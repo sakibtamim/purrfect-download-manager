@@ -1,7 +1,7 @@
 import React from "react";
 import { describe, expect, it } from "vitest";
 import { renderToStaticMarkup } from "react-dom/server";
-import { DiagnosticsCard } from "./diagnostics-card";
+import { DiagnosticsCard, getFriendlySourceLabel } from "./diagnostics-card";
 import type { DiagnosticsReport } from "@/lib/diagnostics";
 
 const baseReport: DiagnosticsReport = {
@@ -25,19 +25,67 @@ const baseReport: DiagnosticsReport = {
   logs: [],
 };
 
+describe("getFriendlySourceLabel", () => {
+  it("maps binary sources to plain human-readable labels", () => {
+    expect(getFriendlySourceLabel("managed")).toBe(
+      "Downloaded into app data (SHA-256 verified)"
+    );
+    expect(getFriendlySourceLabel("bundled")).toBe(
+      "Built into Purrfect Download Manager"
+    );
+    expect(getFriendlySourceLabel("system")).toBe("Installed on your system");
+    expect(getFriendlySourceLabel("missing")).toBe("Not found on this device");
+  });
+});
+
 describe("DiagnosticsCard", () => {
-  it("shows system package manager notice and opt-in override button for system yt-dlp", () => {
+  it("shows friendly defaults and hides raw endpoints and paths until toggled", () => {
     const html = renderToStaticMarkup(
       React.createElement(DiagnosticsCard, { initialReport: baseReport })
     );
 
     expect(html).toContain("Diagnostics &amp; Health");
+    expect(html).toContain("Healthy");
+    expect(html).toContain("Ready to download");
+    expect(html).toContain("Connected");
+    expect(html).toContain("Browser integration ready");
+    expect(html).toContain("Show technical details");
+    expect(html).toContain("Show paths");
+    expect(html).toContain("Helper tools that power downloads and media.");
+    expect(html).toContain("Installed on your system");
     expect(html).toContain("Managed by system package manager");
     expect(html).toContain("Install Managed Override");
     expect(html).toContain("Copy Redacted Report");
     expect(html).toContain("Check for Updates");
-    expect(html).toContain("127.0.0.1:6800");
+    expect(html).toContain("Recent app events (personal info hidden).");
+
+    expect(html).not.toContain("127.0.0.1:6800");
+    expect(html).not.toContain("com.purrfect.dm");
+    expect(html).not.toContain("/usr/bin/aria2c");
+    expect(html).not.toContain("/usr/bin/yt-dlp");
+    expect(html).not.toContain('aria-label="Copy aria2c path"');
     expect(html).not.toContain("Reset to System/Bundled");
+  });
+
+  it("reveals technical details and paths when toggles are expanded", () => {
+    const html = renderToStaticMarkup(
+      React.createElement(DiagnosticsCard, {
+        initialReport: baseReport,
+        defaultShowTechnicalDetails: true,
+        defaultShowPaths: true,
+      })
+    );
+
+    expect(html).toContain("Hide technical details");
+    expect(html).toContain("Local RPC:");
+    expect(html).toContain("127.0.0.1:6800");
+    expect(html).toContain("Native Host:");
+    expect(html).toContain("com.purrfect.dm");
+    expect(html).toContain("Manifests:");
+    expect(html).toContain("Custom origins:");
+    expect(html).toContain("Hide paths");
+    expect(html).toContain("/usr/bin/aria2c");
+    expect(html).toContain('aria-label="Copy aria2c path"');
   });
 
   it("shows Update and Reset buttons when managed yt-dlp override is active", () => {
@@ -67,6 +115,8 @@ describe("DiagnosticsCard", () => {
     expect(html).toContain("Update yt-dlp");
     expect(html).toContain("Reset to System/Bundled");
     expect(html).toContain("Managed");
+    expect(html).toContain("Downloaded into app data (SHA-256 verified)");
+    expect(html).not.toContain("~/.local/share/pdm/bin/yt-dlp");
   });
 
   it("renders degraded aria2 status and hides copy path button for missing binaries", () => {
@@ -86,15 +136,21 @@ describe("DiagnosticsCard", () => {
     };
 
     const html = renderToStaticMarkup(
-      React.createElement(DiagnosticsCard, { initialReport: degradedReport })
+      React.createElement(DiagnosticsCard, {
+        initialReport: degradedReport,
+        defaultShowPaths: true,
+      })
     );
 
     expect(html).toContain("Offline");
     expect(html).toContain("RPC port failed to bind");
-    expect(html).toContain("Not registered");
+    expect(html).toContain("Not set up");
+    expect(html).toContain("Enable in Extension tab");
+    expect(html).toContain("Not found on this device");
     expect(html).toContain('aria-label="Copy aria2c path"');
     expect(html).not.toContain('aria-label="Copy deno path"');
     expect(html).toContain("aria-controls=");
     expect(html).toContain('aria-expanded="false"');
+    expect(html).toContain('aria-expanded="true"');
   });
 });
