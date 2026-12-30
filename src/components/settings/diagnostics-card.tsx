@@ -26,7 +26,6 @@ import { isTauri } from "@/lib/platform";
 import {
   checkPdmLatestRelease,
   formatBinarySourceLabel,
-  formatDiagnosticsBundle,
   formatInvokeError,
   getBinarySourceBadgeClasses,
   getDiagnosticsReport,
@@ -86,7 +85,6 @@ export function DiagnosticsCard({
   const [loading, setLoading] = useState(false);
   const [diagError, setDiagError] = useState("");
   const [pathCopyError, setPathCopyError] = useState("");
-  const [copiedBundle, setCopiedBundle] = useState(false);
   const [copiedPathName, setCopiedPathName] = useState<string | null>(null);
   const [techDetailsOpen, setTechDetailsOpen] = useState(
     defaultShowTechnicalDetails
@@ -102,7 +100,6 @@ export function DiagnosticsCard({
   const [ytdlpMessage, setYtdlpMessage] = useState("");
   const [ytdlpError, setYtdlpError] = useState("");
 
-  const copiedBundleTimerRef = useRef<number | null>(null);
   const copiedPathTimerRef = useRef<number | null>(null);
 
   const refreshReport = useCallback(async () => {
@@ -146,34 +143,11 @@ export function DiagnosticsCard({
 
   useEffect(() => {
     return () => {
-      if (copiedBundleTimerRef.current !== null) {
-        window.clearTimeout(copiedBundleTimerRef.current);
-      }
       if (copiedPathTimerRef.current !== null) {
         window.clearTimeout(copiedPathTimerRef.current);
       }
     };
   }, []);
-
-  const handleCopyBundle = async () => {
-    if (!report) return;
-    setDiagError("");
-    try {
-      await navigator.clipboard.writeText(formatDiagnosticsBundle(report));
-      if (copiedBundleTimerRef.current !== null) {
-        window.clearTimeout(copiedBundleTimerRef.current);
-      }
-      setCopiedBundle(true);
-      copiedBundleTimerRef.current = window.setTimeout(() => {
-        setCopiedBundle(false);
-        copiedBundleTimerRef.current = null;
-      }, COPY_FEEDBACK_MS);
-    } catch (err) {
-      setDiagError(
-        formatInvokeError(err, "Failed to copy diagnostics report.")
-      );
-    }
-  };
 
   const handleCopyPath = async (binaryName: string, path: string) => {
     setPathCopyError("");
@@ -464,49 +438,30 @@ export function DiagnosticsCard({
             </div>
 
             <div>
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <button
-                  type="button"
-                  onClick={() => setTechDetailsOpen((prev) => !prev)}
-                  className="inline-flex items-center gap-1 rounded-md px-1 py-0.5 text-[11px] font-medium text-muted-foreground hover:text-foreground hover:bg-muted/50 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                  aria-expanded={techDetailsOpen}
-                  aria-controls={techDetailsPanelId}
-                >
-                  {techDetailsOpen ? (
-                    <ChevronDown
-                      className="h-3.5 w-3.5 shrink-0"
-                      aria-hidden="true"
-                    />
-                  ) : (
-                    <ChevronRight
-                      className="h-3.5 w-3.5 shrink-0"
-                      aria-hidden="true"
-                    />
-                  )}
-                  <span>
-                    {techDetailsOpen
-                      ? "Hide technical details"
-                      : "Show technical details"}
-                  </span>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => void handleCopyBundle()}
-                  className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] font-medium text-muted-foreground hover:text-foreground hover:bg-muted/50 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring shrink-0"
-                  title="Copy safe system info and redacted logs for bug reports"
-                >
-                  {copiedBundle ? (
-                    <Check
-                      className="h-3 w-3 text-emerald-500 shrink-0"
-                      aria-hidden="true"
-                    />
-                  ) : (
-                    <Copy className="h-3 w-3 shrink-0" aria-hidden="true" />
-                  )}
-                  <span>{copiedBundle ? "Copied" : "Copy report"}</span>
-                </button>
-              </div>
+              <button
+                type="button"
+                onClick={() => setTechDetailsOpen((prev) => !prev)}
+                className="inline-flex items-center gap-1 rounded-md px-1 py-0.5 text-[11px] font-medium text-muted-foreground hover:text-foreground hover:bg-muted/50 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                aria-expanded={techDetailsOpen}
+                aria-controls={techDetailsPanelId}
+              >
+                {techDetailsOpen ? (
+                  <ChevronDown
+                    className="h-3.5 w-3.5 shrink-0"
+                    aria-hidden="true"
+                  />
+                ) : (
+                  <ChevronRight
+                    className="h-3.5 w-3.5 shrink-0"
+                    aria-hidden="true"
+                  />
+                )}
+                <span>
+                  {techDetailsOpen
+                    ? "Hide technical details"
+                    : "Show technical details"}
+                </span>
+              </button>
 
               {techDetailsOpen && (
                 <dl
