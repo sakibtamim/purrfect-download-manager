@@ -68,4 +68,33 @@ describe("DiagnosticsCard", () => {
     expect(html).toContain("Reset to System/Bundled");
     expect(html).toContain("Managed");
   });
+
+  it("renders degraded aria2 status and hides copy path button for missing binaries", () => {
+    const degradedReport: DiagnosticsReport = {
+      ...baseReport,
+      aria2Port: 0,
+      aria2Error: "RPC port failed to bind",
+      binaries: [
+        ...baseReport.binaries,
+        { name: "deno", source: "missing" },
+      ],
+      nativeMessaging: {
+        ...baseReport.nativeMessaging,
+        registered: false,
+        manifestCount: 0,
+      },
+    };
+
+    const html = renderToStaticMarkup(
+      React.createElement(DiagnosticsCard, { initialReport: degradedReport })
+    );
+
+    expect(html).toContain("Offline");
+    expect(html).toContain("RPC port failed to bind");
+    expect(html).toContain("Not registered");
+    expect(html).toContain('aria-label="Copy aria2c path"');
+    expect(html).not.toContain('aria-label="Copy deno path"');
+    expect(html).toContain("aria-controls=");
+    expect(html).toContain('aria-expanded="false"');
+  });
 });
