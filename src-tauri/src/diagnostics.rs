@@ -495,7 +495,9 @@ fn redact_header_values(input: &str) -> String {
             }
             i = j;
         } else {
-            let ch = input[i..].chars().next().unwrap();
+            let Some(ch) = input[i..].chars().next() else {
+                break;
+            };
             out.push(ch);
             i += ch.len_utf8();
         }
@@ -525,7 +527,9 @@ fn redact_bearer_tokens(input: &str) -> String {
                 continue;
             }
         }
-        let ch = input[i..].chars().next().unwrap();
+        let Some(ch) = input[i..].chars().next() else {
+            break;
+        };
         out.push(ch);
         i += ch.len_utf8();
     }
@@ -717,7 +721,9 @@ fn redact_secret_kv(input: &str) -> String {
             continue;
         }
 
-        let ch = input[i..].chars().next().unwrap();
+        let Some(ch) = input[i..].chars().next() else {
+            break;
+        };
         out.push(ch);
         i += ch.len_utf8();
     }

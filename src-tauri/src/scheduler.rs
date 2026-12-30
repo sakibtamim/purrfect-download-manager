@@ -11,6 +11,7 @@ use tauri::{Emitter, Manager};
 const RPC_TIMEOUT: Duration = Duration::from_secs(3);
 const TICK_INTERVAL_SECS: u64 = 15;
 const MAX_RPC_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_SCHEDULER_PAUSED_GIDS: usize = 500;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -550,7 +551,24 @@ fn aria2_unpause_gid(port: u16, secret: &str, gid: &str) -> Result<(), String> {
 
 fn record_paused_gids(state: &BandwidthSchedulerState, gids: impl IntoIterator<Item = String>) {
     if let Ok(mut inner) = state.inner.lock() {
-        inner.scheduler_paused_gids.extend(gids);
+        let mut skipped = 0usize;
+        for gid in gids {
+            if inner.scheduler_paused_gids.contains(&gid) {
+                continue;
+            }
+            if inner.scheduler_paused_gids.len() >= MAX_SCHEDULER_PAUSED_GIDS {
+                skipped += 1;
+                continue;
+            }
+            inner.scheduler_paused_gids.insert(gid);
+        }
+        if skipped > 0 {
+            log::warn!(
+                "Scheduler paused-GID tracking reached cap ({}); skipped {} GID(s)",
+                MAX_SCHEDULER_PAUSED_GIDS,
+                skipped
+            );
+        }
     }
 }
 
@@ -1250,5 +1268,23 @@ mod tests {
             Some("Schedule state updated (active=true, action=Limit, limit_kbps=512)")
         );
         assert!(take_state_change_log_message(&mut inner, true, &limited).is_none());
+    }
+
+    #[test]
+    fn test_record_paused_gids_enforces_cap() {
+        let state = BandwidthSchedulerState::default();
+        let gids: Vec<String> = (0..(MAX_SCHEDULER_PAUSED_GIDS + 25))
+            .map(|i| format!("gid-{}", i))
+            .collect();
+        record_paused_gids(&state, gids);
+        let tracked = snapshot_paused_gids(&state);
+        assert_eq!(tracked.len(), MAX_SCHEDULER_PAUSED_GIDS);
+
+        // Re-recording already-tracked GIDs is a no-op and does not panic or exceed cap.
+        record_paused_gids(&state, vec!["gid-0".to_string(), "gid-extra".to_string()]);
+        assert_eq!(
+            snapshot_paused_gids(&state).len(),
+            MAX_SCHEDULER_PAUSED_GIDS
+        );
     }
 }

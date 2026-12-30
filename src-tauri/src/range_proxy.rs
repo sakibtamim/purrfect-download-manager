@@ -20,6 +20,7 @@ use tiny_http::{Header, Method, Response, Server, StatusCode};
 
 pub const RANGE_CHUNK_SIZE_BYTES: u64 = 9 * 1024 * 1024; // 9 MiB (9_437_184 bytes)
 pub const MAX_PROXY_TARGETS: usize = 256;
+pub const MAX_CLIENT_CACHE_ENTRIES: usize = 65; // 64 proxies + direct (None)
 pub const MAX_CONCURRENT_PROXY_REQUESTS: usize = 64;
 pub const MAX_FORWARDED_HEADERS: usize = 32;
 pub const MAX_HEADER_LINE_BYTES: usize = 8192;
@@ -594,6 +595,9 @@ impl RangeProxyState {
             if rev > cur {
                 guard.clear();
                 self.client_cache_rev.store(rev, Ordering::Release);
+            }
+            if !guard.contains_key(&cache_key) && guard.len() >= MAX_CLIENT_CACHE_ENTRIES {
+                guard.clear();
             }
             guard.insert(cache_key, built.clone());
         }
@@ -3609,5 +3613,34 @@ mod tests {
             state.client_cache_rev.load(Ordering::Acquire),
             rev_after + 5
         );
+    }
+
+    #[test]
+    fn test_client_cache_entry_cap_enforced() {
+        let state = RangeProxyState::start_for_mock_tests().expect("start proxy");
+        let rev = state.client_cache_rev.load(Ordering::Acquire);
+        let dummy = RangeProxyState::build_reqwest_client(
+            &state.runtime,
+            false,
+            None,
+            &state.test_allowed_redirect_origins,
+        )
+        .expect("build client");
+        {
+            let mut guard = state.client_cache.write().unwrap();
+            guard.clear();
+            for i in 0..MAX_CLIENT_CACHE_ENTRIES {
+                guard.insert(Some(format!("p{}", i)), dummy.clone());
+            }
+            assert_eq!(guard.len(), MAX_CLIENT_CACHE_ENTRIES);
+        }
+        // Force a new uncached key (direct `None`) through get_client_for_url when at cap.
+        let _ = state
+            .get_client_for_url("https://rr1---sn-test.googlevideo.com/videoplayback")
+            .expect("insert direct client");
+        let guard = state.client_cache.read().unwrap();
+        assert_eq!(state.client_cache_rev.load(Ordering::Acquire), rev);
+        assert_eq!(guard.len(), 1);
+        assert!(guard.contains_key(&None));
     }
 }

@@ -19,6 +19,9 @@ const MAX_FORWARDER_HEAD_BYTES: usize = 64 * 1024;
 const FORWARDER_IO_TIMEOUT: Duration = Duration::from_secs(30);
 const FORWARDER_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_CONCURRENT_FORWARDER_CONNS: usize = 128;
+pub const MAX_PROXIES: usize = 64;
+pub const MAX_RULES: usize = 256;
+pub const MAX_CREDENTIALS_BYTES: u64 = 128 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -427,6 +430,19 @@ pub fn validate_proxy_entry(entry: &ProxyEntry, allow_local_proxy: bool) -> Resu
 }
 
 pub fn validate_proxy_config(config: &ProxyConfig) -> Result<(), String> {
+    if config.proxies.len() > MAX_PROXIES {
+        return Err(format!(
+            "Too many proxies configured (maximum is {})",
+            MAX_PROXIES
+        ));
+    }
+    if config.rules.len() > MAX_RULES {
+        return Err(format!(
+            "Too many routing rules configured (maximum is {})",
+            MAX_RULES
+        ));
+    }
+
     let mut seen_ids = std::collections::HashSet::new();
     for entry in &config.proxies {
         validate_proxy_entry(entry, config.allow_local_proxy)?;
@@ -550,7 +566,7 @@ fn load_credentials_file(path: &Path) -> HashMap<String, StoredCredential> {
         use std::os::unix::fs::OpenOptionsExt;
         open_opts.custom_flags(libc::O_NOFOLLOW);
     }
-    let Ok(mut file) = open_opts.open(path) else {
+    let Ok(file) = open_opts.open(path) else {
         return HashMap::new();
     };
     let Ok(fd_meta) = file.metadata() else {
@@ -560,7 +576,19 @@ fn load_credentials_file(path: &Path) -> HashMap<String, StoredCredential> {
         return HashMap::new();
     }
     let mut bytes = Vec::new();
-    if file.read_to_end(&mut bytes).is_err() {
+    if file
+        .take(MAX_CREDENTIALS_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .is_err()
+    {
+        return HashMap::new();
+    }
+    if bytes.len() as u64 > MAX_CREDENTIALS_BYTES {
+        log::warn!(
+            "Refusing to load oversized proxy credentials file '{}' (> {} bytes)",
+            path.display(),
+            MAX_CREDENTIALS_BYTES
+        );
         return HashMap::new();
     }
     serde_json::from_slice(&bytes).unwrap_or_default()
@@ -965,12 +993,27 @@ impl ProxyRouterState {
 
     pub fn set_config(&self, config: ProxyConfig) -> Result<ProxyConfigStatus, String> {
         validate_proxy_config(&config)?;
+        let valid_ids: std::collections::HashSet<&str> =
+            config.proxies.iter().map(|p| p.id.as_str()).collect();
+        let cred_path = self.credentials_path.read().ok().and_then(|g| g.clone());
         {
-            let mut guard = self
+            let mut cfg_guard = self
                 .config
                 .write()
                 .map_err(|_| "Proxy config lock poisoned".to_string())?;
-            *guard = config;
+            let mut creds_guard = self
+                .credentials
+                .write()
+                .map_err(|_| "Proxy credentials lock poisoned".to_string())?;
+            if creds_guard.keys().any(|k| !valid_ids.contains(k.as_str())) {
+                let mut next_creds = creds_guard.clone();
+                next_creds.retain(|k, _| valid_ids.contains(k.as_str()));
+                if let Some(ref path) = cred_path {
+                    save_credentials_file(path, &next_creds)?;
+                }
+                *creds_guard = next_creds;
+            }
+            *cfg_guard = config;
         }
         let rev = self.revision.fetch_add(1, Ordering::AcqRel) + 1;
         self.shutdown_all_forwarders();
@@ -1012,6 +1055,15 @@ impl ProxyRouterState {
             .ok_or_else(|| "Proxy credential store path is not initialized".to_string())?;
 
         // Persist to disk BEFORE mutating in-memory state so failures leave memory consistent.
+        // Hold config read lock across credential write to prevent racing with set_config pruning.
+        let cfg_guard = self
+            .config
+            .read()
+            .map_err(|_| "Proxy config lock poisoned".to_string())?;
+        if !cfg_guard.proxies.iter().any(|p| p.id == proxy_id) {
+            return Err(format!("Unknown proxy ID '{}'", proxy_id));
+        }
+
         let mut creds = self
             .credentials
             .write()
@@ -1027,6 +1079,7 @@ impl ProxyRouterState {
         save_credentials_file(&path, &next_creds)?;
         *creds = next_creds;
         drop(creds);
+        drop(cfg_guard);
 
         self.revision.fetch_add(1, Ordering::AcqRel);
         self.shutdown_all_forwarders();
@@ -1198,29 +1251,73 @@ impl ProxyRouterState {
         }
 
         let current_rev = self.revision();
-        let mut guard = self
-            .forwarders
-            .lock()
-            .map_err(|_| "Proxy forwarder map lock poisoned".to_string())?;
-        if let Some(existing) = guard.get(&proxy.id) {
-            if existing.revision == current_rev {
-                return Ok(format!("http://127.0.0.1:{}", existing.port));
+        let detached_old = {
+            let mut guard = self
+                .forwarders
+                .lock()
+                .map_err(|_| "Proxy forwarder map lock poisoned".to_string())?;
+            if let Some(existing) = guard.get(&proxy.id) {
+                if existing.revision == current_rev {
+                    return Ok(format!("http://127.0.0.1:{}", existing.port));
+                }
             }
-        }
-        if let Some(mut old) = guard.remove(&proxy.id) {
+            guard.remove(&proxy.id)
+        };
+        if let Some(mut old) = detached_old {
             old.shutdown();
         }
         let instance = spawn_forwarder(proxy, current_rev)?;
-        let url = format!("http://127.0.0.1:{}", instance.port);
-        guard.insert(proxy.id.clone(), instance);
-        Ok(url)
+        self.insert_forwarder_checked(&proxy.id, instance, current_rev)
+    }
+
+    fn insert_forwarder_checked(
+        &self,
+        proxy_id: &str,
+        instance: ForwarderInstance,
+        expected_rev: u64,
+    ) -> Result<String, String> {
+        let new_url = format!("http://127.0.0.1:{}", instance.port);
+        let mut to_shutdown: Option<ForwarderInstance> = None;
+        let result = {
+            let mut guard = match self.forwarders.lock() {
+                Ok(g) => g,
+                Err(_) => {
+                    let mut inst = instance;
+                    inst.shutdown();
+                    return Err("Proxy forwarder map lock poisoned".to_string());
+                }
+            };
+            if self.revision() != expected_rev {
+                to_shutdown = Some(instance);
+                Err("Proxy configuration changed; retry request".to_string())
+            } else if let Some(existing) = guard.get(proxy_id) {
+                if existing.revision == expected_rev {
+                    let existing_url = format!("http://127.0.0.1:{}", existing.port);
+                    to_shutdown = Some(instance);
+                    Ok(existing_url)
+                } else {
+                    to_shutdown = guard.insert(proxy_id.to_string(), instance);
+                    Ok(new_url)
+                }
+            } else {
+                guard.insert(proxy_id.to_string(), instance);
+                Ok(new_url)
+            }
+        };
+        // Shut down stale/duplicate forwarders outside the map lock.
+        if let Some(mut stale) = to_shutdown {
+            stale.shutdown();
+        }
+        result
     }
 
     pub fn shutdown_all_forwarders(&self) {
-        if let Ok(mut guard) = self.forwarders.lock() {
-            for (_, mut fwd) in guard.drain() {
-                fwd.shutdown();
-            }
+        let detached: Vec<ForwarderInstance> = match self.forwarders.lock() {
+            Ok(mut guard) => guard.drain().map(|(_, fwd)| fwd).collect(),
+            Err(_) => return,
+        };
+        for mut fwd in detached {
+            fwd.shutdown();
         }
     }
 }
@@ -1677,11 +1774,127 @@ mod tests {
             "pdm-proxy-pwonly-{}",
             crate::bridge::generate_ephemeral_token().unwrap()
         ));
-        state.init_with_config(ProxyConfig::default(), tmp_dir.join("creds.json"));
+        let cfg = ProxyConfig {
+            proxies: vec![sample_proxy("p1", "1.1.1.1", 8080, 1)],
+            ..ProxyConfig::default()
+        };
+        state.init_with_config(cfg, tmp_dir.join("creds.json"));
         let err = state
             .set_credential("p1", None, "secret".to_string())
             .unwrap_err();
         assert!(err.contains("Username is required"));
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_proxy_and_rule_bounds_enforced() {
+        let too_many_proxies: Vec<ProxyEntry> = (0..=MAX_PROXIES)
+            .map(|i| sample_proxy(&format!("p{}", i), "1.1.1.1", 8080, i as u32))
+            .collect();
+        let cfg_proxies = ProxyConfig {
+            proxies: too_many_proxies,
+            ..ProxyConfig::default()
+        };
+        let err = validate_proxy_config(&cfg_proxies).unwrap_err();
+        assert!(err.contains("Too many proxies"));
+
+        let too_many_rules: Vec<ProxyRule> = (0..=MAX_RULES)
+            .map(|i| ProxyRule {
+                id: format!("r{}", i),
+                pattern: format!("h{}.example.com", i),
+                target: "direct".to_string(),
+                enabled: true,
+            })
+            .collect();
+        let cfg_rules = ProxyConfig {
+            rules: too_many_rules,
+            ..ProxyConfig::default()
+        };
+        let err = validate_proxy_config(&cfg_rules).unwrap_err();
+        assert!(err.contains("Too many routing rules"));
+    }
+
+    #[test]
+    fn test_oversized_credentials_file_rejected() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "pdm-proxy-oversize-{}",
+            crate::bridge::generate_ephemeral_token().unwrap()
+        ));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let cred_path = tmp_dir.join("proxy-credentials.json");
+        let pad_len = (MAX_CREDENTIALS_BYTES as usize) + 64;
+        let payload = format!(
+            r#"{{"p1":{{"username":"u","password":"{}"}}}}"#,
+            "a".repeat(pad_len)
+        );
+        std::fs::write(&cred_path, payload).unwrap();
+        assert!(load_credentials_file(&cred_path).is_empty());
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_unknown_proxy_credential_rejected_and_orphans_pruned() {
+        let state = ProxyRouterState::default();
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "pdm-proxy-orphan-{}",
+            crate::bridge::generate_ephemeral_token().unwrap()
+        ));
+        let cred_path = tmp_dir.join("creds.json");
+        let cfg = ProxyConfig {
+            proxies: vec![
+                sample_proxy("p1", "1.1.1.1", 8080, 1),
+                sample_proxy("p2", "1.0.0.1", 8080, 2),
+            ],
+            ..ProxyConfig::default()
+        };
+        state.init_with_config(cfg, cred_path.clone());
+
+        let unknown_err = state
+            .set_credential("does-not-exist", Some("u".to_string()), "pw".to_string())
+            .unwrap_err();
+        assert!(unknown_err.contains("Unknown proxy ID"));
+
+        state
+            .set_credential("p1", Some("u1".to_string()), "pw1".to_string())
+            .expect("set p1");
+        state
+            .set_credential("p2", Some("u2".to_string()), "pw2".to_string())
+            .expect("set p2");
+
+        // Removing p2 via set_config must prune p2's credential in memory and on disk.
+        let pruned_cfg = ProxyConfig {
+            proxies: vec![sample_proxy("p1", "1.1.1.1", 8080, 1)],
+            ..ProxyConfig::default()
+        };
+        state.set_config(pruned_cfg).expect("prune config");
+        let loaded = load_credentials_file(&cred_path);
+        assert!(loaded.contains_key("p1"));
+        assert!(!loaded.contains_key("p2"));
+        assert!(!state.credentials.read().unwrap().contains_key("p2"));
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_insert_forwarder_checked_rejects_stale_revision() {
+        let state = ProxyRouterState::default();
+        let stale_rev = state.revision();
+        let proxy = ResolvedProxy {
+            id: "stale-test".to_string(),
+            protocol: ProxyProtocol::Http,
+            host: "127.0.0.1".to_string(),
+            port: 9,
+            username: Some("u".to_string()),
+            password: Some("p".to_string()),
+            allow_local_proxy: true,
+        };
+        let instance = spawn_forwarder(&proxy, stale_rev).expect("spawn");
+        state.revision.fetch_add(1, Ordering::AcqRel);
+
+        let err = state
+            .insert_forwarder_checked("stale-test", instance, stale_rev)
+            .unwrap_err();
+        assert!(err.contains("Proxy configuration changed"));
+        assert!(state.forwarders.lock().unwrap().is_empty());
     }
 }

@@ -619,26 +619,33 @@ impl TempProxyConfigFile {
         app: Option<&tauri::AppHandle>,
         proxy: &crate::proxy::ResolvedProxy,
     ) -> Result<Self, String> {
+        let base = app
+            .and_then(|a| a.path().app_local_data_dir().ok())
+            .ok_or_else(|| {
+                "Failed to resolve application local data directory for ephemeral proxy config"
+                    .to_string()
+            })?;
+        Self::create_for_proxy_in_base_dir(&base, proxy)
+    }
+
+    fn create_for_proxy_in_base_dir(
+        base: &Path,
+        proxy: &crate::proxy::ResolvedProxy,
+    ) -> Result<Self, String> {
         let token = crate::bridge::generate_ephemeral_token()?;
         let file_name = format!("pdm-ytdlp-proxy-{}.conf", token);
+        let dir = base.join("proxy-tmp");
+        fs::create_dir_all(&dir)
+            .map_err(|_| "Failed to create ephemeral proxy config directory".to_string())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).map_err(|_| {
+                "Failed to secure ephemeral proxy config directory permissions".to_string()
+            })?;
+        }
         let contents = format!("--proxy {}\n", proxy.url_with_credentials());
-        let path = app
-            .and_then(|a| a.path().app_local_data_dir().ok())
-            .map(|base| {
-                let dir = base.join("proxy-tmp");
-                if fs::create_dir_all(&dir).is_ok() {
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::PermissionsExt;
-                        let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
-                    }
-                    dir.join(&file_name)
-                } else {
-                    std::env::temp_dir().join(&file_name)
-                }
-            })
-            .unwrap_or_else(|| std::env::temp_dir().join(&file_name));
-        Self::create_at(path, contents.as_bytes())
+        Self::create_at(dir.join(&file_name), contents.as_bytes())
     }
 
     fn create_at(path: PathBuf, contents: &[u8]) -> Result<Self, String> {
@@ -2675,10 +2682,20 @@ mod tests {
             password: Some("s3cr3t".to_string()),
             allow_local_proxy: false,
         };
+        assert!(
+            TempProxyConfigFile::create_for_proxy(None, &proxy).is_err(),
+            "TempProxyConfigFile must fail closed when app_local_data_dir is unavailable"
+        );
+        let base_dir = std::env::temp_dir().join(format!(
+            "pdm-proxy-tmp-test-{}",
+            crate::bridge::generate_ephemeral_token().unwrap()
+        ));
         let path = {
-            let tmp = TempProxyConfigFile::create_for_proxy(None, &proxy).expect("create temp cfg");
+            let tmp = TempProxyConfigFile::create_for_proxy_in_base_dir(&base_dir, &proxy)
+                .expect("create temp cfg");
             let p = tmp.path().to_path_buf();
             assert!(p.exists());
+            assert!(p.starts_with(base_dir.join("proxy-tmp")));
             let content = fs::read_to_string(&p).expect("read temp cfg");
             assert!(content.contains("--proxy http://alice:s3cr3t@1.2.3.4:8080"));
             #[cfg(unix)]
@@ -2693,6 +2710,7 @@ mod tests {
             !path.exists(),
             "TempProxyConfigFile must be removed on Drop"
         );
+        let _ = fs::remove_dir_all(&base_dir);
     }
 
     #[test]
