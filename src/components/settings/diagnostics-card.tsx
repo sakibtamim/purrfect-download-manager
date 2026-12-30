@@ -21,6 +21,7 @@ import {
   checkPdmLatestRelease,
   formatBinarySourceLabel,
   formatDiagnosticsBundle,
+  formatInvokeError,
   getBinarySourceBadgeClasses,
   getDiagnosticsReport,
   getYtdlpDiagnostic,
@@ -60,7 +61,7 @@ export function DiagnosticsCard({
       if (next) setReport(next);
     } catch (err) {
       setErrorMessage(
-        err instanceof Error ? err.message : "Failed to load diagnostics report."
+        formatInvokeError(err, "Failed to load diagnostics report.")
       );
     } finally {
       setLoading(false);
@@ -79,9 +80,7 @@ export function DiagnosticsCard({
       .catch((err) => {
         if (active) {
           setErrorMessage(
-            err instanceof Error
-              ? err.message
-              : "Failed to load diagnostics report."
+            formatInvokeError(err, "Failed to load diagnostics report.")
           );
         }
       });
@@ -105,7 +104,7 @@ export function DiagnosticsCard({
       setCopied(true);
     } catch (err) {
       setErrorMessage(
-        err instanceof Error ? err.message : "Failed to copy diagnostics report."
+        formatInvokeError(err, "Failed to copy diagnostics report.")
       );
     }
   };
@@ -125,7 +124,7 @@ export function DiagnosticsCard({
       );
     } catch (err) {
       setErrorMessage(
-        err instanceof Error ? err.message : "Failed to check for updates."
+        formatInvokeError(err, "Failed to check for updates.")
       );
     } finally {
       setCheckingUpdate(false);
@@ -145,7 +144,7 @@ export function DiagnosticsCard({
       await refreshReport();
     } catch (err) {
       setErrorMessage(
-        err instanceof Error ? err.message : "Failed to update yt-dlp."
+        formatInvokeError(err, "Failed to update yt-dlp.")
       );
     } finally {
       setUpdatingYtdlp(false);
@@ -167,7 +166,7 @@ export function DiagnosticsCard({
       await refreshReport();
     } catch (err) {
       setErrorMessage(
-        err instanceof Error ? err.message : "Failed to reset yt-dlp override."
+        formatInvokeError(err, "Failed to reset yt-dlp override.")
       );
     } finally {
       setResettingYtdlp(false);

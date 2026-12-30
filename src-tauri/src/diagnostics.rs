@@ -24,6 +24,7 @@ const ALLOWED_GITHUB_HOSTS: &[&str] = &[
     "api.github.com",
     "github.com",
     "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
 ];
 const ALLOWED_GITHUB_API_HOSTS: &[&str] = &["api.github.com"];
 const MAX_GITHUB_JSON_BYTES: usize = 1024 * 1024; // 1 MiB
@@ -2071,7 +2072,11 @@ mod tests {
         assert!(is_allowed_github_host("API.GITHUB.COM."));
         assert!(is_allowed_github_host("github.com"));
         assert!(is_allowed_github_host("objects.githubusercontent.com"));
+        assert!(is_allowed_github_host("release-assets.githubusercontent.com"));
         assert!(!is_allowed_github_host("api.github.com.evil.com"));
+        assert!(!is_allowed_github_host(
+            "release-assets.githubusercontent.com.evil.com"
+        ));
         assert!(!is_allowed_github_host("evilgithub.com"));
         assert!(!is_allowed_github_host("127.0.0.1"));
         assert!(!is_allowed_github_host("localhost"));

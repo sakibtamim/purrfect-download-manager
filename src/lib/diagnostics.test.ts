@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   formatBinarySourceLabel,
   formatDiagnosticsBundle,
+  formatInvokeError,
   getYtdlpDiagnostic,
   isSafePdmReleaseUrl,
   type DiagnosticsReport,
@@ -67,5 +68,18 @@ describe("diagnostics helpers", () => {
     expect(parsed.aria2Port).toBe(6800);
     expect(parsed.logs).toHaveLength(1);
     expect(json).not.toContain("secret");
+  });
+
+  it("formats Tauri invoke errors from strings, Error instances, and fallbacks", () => {
+    expect(formatInvokeError("  Blocked redirect outside allowed host  ", "fallback")).toBe(
+      "Blocked redirect outside allowed host"
+    );
+    expect(formatInvokeError("   ", "fallback")).toBe("fallback");
+    expect(formatInvokeError(new Error("Network error"), "fallback")).toBe(
+      "Network error"
+    );
+    expect(formatInvokeError(new Error("   "), "fallback")).toBe("fallback");
+    expect(formatInvokeError(null, "fallback")).toBe("fallback");
+    expect(formatInvokeError({ code: 500 }, "fallback")).toBe("fallback");
   });
 });

@@ -103,6 +103,18 @@ export function getYtdlpDiagnostic(
   return report?.binaries.find((bin) => bin.name === "yt-dlp");
 }
 
+export function formatInvokeError(err: unknown, fallback: string): string {
+  if (typeof err === "string") {
+    const trimmed = err.trim();
+    return trimmed.length > 0 ? trimmed : fallback;
+  }
+  if (err instanceof Error) {
+    const trimmed = err.message.trim();
+    return trimmed.length > 0 ? trimmed : fallback;
+  }
+  return fallback;
+}
+
 export function formatDiagnosticsBundle(report: DiagnosticsReport): string {
   const safeReport = {
     appVersion: report.appVersion,
