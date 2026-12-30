@@ -492,42 +492,42 @@ export function DiagnosticsCard({
               {techDetailsOpen && (
                 <dl
                   id={techDetailsPanelId}
-                  className="mt-2 grid grid-cols-1 min-[440px]:grid-cols-2 gap-x-4 gap-y-1.5 rounded-lg border border-border/60 bg-muted/25 px-3 py-2 text-[11px]"
+                  className="mt-2 grid grid-cols-1 space-y-1.5 rounded-lg border border-border/60 bg-muted/25 px-3 py-2 text-[11px]"
                 >
-                  <div className="flex items-center justify-between gap-2 min-w-0">
+                  <div className="flex items-start justify-between gap-2 min-w-0">
                     <dt className="text-muted-foreground shrink-0">
                       Local RPC:
                     </dt>
-                    <dd className="font-mono text-foreground/90 truncate tabular-nums">
+                    <dd className="min-w-0 break-all text-right font-mono text-foreground/90 tabular-nums">
                       {report.aria2Port > 0
                         ? `127.0.0.1:${report.aria2Port}`
                         : "Not running"}
                     </dd>
                   </div>
-                  <div className="flex items-center justify-between gap-2 min-w-0">
+                  <div className="flex items-start justify-between gap-2 min-w-0">
                     <dt className="text-muted-foreground shrink-0">
                       Native Host:
                     </dt>
                     <dd
-                      className="font-mono text-foreground/90 truncate"
+                      className="min-w-0 break-all text-right font-mono text-foreground/90"
                       title={report.nativeMessaging.hostName || undefined}
                     >
                       {report.nativeMessaging.hostName || "—"}
                     </dd>
                   </div>
-                  <div className="flex items-center justify-between gap-2 min-w-0">
+                  <div className="flex items-start justify-between gap-2 min-w-0">
                     <dt className="text-muted-foreground shrink-0">
                       Manifests:
                     </dt>
-                    <dd className="font-mono text-foreground/90 tabular-nums">
+                    <dd className="min-w-0 break-all text-right font-mono text-foreground/90 tabular-nums">
                       {report.nativeMessaging.manifestCount}
                     </dd>
                   </div>
-                  <div className="flex items-center justify-between gap-2 min-w-0">
+                  <div className="flex items-start justify-between gap-2 min-w-0">
                     <dt className="text-muted-foreground shrink-0">
                       Custom origins:
                     </dt>
-                    <dd className="font-mono text-foreground/90 tabular-nums">
+                    <dd className="min-w-0 break-all text-right font-mono text-foreground/90 tabular-nums">
                       {report.nativeMessaging.extraOriginCount}
                     </dd>
                   </div>
