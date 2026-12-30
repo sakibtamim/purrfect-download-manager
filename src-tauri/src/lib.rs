@@ -206,6 +206,7 @@ pub fn run() {
             fs_ops::export_queue_file,
             desktop::raise_window,
             desktop::open_progress_window,
+            desktop::execute_post_queue_action,
             single_instance::take_pending_startup_action,
             single_instance::take_pending_extension_events,
             desktop::update_tray_tooltip,

@@ -1,6 +1,6 @@
 "use client";
 
-import { useAppStore } from "@/store";
+import { useAppStore, type PostQueueAction } from "@/store";
 import { useThemeStore } from "@/store/themeStore";
 import { aria2Client } from "@/lib/aria2Client";
 import { isTauri } from "@/lib/platform";
@@ -25,6 +25,12 @@ import {
   FileDown,
   FileUp,
   ArrowUpDown,
+  Check,
+  Bell,
+  LogOut,
+  Power,
+  MoonStar,
+  Ban,
 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { Button } from "./ui/button";
@@ -37,6 +43,14 @@ import {
   DialogTitle,
 } from "./ui/dialog";
 import { formatSpeed, cn } from "@/lib/utils";
+
+const POST_QUEUE_OPTIONS: { value: PostQueueAction; label: string; icon: typeof Bell }[] = [
+  { value: "none", label: "Do Nothing", icon: Ban },
+  { value: "notify", label: "Notify", icon: Bell },
+  { value: "quit", label: "Quit App", icon: LogOut },
+  { value: "sleep", label: "Sleep", icon: MoonStar },
+  { value: "shutdown", label: "Shutdown", icon: Power },
+];
 
 export function DashboardHeader() {
   const activeCount = useAppStore((state) => state.active.length);
@@ -53,6 +67,8 @@ export function DashboardHeader() {
   const engineError = useAppStore((state) => state.engineError);
   const setAddDownloadOpen = useAppStore((state) => state.setAddDownloadOpen);
   const stageBatch = useAppStore((state) => state.stageBatch);
+  const postQueueAction = useAppStore((state) => state.postQueueAction);
+  const setPostQueueAction = useAppStore((state) => state.setPostQueueAction);
 
   const resolvedTheme = useThemeStore((state) => state.resolvedTheme);
   const setTheme = useThemeStore((state) => state.setTheme);
@@ -255,21 +271,38 @@ export function DashboardHeader() {
             <Button
               variant="ghost"
               size="icon-sm"
-              className="text-muted-foreground hover:text-foreground"
-              title="Import / Export Queue"
-              aria-label="Import or export queue"
+              className={cn(
+                "relative text-muted-foreground hover:text-foreground",
+                postQueueAction !== "none" && "text-primary"
+              )}
+              title={
+                postQueueAction !== "none"
+                  ? `Queue actions (When done: ${POST_QUEUE_OPTIONS.find((o) => o.value === postQueueAction)?.label ?? postQueueAction})`
+                  : "Import / Export Queue & When Done"
+              }
+              aria-label={
+                postQueueAction !== "none"
+                  ? `Queue actions, when done set to ${postQueueAction}`
+                  : "Import or export queue and post-queue actions"
+              }
               aria-expanded={queueMenuOpen}
               aria-haspopup="menu"
               disabled={queueBusy}
               onClick={() => setQueueMenuOpen((prev) => !prev)}
             >
               <ArrowUpDown className="h-3.5 w-3.5" />
+              {postQueueAction !== "none" && (
+                <span
+                  aria-hidden="true"
+                  className="absolute top-0.5 right-0.5 h-1.5 w-1.5 rounded-full bg-amber-500 ring-1 ring-background"
+                />
+              )}
             </Button>
 
             {queueMenuOpen && (
               <div
                 role="menu"
-                className="absolute left-0 top-full mt-1.5 z-50 w-48 rounded-md border border-border bg-card shadow-lg p-1 text-xs"
+                className="absolute left-0 top-full mt-1.5 z-50 w-52 rounded-md border border-border bg-card shadow-lg p-1 text-xs"
               >
                 <button
                   type="button"
@@ -299,6 +332,45 @@ export function DashboardHeader() {
                   <FileDown className="h-3.5 w-3.5 text-muted-foreground shrink-0" />
                   <span>Export Queue (.json)</span>
                 </button>
+                <div className="my-1 h-px bg-border" />
+                <div className="px-2.5 py-1 text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">
+                  When Done
+                </div>
+                {POST_QUEUE_OPTIONS.map((opt) => {
+                  const Icon = opt.icon;
+                  const selected = postQueueAction === opt.value;
+                  return (
+                    <button
+                      key={opt.value}
+                      type="button"
+                      role="menuitemradio"
+                      aria-checked={selected}
+                      onClick={() => {
+                        setPostQueueAction(opt.value);
+                        setQueueMenuOpen(false);
+                        setQueueNotice({
+                          kind: "ok",
+                          text:
+                            opt.value === "none"
+                              ? "Post-queue action cleared."
+                              : `When done: ${opt.label}`,
+                        });
+                      }}
+                      className={cn(
+                        "w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded text-left transition-colors",
+                        selected
+                          ? "bg-primary/10 text-primary font-medium"
+                          : "text-foreground hover:bg-muted"
+                      )}
+                    >
+                      <span className="flex items-center gap-2 min-w-0">
+                        <Icon className="h-3.5 w-3.5 shrink-0 opacity-80" />
+                        <span className="truncate">{opt.label}</span>
+                      </span>
+                      {selected && <Check className="h-3.5 w-3.5 shrink-0" />}
+                    </button>
+                  );
+                })}
               </div>
             )}
           </div>

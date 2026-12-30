@@ -295,6 +295,7 @@ export async function launchWaitingMuxes(params: {
     notify('Video Processing Failed', 'Failed to merge video and audio tracks.'); // agyis: no-mutant
     set((state) => ({ // agyis: no-mutant
       pendingMuxes: state.pendingMuxes.filter((m) => !isSamePendingMux(m, muxItem)), // agyis: no-mutant
+      ...(state.postQueueArmed ? { postQueueSawError: true } : {}), // agyis: no-mutant
     })); // agyis: no-mutant
 
     try {

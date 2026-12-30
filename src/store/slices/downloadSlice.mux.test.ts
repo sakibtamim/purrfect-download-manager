@@ -270,11 +270,13 @@ describe('FFmpeg muxing via Rust ffmpeg_mux IPC and progress events', () => {
     vi.mocked(invoke).mockImplementation(async (cmd) => (cmd === 'ffmpeg_mux' ? 1 : undefined));
 
     const useTestStore = createDownloadTestStore();
+    useTestStore.setState({ postQueueAction: 'shutdown', postQueueArmed: true, postQueueSawError: false });
     await useTestStore.getState().fetchDownloads();
     await new Promise((r) => setTimeout(r, 20));
 
     expect(unlistenSpy).toHaveBeenCalledTimes(1);
     expect(useTestStore.getState().pendingMuxes).toHaveLength(0);
+    expect(useTestStore.getState().postQueueSawError).toBe(true);
     const vidMeta = await metaStore.get<CachedMeta>('vid-fail-code');
     expect(vidMeta?.muxFinalFilename).toBeUndefined();
   });

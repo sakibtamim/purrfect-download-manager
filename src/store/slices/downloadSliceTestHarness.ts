@@ -7,6 +7,7 @@ import {
   CachedMeta,
 } from './downloadSlice';
 import { DownloadState, PendingMux } from '../types';
+import type { PostQueueSnapshot } from './uiSlice';
 import { aria2Client, Aria2Download } from '@/lib/aria2Client';
 import { invoke } from '@tauri-apps/api/core';
 
@@ -17,7 +18,8 @@ export const EMPTY_GLOBAL_STAT = {
   numStopped: '0',
 };
 
-export type DownloadTestStoreState = DownloadDataSlice & { pendingMuxes: PendingMux[] };
+export type DownloadTestStoreState = DownloadDataSlice &
+  PostQueueSnapshot & { pendingMuxes: PendingMux[] };
 
 export function createDownloadTestStore(overrides?: Partial<DownloadTestStoreState>) {
   return create<DownloadTestStoreState>()((set, get, api) => ({
@@ -27,6 +29,10 @@ export function createDownloadTestStore(overrides?: Partial<DownloadTestStoreSta
       api as unknown as StoreApi<DownloadState>
     ),
     pendingMuxes: [],
+    postQueueAction: 'none',
+    postQueueArmed: false,
+    postQueueSawError: false,
+    pendingPostQueueAction: null,
     ...overrides,
   }));
 }

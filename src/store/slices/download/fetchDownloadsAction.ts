@@ -5,6 +5,7 @@ import { decodeFilename } from '@/lib/utils';
 import { getDownloadFileName, getDownloadFilePath, openDownloadFile, revealDownloadInFolder } from '@/lib/downloadUiHelpers';
 import { runCompletionActionsOnce } from '@/components/progress/progressHelpers';
 import type { DownloadMetadata } from '../../types';
+import { evaluatePostQueueTransition } from '../uiSlice';
 import { type CachedMeta, getMuxAudioGids } from '../muxRunner';
 import { LOOPBACK_RANGE_PROXY_RE, rebindStaleProxyUri } from '../rangeProxyHelpers';
 import { parseSafeInt } from '../downloadMetaCache';
@@ -255,25 +256,29 @@ async function executeFetchDownloads(ctx: DownloadSliceContext, myGen: number): 
 
     const prevCompleted = get().completed || [];
     const prevFailed = get().failed || [];
+    const prevMuxErrorGids = new Set(
+      (get().pendingMuxes || []).filter((m) => m.status === 'error').map((m) => m.videoGid)
+    );
 
     const newCompleted = completed.filter((c) => !prevCompleted.find((p) => p.gid === c.gid));
     const newFailed = failed.filter((f) => !prevFailed.find((p) => p.gid === f.gid));
 
-    const notify = async (title: string, body: string) => {
-      if (myGen !== getFetchGeneration()) return;
+    const sendOsNotification = async (title: string, body: string, skipGenCheck = false) => {
+      if (!skipGenCheck && myGen !== getFetchGeneration()) return;
       try {
         let permissionGranted = await isPermissionGranted();
         if (!permissionGranted) {
           const permission = await requestPermission();
           permissionGranted = permission === 'granted';
         }
-        if (permissionGranted && myGen === getFetchGeneration()) {
+        if (permissionGranted && (skipGenCheck || myGen === getFetchGeneration())) {
           sendNotification({ title, body });
         }
       } catch (e) {
         console.warn('Notification failed', e);
       }
     };
+    const notify = (title: string, body: string) => sendOsNotification(title, body, false);
 
     const { pendingMuxes, audioGidSet, videoMuxMap } = await discoverPendingMuxes({
       ctx,
@@ -407,6 +412,8 @@ async function executeFetchDownloads(ctx: DownloadSliceContext, myGen: number): 
       return;
     }
 
+    let postQueueNotify: { title: string; body: string } | undefined;
+
     set((state) => {
       const mergedMetadata: Record<string, DownloadMetadata> = { ...state.downloadMetadata };
       for (const [gidKey, entry] of Object.entries(fetchedMetadataUpdates)) {
@@ -426,6 +433,23 @@ async function executeFetchDownloads(ctx: DownloadSliceContext, myGen: number): 
         }
       }
 
+      const pendingMuxesState = state.pendingMuxes || [];
+      const nonErrorPendingMuxCount = pendingMuxesState.filter((m) => m.status !== 'error').length;
+      const sawNewError =
+        newFailed.some((f) => f.status === 'error') ||
+        pendingMuxesState.some((m) => m.status === 'error' && !prevMuxErrorGids.has(m.videoGid));
+      const postQueueEval = evaluatePostQueueTransition({
+        postQueueAction: state.postQueueAction,
+        postQueueArmed: state.postQueueArmed,
+        postQueueSawError: state.postQueueSawError,
+        pendingPostQueueAction: state.pendingPostQueueAction,
+        wasInitialFetch,
+        activeCount: uniqueActive.length,
+        nonErrorPendingMuxCount,
+        sawNewError,
+      });
+      postQueueNotify = postQueueEval.triggerNotify;
+
       return {
         active: uniqueActive,
         completed: uniqueCompleted,
@@ -434,8 +458,13 @@ async function executeFetchDownloads(ctx: DownloadSliceContext, myGen: number): 
         downloadMetadata: mergedMetadata,
         engineStatus: 'connected',
         engineError: null,
+        ...postQueueEval.patch,
       };
     });
+
+    if (postQueueNotify && isTauri()) {
+      void sendOsNotification(postQueueNotify.title, postQueueNotify.body, true);
+    }
   } catch (error) {
     const err = error as Error;
     const priorError = get().engineError;
