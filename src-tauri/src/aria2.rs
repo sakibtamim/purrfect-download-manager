@@ -84,7 +84,7 @@ impl Aria2Lifecycle {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum Aria2BinaryChoice {
+pub(crate) enum Aria2BinaryChoice {
     Sidecar,
     System(PathBuf),
 }
@@ -226,7 +226,7 @@ fn probe_aria2_binary_version(program: &std::ffi::OsStr) -> Option<(u32, u32, u3
     parse_aria2_version(&stdout)
 }
 
-fn select_aria2_binary() -> Aria2BinaryChoice {
+pub(crate) fn select_aria2_binary() -> Aria2BinaryChoice {
     let trusted_system = resolve_trusted_system_aria2_path();
     let Some(sidecar_path) = crate::sidecars::resolve_sidecar_binary_path("pdm-aria2c")
         .filter(|p| crate::sidecars::is_usable_sidecar_binary(p))
@@ -547,6 +547,7 @@ pub(crate) fn start_aria2_daemon(
     secret_token: &str,
     conf_cleanup: &Arc<std::sync::Mutex<Option<std::path::PathBuf>>>,
     lifecycle: &Aria2Lifecycle,
+    scheduler_state: &crate::scheduler::BandwidthSchedulerState,
 ) -> std::io::Result<u16> {
     let aria2_port_opt = find_available_port(6800, 6820);
     let aria2_port = match aria2_port_opt {
@@ -650,12 +651,28 @@ pub(crate) fn start_aria2_daemon(
     }
 
     let binary_choice = select_aria2_binary();
+    if let Some(log_buf) = app.try_state::<crate::diagnostics::DiagnosticsLogBuffer>() {
+        let src_label = match &binary_choice {
+            Aria2BinaryChoice::Sidecar => "bundled sidecar",
+            Aria2BinaryChoice::System(_) => "system binary",
+        };
+        log_buf.push(
+            "info",
+            "aria2",
+            &format!(
+                "Starting aria2 daemon ({}) on port {}",
+                src_label, aria2_port
+            ),
+        );
+    }
     let initial_spawn =
         lifecycle.spawn_if_not_shutdown(|| spawn_aria2_process(app, &aria2_args, &binary_choice));
 
     let app_handle_for_events = app.clone();
     let error_state_for_events = error_state.clone();
     let lifecycle_for_events = lifecycle.clone();
+    let scheduler_state_for_events = scheduler_state.clone();
+    let secret_for_events = secret_token.to_string();
     match initial_spawn {
         Ok(None) => {
             log::info!("Skipping aria2 daemon launch because shutdown is already in progress");
@@ -753,12 +770,40 @@ pub(crate) fn start_aria2_daemon(
                         Ok(Some(next_rx)) => {
                             set_aria2_error(&error_state_for_events, None);
                             let _ = app_handle_for_events.emit("aria2-restarted", aria2_port);
+                            let app_for_sched = app_handle_for_events.clone();
+                            let sched_for_restart = scheduler_state_for_events.clone();
+                            let secret_for_restart = secret_for_events.clone();
+                            let lifecycle_for_restart = lifecycle_for_events.clone();
+                            std::thread::spawn(move || {
+                                std::thread::sleep(Duration::from_millis(400));
+                                if !lifecycle_for_restart.is_shutdown() {
+                                    crate::scheduler::apply_schedule_now(
+                                        &app_for_sched,
+                                        aria2_port,
+                                        &secret_for_restart,
+                                        &sched_for_restart,
+                                        true,
+                                    );
+                                }
+                            });
                             log::info!(
                                 "aria2 daemon restarted successfully (attempt {}/{}) on port {}",
                                 attempt,
                                 ARIA2_RESTART_MAX_ATTEMPTS,
                                 aria2_port
                             );
+                            if let Some(log_buf) = app_handle_for_events
+                                .try_state::<crate::diagnostics::DiagnosticsLogBuffer>(
+                            ) {
+                                log_buf.push(
+                                    "info",
+                                    "aria2",
+                                    &format!(
+                                        "Restarted aria2 daemon (attempt {}/{}) on port {}",
+                                        attempt, ARIA2_RESTART_MAX_ATTEMPTS, aria2_port
+                                    ),
+                                );
+                            }
                             current_rx = Some(next_rx);
                         }
                         Err(err) => {

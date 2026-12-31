@@ -3,6 +3,7 @@
 import { useState, useEffect } from "react";
 import { AlertCircle, Plug } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
+import { formatInvokeError } from "@/lib/diagnostics";
 import {
   getNativeMessagingStatus,
   isTauri,
@@ -27,7 +28,7 @@ export function ExtensionBridgeCard() {
       .catch((err) => {
         if (active) {
           setErrorMessage(
-            err instanceof Error ? err.message : "Unable to check browser extension status."
+            formatInvokeError(err, "Unable to check browser extension status.")
           );
         }
       });

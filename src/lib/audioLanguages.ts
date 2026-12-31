@@ -255,7 +255,7 @@ function cleanFallbackNote(fallbackNote?: string): string {
 /**
  * Resolves a human-readable track label for UI display and MP4 track titles.
  */
-export function getLanguageLabel(rawLang?: string, fallbackNote?: string): string {
+export function getLanguageLabel(rawLang?: string, fallbackNote?: string, defaultFallback = 'Default Audio'): string {
   const base = normalizeLanguageBase(rawLang);
   if (base !== 'und') {
     if (Object.hasOwn(LANGUAGE_LABELS, base)) {
@@ -280,5 +280,5 @@ export function getLanguageLabel(rawLang?: string, fallbackNote?: string): strin
     return cleanedNote;
   }
 
-  return 'Default Audio';
+  return defaultFallback;
 }

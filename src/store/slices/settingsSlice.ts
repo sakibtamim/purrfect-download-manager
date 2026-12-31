@@ -3,6 +3,35 @@ import { enable as enableAutostart, disable as disableAutostart, isEnabled as is
 import { aria2Client } from '@/lib/aria2Client';
 import { isMainTauriWindow, isTauri } from '@/lib/platform';
 import { getSettingsStore, _resetSettingsStoreForTesting } from '@/lib/settingsStore';
+import {
+  DEFAULT_BANDWIDTH_SCHEDULE,
+  normalizeBandwidthSchedule,
+  validateBandwidthSchedule,
+  type BandwidthScheduleConfig,
+} from '@/lib/bandwidthSchedule';
+import {
+  DEFAULT_PROXY_CONFIG,
+  normalizeProxyConfig,
+  stripProxySecretsForPersistence,
+  validateProxyConfig,
+  type ProxyConfig,
+  type ProxyConfigStatus,
+} from '@/lib/proxyConfig';
+import {
+  normalizeCategoryFolders,
+  normalizeFolderRules,
+  type CategoryFolders,
+  type FolderRule,
+} from '@/lib/folderRouting';
+import {
+  DEFAULT_SHORTCUT_BINDINGS,
+  SHORTCUT_ACTION_META,
+  findShortcutConflict,
+  normalizeKeyboardShortcutBindings,
+  normalizeShortcutBinding,
+  type KeyboardShortcutActionId,
+  type KeyboardShortcutBindings,
+} from '@/lib/keyboardShortcuts';
 import type { SpeedUnit } from '@/lib/utils';
 import type { DownloadState } from '../types';
 
@@ -28,6 +57,13 @@ export interface SettingsSlice {
   showTaskbarProgress: boolean;
   autoOpenProgressWindow: boolean;
   showCompletionDialog: boolean;
+  bandwidthSchedule: BandwidthScheduleConfig;
+  proxyConfig: ProxyConfig;
+  autoRouteByCategory: boolean;
+  categoryFolders: CategoryFolders;
+  folderRules: FolderRule[];
+  filenameTemplate: string;
+  keyboardShortcuts: KeyboardShortcutBindings;
 
   initSettings: () => Promise<void>;
   setDefaultDownloadDir: (dir: string) => Promise<void>;
@@ -42,6 +78,15 @@ export interface SettingsSlice {
   setShowTaskbarProgress: (enabled: boolean) => Promise<void>;
   setAutoOpenProgressWindow: (enabled: boolean) => Promise<void>;
   setShowCompletionDialog: (enabled: boolean) => Promise<void>;
+  setBandwidthSchedule: (config: BandwidthScheduleConfig) => Promise<void>;
+  setProxyConfig: (config: ProxyConfig) => Promise<void>;
+  setAutoRouteByCategory: (enabled: boolean) => Promise<void>;
+  setCategoryFolder: (category: keyof CategoryFolders, dir: string) => Promise<void>;
+  setFolderRules: (rules: FolderRule[]) => Promise<void>;
+  setFilenameTemplate: (template: string) => Promise<void>;
+  setKeyboardShortcuts: (bindings: KeyboardShortcutBindings) => Promise<void>;
+  setKeyboardShortcut: (actionId: KeyboardShortcutActionId, binding: string) => Promise<void>;
+  resetKeyboardShortcuts: () => Promise<void>;
 }
 
 export const createSettingsSlice: StateCreator<DownloadState, [], [], SettingsSlice> = (set, get) => ({
@@ -57,6 +102,13 @@ export const createSettingsSlice: StateCreator<DownloadState, [], [], SettingsSl
   showTaskbarProgress: true,
   autoOpenProgressWindow: true,
   showCompletionDialog: true,
+  bandwidthSchedule: DEFAULT_BANDWIDTH_SCHEDULE,
+  proxyConfig: DEFAULT_PROXY_CONFIG,
+  autoRouteByCategory: false,
+  categoryFolders: {},
+  folderRules: [],
+  filenameTemplate: '',
+  keyboardShortcuts: { ...DEFAULT_SHORTCUT_BINDINGS },
 
   initSettings: async () => {
     if (initSettingsInFlight) {
@@ -89,6 +141,20 @@ export const createSettingsSlice: StateCreator<DownloadState, [], [], SettingsSl
       const storedShowCompletionDialog = await store.get<boolean>('showCompletionDialog');
       const showCompletionDialog =
         storedShowCompletionDialog !== null && storedShowCompletionDialog !== undefined ? storedShowCompletionDialog : true;
+      const storedSchedule = await store.get<unknown>('bandwidthSchedule');
+      const bandwidthSchedule = normalizeBandwidthSchedule(storedSchedule);
+      const storedProxyConfig = await store.get<unknown>('proxyConfig');
+      const proxyConfig = normalizeProxyConfig(storedProxyConfig);
+      const storedAutoRoute = await store.get<boolean>('autoRouteByCategory');
+      const autoRouteByCategory = storedAutoRoute === true;
+      const storedCategoryFolders = await store.get<unknown>('categoryFolders');
+      const categoryFolders = normalizeCategoryFolders(storedCategoryFolders);
+      const storedFolderRules = await store.get<unknown>('folderRules');
+      const folderRules = normalizeFolderRules(storedFolderRules);
+      const storedFilenameTemplate = await store.get<string>('filenameTemplate');
+      const filenameTemplate = typeof storedFilenameTemplate === 'string' ? storedFilenameTemplate : '';
+      const storedKeyboardShortcuts = await store.get<unknown>('keyboardShortcuts');
+      const keyboardShortcuts = normalizeKeyboardShortcutBindings(storedKeyboardShortcuts);
 
       const shouldSyncAutostart = isMainTauriWindow();
       let autoStartEnabled = get().autoStart;
@@ -114,11 +180,26 @@ export const createSettingsSlice: StateCreator<DownloadState, [], [], SettingsSl
         showTaskbarProgress,
         autoOpenProgressWindow,
         showCompletionDialog,
+        bandwidthSchedule,
+        proxyConfig,
+        autoRouteByCategory,
+        categoryFolders,
+        folderRules,
+        filenameTemplate,
+        keyboardShortcuts,
       });
 
       if (shouldSyncAutostart) {
         import('@tauri-apps/api/core').then(({ invoke }) => {
           invoke('sync_tray_autostart', { enabled: autoStartEnabled }).catch(console.warn);
+          invoke('update_bandwidth_schedule', { config: bandwidthSchedule }).catch(console.warn);
+          invoke<ProxyConfigStatus>('get_proxy_config_status')
+            .then((status) => {
+              if (status?.config) {
+                set({ proxyConfig: status.config });
+              }
+            })
+            .catch(console.warn);
         }).catch(console.warn);
       }
 
@@ -254,5 +335,112 @@ export const createSettingsSlice: StateCreator<DownloadState, [], [], SettingsSl
     await store.set('showCompletionDialog', enabled);
     await store.save();
     set({ showCompletionDialog: enabled });
+  },
+
+  setBandwidthSchedule: async (config: BandwidthScheduleConfig) => {
+    const validationError = validateBandwidthSchedule(config);
+    if (validationError) {
+      throw new Error(validationError);
+    }
+    if (isTauri()) {
+      const { invoke } = await import('@tauri-apps/api/core');
+      await invoke('update_bandwidth_schedule', { config });
+    }
+    const store = await getSettingsStore();
+    await store.set('bandwidthSchedule', config);
+    await store.save();
+    set({ bandwidthSchedule: config });
+  },
+
+  setProxyConfig: async (config: ProxyConfig) => {
+    const validationError = validateProxyConfig(config);
+    if (validationError) {
+      throw new Error(validationError);
+    }
+    const persisted = stripProxySecretsForPersistence(config);
+    let nextConfig = config;
+    if (isTauri()) {
+      const { invoke } = await import('@tauri-apps/api/core');
+      const status = await invoke<ProxyConfigStatus>('update_proxy_config', { config: persisted });
+      if (status?.config) {
+        nextConfig = status.config;
+      }
+    }
+    const store = await getSettingsStore();
+    await store.set('proxyConfig', persisted);
+    await store.save();
+    set({ proxyConfig: nextConfig });
+  },
+
+  setAutoRouteByCategory: async (enabled: boolean) => {
+    const store = await getSettingsStore();
+    await store.set('autoRouteByCategory', enabled);
+    await store.save();
+    set({ autoRouteByCategory: enabled });
+  },
+
+  setCategoryFolder: async (category: keyof CategoryFolders, dir: string) => {
+    const trimmed = dir.trim();
+    const next: CategoryFolders = { ...get().categoryFolders };
+    if (trimmed) {
+      next[category] = trimmed;
+    } else {
+      delete next[category];
+    }
+    const store = await getSettingsStore();
+    await store.set('categoryFolders', next);
+    await store.save();
+    set({ categoryFolders: next });
+  },
+
+  setFolderRules: async (rules: FolderRule[]) => {
+    const normalized = normalizeFolderRules(rules);
+    const store = await getSettingsStore();
+    await store.set('folderRules', normalized);
+    await store.save();
+    set({ folderRules: normalized });
+  },
+
+  setFilenameTemplate: async (template: string) => {
+    const store = await getSettingsStore();
+    await store.set('filenameTemplate', template);
+    await store.save();
+    set({ filenameTemplate: template });
+  },
+
+  setKeyboardShortcuts: async (bindings: KeyboardShortcutBindings) => {
+    const normalized = normalizeKeyboardShortcutBindings(bindings);
+    const store = await getSettingsStore();
+    await store.set('keyboardShortcuts', normalized);
+    await store.save();
+    set({ keyboardShortcuts: normalized });
+  },
+
+  setKeyboardShortcut: async (actionId: KeyboardShortcutActionId, binding: string) => {
+    const normalized = normalizeShortcutBinding(binding);
+    if (!normalized) {
+      throw new Error('Invalid shortcut binding. Escape, Tab, and bare modifiers cannot be used.');
+    }
+    const current = get().keyboardShortcuts;
+    const conflictId = findShortcutConflict(current, actionId, normalized);
+    if (conflictId) {
+      throw new Error(`Shortcut is already assigned to "${SHORTCUT_ACTION_META[conflictId].label}".`);
+    }
+    const next: KeyboardShortcutBindings = {
+      ...current,
+      [actionId]: normalized,
+    };
+    const store = await getSettingsStore();
+    await store.set('keyboardShortcuts', next);
+    await store.save();
+    set({ keyboardShortcuts: next });
+  },
+
+  resetKeyboardShortcuts: async () => {
+    const defaults: KeyboardShortcutBindings = { ...DEFAULT_SHORTCUT_BINDINGS };
+    const store = await getSettingsStore();
+    await store.set('keyboardShortcuts', defaults);
+    await store.save();
+    set({ keyboardShortcuts: defaults });
   },
 });

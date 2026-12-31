@@ -290,4 +290,61 @@ describe('ytdlpClient format sizing, dedupe, and resolution labels', () => {
     expect(info.formats[0].fileSize).toBe(0);
     expect(info.fileSize).toBe(0);
   });
+
+  it('parses manual and auto subtitles with manual-over-auto dedupe, srt-over-vtt preference, and hasChapters', async () => {
+    vi.mocked(invoke).mockResolvedValue(
+      JSON.stringify({
+        title: 'Subtitled Video',
+        duration: 120,
+        chapters: [{ start_time: 0, end_time: 60, title: 'Intro' }],
+        formats: [
+          {
+            format_id: '22',
+            ext: 'mp4',
+            resolution: '1280x720',
+            width: 1280,
+            height: 720,
+            protocol: 'https',
+            url: 'https://video.example.com/v.mp4',
+            vcodec: 'avc1',
+            acodec: 'mp4a',
+          },
+        ],
+        subtitles: {
+          'en-US': [
+            { ext: 'vtt', url: 'https://subs.example.com/en-manual.vtt' },
+            { ext: 'srt', url: 'https://subs.example.com/en-manual.srt' },
+          ],
+          '-bad': [{ ext: 'srt', url: 'https://subs.example.com/bad.srt' }],
+        },
+        automatic_captions: {
+          en: [{ ext: 'srt', url: 'https://subs.example.com/en-auto.srt' }],
+          es: [{ ext: 'vtt', url: 'https://subs.example.com/es-auto.vtt' }],
+          fr: [{ ext: 'json3', url: 'https://subs.example.com/fr.json3' }],
+          de: [{ ext: 'srt', url: 'javascript:alert(1)' }],
+        },
+      })
+    );
+
+    const info = await ytdlpClient.extractVideoInfo('https://example.com/watch?v=subs');
+    expect(info.hasChapters).toBe(true);
+    expect(info.subtitles).toEqual([
+      {
+        lang: 'en-US',
+        iso639_2: 'eng',
+        label: 'English',
+        isAuto: false,
+        ext: 'srt',
+        url: 'https://subs.example.com/en-manual.srt',
+      },
+      {
+        lang: 'es',
+        iso639_2: 'spa',
+        label: 'Spanish',
+        isAuto: true,
+        ext: 'vtt',
+        url: 'https://subs.example.com/es-auto.vtt',
+      },
+    ]);
+  });
 });

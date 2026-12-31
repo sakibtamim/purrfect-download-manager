@@ -454,8 +454,16 @@ export class Aria2Client {
     return this.call<Aria2FileServers[]>("getServers", [gid]);
   }
 
-  async changeOption(gid: string, options: Record<string, string>): Promise<string> {
+  async changeOption(gid: string, options: Record<string, string | string[]>): Promise<string> {
     return this.call<string>("changeOption", [gid, options]);
+  }
+
+  async changePosition(
+    gid: string,
+    pos: number,
+    how: 'POS_SET' | 'POS_CUR' | 'POS_END'
+  ): Promise<number> {
+    return this.call<number>("changePosition", [gid, pos, how]);
   }
 
   async tellActive(keys?: string[]): Promise<Aria2Download[]> {

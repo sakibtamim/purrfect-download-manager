@@ -2,7 +2,9 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { getLanguageLabel, normalizeLanguageBase, toIso639_2 } from './audioLanguages';
 import { isTauri, redactUrlForLog } from './platform';
-import { decodeFilename, isPublicHttpUrl, isSafeHttpUrl, sanitizeHeaderRecord } from './utils';
+import { decodeFilename, isManifestUrl, isPublicHttpUrl, isSafeHttpUrl, isYouTubePageUrl, sanitizeHeaderRecord } from './utils';
+
+export type StreamProtocol = 'http' | 'hls' | 'dash';
 
 export interface YtDlpAudioTrack {
   format_id: string;
@@ -32,6 +34,16 @@ export interface YtDlpFormat {
   width?: number;
   height?: number;
   httpHeaders?: Record<string, string>;
+  streamProtocol?: StreamProtocol;
+}
+
+export interface YtDlpSubtitleTrack {
+  lang: string;               // Safe language tag (e.g., 'en', 'en-US', 'es')
+  iso639_2: string;           // 3-letter ISO-639-2/T code (e.g., 'eng', 'spa', 'und')
+  label: string;              // Human-readable name (e.g., 'English', 'Unknown Language')
+  isAuto: boolean;
+  ext: 'vtt' | 'srt';
+  url: string;
 }
 
 export interface YtDlpVideoInfo {
@@ -42,6 +54,8 @@ export interface YtDlpVideoInfo {
   duration: number;
   ext: string;
   formats: YtDlpFormat[];
+  subtitles?: YtDlpSubtitleTrack[];
+  hasChapters?: boolean;
 }
 
 export interface RawFormat {
@@ -66,9 +80,37 @@ export interface RawFormat {
 }
 
 export const isDirectHttp = (f: RawFormat): boolean => {
-  const proto = f.protocol || '';
+  const proto = (f.protocol || '').toLowerCase();
   const u = f.url || '';
-  return Boolean(u) && isSafeHttpUrl(u) && !proto.includes('m3u8') && !u.includes('.m3u8') && !u.includes('/hls_playlist/');
+  return (
+    Boolean(u) &&
+    isSafeHttpUrl(u) &&
+    !proto.includes('m3u8') &&
+    !proto.includes('dash') &&
+    !proto.includes('mpd') &&
+    !u.includes('.m3u8') &&
+    !u.includes('/hls_playlist/') &&
+    !isManifestUrl(u)
+  );
+};
+
+export const getStreamProtocol = (f: RawFormat): StreamProtocol | null => {
+  const u = f.url || '';
+  if (!u || !isSafeHttpUrl(u)) return null;
+  const proto = (f.protocol || '').toLowerCase();
+  let pathname = '';
+  try {
+    pathname = new URL(u.trim()).pathname.toLowerCase();
+  } catch {
+    return null;
+  }
+  if (proto.includes('m3u8') || pathname.includes('/hls_playlist/') || pathname.endsWith('.m3u8')) {
+    return 'hls';
+  }
+  if (proto.includes('dash') || proto.includes('mpd') || pathname.endsWith('.mpd')) {
+    return 'dash';
+  }
+  return 'http';
 };
 
 const isDubbedAudioFormat = (f: RawFormat): boolean => {
@@ -262,18 +304,153 @@ function createSidecarTaskId(prefix: string): string {
   return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
+export interface ParsedYtdlpProgress {
+  downloadedBytes?: number;
+  totalBytes?: number;
+  speedBytesPerSec?: number;
+  percent?: number;
+}
+
+const PDM_PROGRESS_PREFIX = 'PDM_PROGRESS:';
+
+function parseOptionalNonNegNumber(raw: string | undefined): number | undefined {
+  if (!raw) return undefined;
+  const cleaned = raw.trim().replace(/%$/, '').trim();
+  if (!cleaned || cleaned === 'NA' || cleaned === 'None' || cleaned === 'N/A' || cleaned === 'unknown') {
+    return undefined;
+  }
+  const num = Number(cleaned);
+  if (!Number.isFinite(num) || num < 0) return undefined;
+  return num;
+}
+
+/**
+ * Parses structured yt-dlp `--progress-template` output:
+ * `PDM_PROGRESS:<downloaded>|<total>|<total_estimate>|<speed>|<percent_str>`
+ */
+export function parseYtdlpProgressLine(line: string): ParsedYtdlpProgress | null {
+  if (typeof line !== 'string') return null;
+  const idx = line.indexOf(PDM_PROGRESS_PREFIX);
+  if (idx === -1) return null;
+  const payload = line.slice(idx + PDM_PROGRESS_PREFIX.length).trim();
+  const parts = payload.split('|');
+  if (parts.length < 5) return null;
+
+  const downloadedBytes = parseOptionalNonNegNumber(parts[0]);
+  const totalExact = parseOptionalNonNegNumber(parts[1]);
+  const totalEstimate = parseOptionalNonNegNumber(parts[2]);
+  const totalBytes = totalExact && totalExact > 0 ? totalExact : totalEstimate;
+  const speedBytesPerSec = parseOptionalNonNegNumber(parts[3]);
+  const percent = parseOptionalNonNegNumber(parts[4]);
+
+  if (
+    downloadedBytes === undefined &&
+    totalBytes === undefined &&
+    speedBytesPerSec === undefined &&
+    percent === undefined
+  ) {
+    return null;
+  }
+
+  return {
+    ...(downloadedBytes !== undefined ? { downloadedBytes: Math.round(downloadedBytes) } : {}),
+    ...(totalBytes !== undefined ? { totalBytes: Math.round(totalBytes) } : {}),
+    ...(speedBytesPerSec !== undefined ? { speedBytesPerSec: Math.round(speedBytesPerSec) } : {}),
+    ...(percent !== undefined ? { percent: Math.min(100, Math.max(0, percent)) } : {}),
+  };
+}
+
 export interface DownloadMediaStreamProgress {
   taskId?: string;
   line?: string;
   progress?: number;
+  downloadedBytes?: number;
+  totalBytes?: number;
+  speedBytesPerSec?: number;
+}
+
+const SAFE_SUBTITLE_LANG_RE = /^(?!-)[a-zA-Z0-9_-]{1,20}$/;
+
+interface RawSubtitleEntry {
+  ext?: string;
+  url?: string;
+}
+
+function pickPreferredSubtitleEntry(entries: unknown): { ext: 'srt' | 'vtt'; url: string } | null {
+  if (!Array.isArray(entries)) return null;
+  let vttFallback: { ext: 'vtt'; url: string } | null = null;
+  for (const raw of entries) {
+    if (!raw || typeof raw !== 'object') continue;
+    const entry = raw as RawSubtitleEntry;
+    const url = typeof entry.url === 'string' ? entry.url.trim() : '';
+    const ext = typeof entry.ext === 'string' ? entry.ext.trim().toLowerCase() : '';
+    if (!url || !isSafeHttpUrl(url)) continue;
+    if (ext === 'srt') {
+      return { ext: 'srt', url };
+    }
+    if (ext === 'vtt' && !vttFallback) {
+      vttFallback = { ext: 'vtt', url };
+    }
+  }
+  return vttFallback;
+}
+
+export function parseSubtitleTracks(
+  manualSubtitles: unknown,
+  automaticCaptions: unknown
+): YtDlpSubtitleTrack[] {
+  const byBase = new Map<string, YtDlpSubtitleTrack>();
+
+  const ingest = (source: unknown, isAuto: boolean) => {
+    if (!source || typeof source !== 'object' || Array.isArray(source)) return;
+    for (const [rawLang, entries] of Object.entries(source as Record<string, unknown>)) {
+      const lang = rawLang.trim();
+      if (!SAFE_SUBTITLE_LANG_RE.test(lang)) continue;
+      const picked = pickPreferredSubtitleEntry(entries);
+      if (!picked) continue;
+      const base = normalizeLanguageBase(lang);
+      const dedupeKey = base !== 'und' ? base : lang.toLowerCase();
+      const existing = byBase.get(dedupeKey);
+      // Manual always wins over auto; first match within same tier wins
+      if (existing && (!existing.isAuto || isAuto)) continue;
+      byBase.set(dedupeKey, {
+        lang,
+        iso639_2: toIso639_2(lang),
+        label: getLanguageLabel(lang, undefined, 'Unknown Language'),
+        isAuto,
+        ext: picked.ext,
+        url: picked.url,
+      });
+    }
+  };
+
+  ingest(manualSubtitles, false);
+  ingest(automaticCaptions, true);
+
+  return Array.from(byBase.values()).sort((a, b) => {
+    if (a.isAuto !== b.isAuto) return a.isAuto ? 1 : -1;
+    const labelDiff = a.label.localeCompare(b.label);
+    if (labelDiff !== 0) return labelDiff;
+    return a.lang.localeCompare(b.lang);
+  });
 }
 
 export interface DownloadMediaStreamOptions {
+  taskId?: string;
   url: string;
   outputDir?: string;
   filename?: string;
   formatId?: string;
   rangeProxyTarget?: string;
+  headers?: string[] | Record<string, string>;
+  cookies?: string;
+  userAgent?: string;
+  referrer?: string;
+  subtitleLangs?: string[];
+  includeAutoSubs?: boolean;
+  embedSubs?: boolean;
+  embedChapters?: boolean;
+  embedThumbnail?: boolean;
   onProgress?: (payload: DownloadMediaStreamProgress) => void;
 }
 
@@ -293,8 +470,30 @@ function normalizeRangeProxyTarget(rawTarget?: string): string | undefined {
   return trimmed;
 }
 
-export async function downloadMediaStream(options: DownloadMediaStreamOptions): Promise<{ code: number; stdout: string; stderr: string }> {
-  const { url, outputDir, filename, formatId, rangeProxyTarget, onProgress } = options;
+export async function cancelSidecarTask(taskId: string): Promise<boolean> {
+  if (!taskId || typeof taskId !== 'string') return false;
+  assertTauriRuntime();
+  return invoke<boolean>('cancel_sidecar_task', { taskId: taskId.trim() });
+}
+
+export async function downloadMediaStream(options: DownloadMediaStreamOptions): Promise<{ code: number; stdout: string; stderr: string; path?: string }> {
+  const {
+    url,
+    outputDir,
+    filename,
+    formatId,
+    rangeProxyTarget,
+    headers,
+    cookies,
+    userAgent,
+    referrer,
+    subtitleLangs,
+    includeAutoSubs,
+    embedSubs,
+    embedChapters,
+    embedThumbnail,
+    onProgress,
+  } = options;
   const hasRangeProxyTarget = typeof rangeProxyTarget === 'string' && rangeProxyTarget.trim().length > 0;
   const urlValid = hasRangeProxyTarget ? isSafeHttpUrl(url) : isPublicHttpUrl(url);
   if (!urlValid) {
@@ -308,22 +507,42 @@ export async function downloadMediaStream(options: DownloadMediaStreamOptions): 
 
   const safeFilename = filename && filename.trim() ? decodeFilename(filename) : undefined;
   const normalizedProxyToken = normalizeRangeProxyTarget(rangeProxyTarget);
-  const taskId = createSidecarTaskId('ytdlp');
+  const taskId = options.taskId && options.taskId.trim() ? options.taskId.trim() : createSidecarTaskId('ytdlp');
+  const authFields = buildExtractInvokePayload(url, { headers, cookies, userAgent, referrer });
 
   let unlisten: (() => void) | undefined;
   try {
     unlisten = await listen<DownloadMediaStreamProgress>('ytdlp-download-progress', (event) => {
       if (event.payload?.taskId !== taskId) return;
-      onProgress?.(event.payload);
+      const parsed = event.payload.line ? parseYtdlpProgressLine(event.payload.line) : null;
+      if (parsed) {
+        onProgress?.({
+          ...event.payload,
+          ...(parsed.percent !== undefined ? { progress: parsed.percent } : {}),
+          ...(parsed.downloadedBytes !== undefined ? { downloadedBytes: parsed.downloadedBytes } : {}),
+          ...(parsed.totalBytes !== undefined ? { totalBytes: parsed.totalBytes } : {}),
+          ...(parsed.speedBytesPerSec !== undefined ? { speedBytesPerSec: parsed.speedBytesPerSec } : {}),
+        });
+      } else {
+        onProgress?.(event.payload);
+      }
     });
 
-    const output = await invoke<{ code: number; stdout: string; stderr: string }>('ytdlp_download_media_stream', {
+    const output = await invoke<{ code: number; stdout: string; stderr: string; path?: string }>('ytdlp_download_media_stream', {
       taskId,
       streamUrl: url.trim(),
       outputDir,
       filename: safeFilename,
       formatId,
       rangeProxyTarget: normalizedProxyToken,
+      ...(authFields.cookies ? { cookies: authFields.cookies } : {}),
+      ...(authFields.userAgent ? { userAgent: authFields.userAgent } : {}),
+      ...(authFields.referrer ? { referrer: authFields.referrer } : {}),
+      ...(subtitleLangs && subtitleLangs.length > 0 ? { subtitleLangs } : {}),
+      ...(includeAutoSubs ? { includeAutoSubs: true } : {}),
+      ...(embedSubs ? { embedSubs: true } : {}),
+      ...(embedChapters ? { embedChapters: true } : {}),
+      ...(embedThumbnail ? { embedThumbnail: true } : {}),
     });
 
     if (output.code !== 0) {
@@ -334,6 +553,7 @@ export async function downloadMediaStream(options: DownloadMediaStreamOptions): 
       code: output.code ?? 0,
       stdout: output.stdout ?? '',
       stderr: output.stderr ?? '',
+      ...(output.path ? { path: output.path } : {}),
     };
   } catch (error) {
     console.error("[yt-dlp] downloadMediaStream failed:", error);
@@ -402,6 +622,156 @@ function buildExtractInvokePayload(
   return payload;
 }
 
+export interface YtDlpPlaylistEntry {
+  id: string;
+  title: string;
+  url: string;
+  duration?: number;
+  thumbnail?: string;
+}
+
+export interface YtDlpPlaylistInfo {
+  title: string;
+  entries: YtDlpPlaylistEntry[];
+  truncated: boolean;
+}
+
+export interface ExtractPlaylistInfoOptions {
+  maxItems?: number;
+  cookies?: string;
+  userAgent?: string;
+  referer?: string;
+}
+
+const DEFAULT_PLAYLIST_MAX_ITEMS = 50;
+const MAX_PLAYLIST_MAX_ITEMS = 200;
+const YOUTUBE_VIDEO_ID_RE = /^[\w-]{11}$/;
+
+function resolvePlaylistEntryUrl(rawEntry: Record<string, unknown>, playlistUrl: string): string | null {
+  const rawUrl = typeof rawEntry.url === 'string' ? rawEntry.url.trim() : '';
+  if (rawUrl && isSafeHttpUrl(rawUrl) && isPublicHttpUrl(rawUrl)) {
+    return rawUrl;
+  }
+  const rawWebpageUrl = typeof rawEntry.webpage_url === 'string' ? rawEntry.webpage_url.trim() : '';
+  if (rawWebpageUrl && isSafeHttpUrl(rawWebpageUrl) && isPublicHttpUrl(rawWebpageUrl)) {
+    return rawWebpageUrl;
+  }
+  if (isYouTubePageUrl(playlistUrl)) {
+    const candidateId =
+      (rawUrl && YOUTUBE_VIDEO_ID_RE.test(rawUrl) ? rawUrl : '') ||
+      (typeof rawEntry.id === 'string' && YOUTUBE_VIDEO_ID_RE.test(rawEntry.id.trim())
+        ? rawEntry.id.trim()
+        : '');
+    if (candidateId) {
+      return `https://www.youtube.com/watch?v=${candidateId}`;
+    }
+  }
+  return null;
+}
+
+export async function extractPlaylistInfo(
+  playlistUrl: string,
+  options?: ExtractPlaylistInfoOptions
+): Promise<YtDlpPlaylistInfo> {
+  if (!isPublicHttpUrl(playlistUrl)) {
+    throw new Error('Invalid playlist URL: only public HTTP/HTTPS URLs are supported.');
+  }
+  assertTauriRuntime();
+
+  const rawMaxItems = options?.maxItems;
+  if (rawMaxItems !== undefined) {
+    if (typeof rawMaxItems !== 'number' || !Number.isInteger(rawMaxItems)) {
+      throw new Error(`Invalid maxItems: must be an integer between 1 and ${MAX_PLAYLIST_MAX_ITEMS}.`);
+    }
+  }
+  const maxItems = rawMaxItems ?? DEFAULT_PLAYLIST_MAX_ITEMS;
+  if (maxItems < 1 || maxItems > MAX_PLAYLIST_MAX_ITEMS) {
+    throw new Error(`Invalid maxItems: must be an integer between 1 and ${MAX_PLAYLIST_MAX_ITEMS}.`);
+  }
+
+  const payload: {
+    url: string;
+    maxItems: number;
+    cookies?: string;
+    userAgent?: string;
+    referer?: string;
+  } = {
+    url: playlistUrl.trim(),
+    maxItems,
+  };
+
+  if (options?.cookies) {
+    const cleaned = stripControlChars(options.cookies);
+    if (cleaned) payload.cookies = cleaned.slice(0, MAX_COOKIES_LENGTH);
+  }
+  if (options?.userAgent) {
+    const cleaned = stripControlChars(options.userAgent);
+    if (cleaned) payload.userAgent = cleaned.slice(0, MAX_HEADER_FIELD_LENGTH);
+  }
+  if (options?.referer) {
+    const cleaned = stripControlChars(options.referer).slice(0, MAX_HEADER_FIELD_LENGTH);
+    if (cleaned && isSafeHttpUrl(cleaned)) payload.referer = cleaned;
+  }
+
+  const stdout = await invoke<string>('ytdlp_extract_playlist', payload);
+  let data: Record<string, unknown>;
+  try {
+    const parsed = JSON.parse(stdout);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error('Unexpected playlist JSON payload');
+    }
+    data = parsed as Record<string, unknown>;
+  } catch (err) {
+    throw new Error(
+      `Failed to parse yt-dlp playlist output: ${err instanceof Error ? err.message : String(err)}`
+    );
+  }
+
+  const rawEntries = Array.isArray(data.entries) ? data.entries : [];
+  const entries: YtDlpPlaylistEntry[] = [];
+  const seenIds = new Set<string>();
+  for (let i = 0; i < rawEntries.length; i++) {
+    const item = rawEntries[i];
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const rawEntry = item as Record<string, unknown>;
+    const resolvedUrl = resolvePlaylistEntryUrl(rawEntry, playlistUrl);
+    if (!resolvedUrl) continue;
+    const baseId =
+      typeof rawEntry.id === 'string' && rawEntry.id.trim()
+        ? rawEntry.id.trim()
+        : `${i}-${resolvedUrl}`;
+    const id = seenIds.has(baseId) ? `${baseId}-${i}` : baseId;
+    seenIds.add(id);
+    const title =
+      typeof rawEntry.title === 'string' && rawEntry.title.trim()
+        ? rawEntry.title.trim()
+        : `Item ${i + 1}`;
+    const duration =
+      typeof rawEntry.duration === 'number' && Number.isFinite(rawEntry.duration) && rawEntry.duration > 0
+        ? rawEntry.duration
+        : undefined;
+    const rawThumb = typeof rawEntry.thumbnail === 'string' ? rawEntry.thumbnail.trim() : '';
+    const thumbnail = rawThumb && isSafeHttpUrl(rawThumb) ? rawThumb : undefined;
+    entries.push({
+      id,
+      title,
+      url: resolvedUrl,
+      ...(duration !== undefined ? { duration } : {}),
+      ...(thumbnail !== undefined ? { thumbnail } : {}),
+    });
+  }
+
+  const title =
+    typeof data.title === 'string' && data.title.trim() ? data.title.trim() : 'Playlist';
+  const truncated = rawEntries.length >= maxItems;
+
+  return {
+    title,
+    entries,
+    truncated,
+  };
+}
+
 export const ytdlpClient = {
   /**
    * Extracts direct video stream URLs and metadata from a given URL using yt-dlp.
@@ -429,12 +799,25 @@ export const ytdlpClient = {
         const primaryAudioTrack = groupedAudioTracks[0];
         const totalAudioFileSize = groupedAudioTracks.reduce((sum, t) => sum + (t.fileSize || 0), 0);
 
-        const formatCandidates: Array<{ format: YtDlpFormat; tbr: number }> = data.formats
-          .filter((f: RawFormat) => f.vcodec !== 'none' && f.url && isDirectHttp(f))
-          .map((f: RawFormat) => {
+        const directHttpRaw = (data.formats as RawFormat[]).filter(
+          (f: RawFormat) => f.vcodec !== 'none' && f.url && isDirectHttp(f)
+        );
+        const manifestRaw =
+          directHttpRaw.length === 0
+            ? (data.formats as RawFormat[]).filter((f: RawFormat) => {
+                if (f.vcodec === 'none' || !f.url) return false;
+                const proto = getStreamProtocol(f);
+                return proto === 'hls' || proto === 'dash';
+              })
+            : [];
+        const selectedRawFormats = directHttpRaw.length > 0 ? directHttpRaw : manifestRaw;
+
+        const formatCandidates: Array<{ format: YtDlpFormat; tbr: number }> = selectedRawFormats.map(
+          (f: RawFormat) => {
             const hasAudio = f.acodec !== 'none';
+            const streamProtocol = getStreamProtocol(f) || 'http';
             // We force mp4 container for muxed results
-            const finalExt = !hasAudio ? 'mp4' : (f.ext || 'mp4');
+            const finalExt = !hasAudio || streamProtocol !== 'http' ? 'mp4' : (f.ext || 'mp4');
             const rawHttpHeaders = f.http_headers || data.http_headers;
             const sanitizedHeaders =
               rawHttpHeaders && typeof rawHttpHeaders === 'object'
@@ -445,7 +828,8 @@ export const ytdlpClient = {
                 ? sanitizedHeaders
                 : undefined;
             const videoFileSize = getRawFormatSize(f, durationSec);
-            const combinedFileSize = videoFileSize + (!hasAudio ? totalAudioFileSize : 0);
+            const combinedFileSize =
+              videoFileSize + (!hasAudio && streamProtocol === 'http' ? totalAudioFileSize : 0);
 
             const format: YtDlpFormat = {
               format_id: f.format_id || 'unknown',
@@ -456,12 +840,19 @@ export const ytdlpClient = {
               fileSize: combinedFileSize,
               ...(!hasAudio ? { videoFileSize } : {}),
               url: f.url!,
-              audioUrl: !hasAudio && primaryAudioTrack ? primaryAudioTrack.url : undefined,
-              ...(!hasAudio && groupedAudioTracks.length > 0 ? { audioTracks: groupedAudioTracks } : {}),
+              streamProtocol,
+              audioUrl:
+                !hasAudio && streamProtocol === 'http' && primaryAudioTrack
+                  ? primaryAudioTrack.url
+                  : undefined,
+              ...(!hasAudio && streamProtocol === 'http' && groupedAudioTracks.length > 0
+                ? { audioTracks: groupedAudioTracks }
+                : {}),
               ...(httpHeaders ? { httpHeaders } : {}),
             };
             return { format, tbr: getRawFormatBitrate(f) };
-          });
+          }
+        );
 
         // Deduplicate formats with the same resolution (keep highest fileSize, then highest tbr)
         const uniqueFormats = new Map<string, { format: YtDlpFormat; tbr: number }>();
@@ -516,6 +907,11 @@ export const ytdlpClient = {
         fileSize = availableFormats[0].fileSize || fileSize;
         ext = availableFormats[0].ext || ext;
       }
+      // Last-resort fallback: accept top-level manifest URL if yt-dlp returned no formats array
+      if (!directUrl && data.url && getStreamProtocol({ url: data.url, protocol: data.protocol })) {
+        directUrl = data.url;
+        ext = data.ext || 'mp4';
+      }
 
       if (!fileSize && availableFormats.length > 0) {
         fileSize = availableFormats.find((f) => f.url === directUrl)?.fileSize || availableFormats[0].fileSize || 0;
@@ -528,6 +924,8 @@ export const ytdlpClient = {
       const safeThumbnail = typeof data.thumbnail === 'string' && isSafeHttpUrl(data.thumbnail)
         ? data.thumbnail.trim()
         : '';
+      const subtitles = parseSubtitleTracks(data.subtitles, data.automatic_captions);
+      const hasChapters = Array.isArray(data.chapters) && data.chapters.length > 0;
 
       return {
         title: data.title || 'Unknown Video',
@@ -536,7 +934,9 @@ export const ytdlpClient = {
         fileSize,
         duration: data.duration || 0,
         ext,
-        formats: availableFormats
+        formats: availableFormats,
+        ...(subtitles.length > 0 ? { subtitles } : {}),
+        ...(hasChapters ? { hasChapters: true } : {}),
       };
 
     } catch (error) {
@@ -544,5 +944,7 @@ export const ytdlpClient = {
       throw error;
     }
   },
-  downloadMediaStream
+  extractPlaylistInfo,
+  downloadMediaStream,
+  cancelSidecarTask
 };

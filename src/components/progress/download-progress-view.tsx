@@ -9,6 +9,7 @@ import {
   type Aria2FileServers,
 } from "@/lib/aria2Client";
 import { isTauri } from "@/lib/platform";
+import { formatInvokeError } from "@/lib/diagnostics";
 import {
   copyTextToClipboard,
   formatEta,
@@ -58,6 +59,7 @@ export interface DownloadProgressViewProps {
 
 export function DownloadProgressView({ gid }: DownloadProgressViewProps) {
   const speedUnit = useAppStore((state) => state.speedUnit);
+  const setDownloadSpeedLimit = useAppStore((state) => state.setDownloadSpeedLimit);
   const showCompletionDialog = useAppStore((state) => state.showCompletionDialog);
   const setShowCompletionDialog = useAppStore((state) => state.setShowCompletionDialog);
 
@@ -181,7 +183,7 @@ export function DownloadProgressView({ gid }: DownloadProgressViewProps) {
         }
       } catch (err) {
         if (!active) return;
-        setError(err instanceof Error ? err.message : "Unable to load download status.");
+        setError(formatInvokeError(err, "Unable to load download status."));
         if (!optionLoaded) {
           optionLoaded = true;
           setLimiterLoaded(true);
@@ -337,7 +339,7 @@ export function DownloadProgressView({ gid }: DownloadProgressViewProps) {
         setDownload((prev) => (prev ? { ...prev, status: "paused", downloadSpeed: "0" } : prev));
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Action failed.");
+      setError(formatInvokeError(err, "Action failed."));
     }
   }, [download, gid]);
 
@@ -346,7 +348,7 @@ export function DownloadProgressView({ gid }: DownloadProgressViewProps) {
       await aria2Client.remove(gid);
       setDownload((prev) => (prev ? { ...prev, status: "removed", downloadSpeed: "0" } : prev));
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to cancel download.");
+      setError(formatInvokeError(err, "Failed to cancel download."));
     }
   }, [gid]);
 
@@ -362,7 +364,7 @@ export function DownloadProgressView({ gid }: DownloadProgressViewProps) {
         setError("Retry requires the desktop main window.");
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to request retry.");
+      setError(formatInvokeError(err, "Failed to request retry."));
     } finally {
       setIsRetrying(false);
     }
@@ -409,12 +411,12 @@ export function DownloadProgressView({ gid }: DownloadProgressViewProps) {
 
   const handleApplySpeedLimit = useCallback(
     async (enabled: boolean, kbps: number) => {
-      const value = enabled ? `${kbps}K` : "0";
-      await aria2Client.changeOption(gid, { "max-download-limit": value });
+      const bytesPerSecond = enabled ? String(Math.max(1, Math.round(kbps)) * 1024) : "0";
+      await setDownloadSpeedLimit(gid, bytesPerSecond);
       setLimiterEnabled(enabled);
       setLimiterKbps(kbps);
     },
-    [gid]
+    [gid, setDownloadSpeedLimit]
   );
 
   const handleSaveCompletionOptions = useCallback(

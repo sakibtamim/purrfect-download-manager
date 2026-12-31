@@ -8,6 +8,8 @@ import {
   type CachedMeta,
   getMuxAudioTracks,
   getMuxAudioGids,
+  getMuxSubtitleTracks,
+  getMuxSubtitleGids,
   stripMuxMetaFields,
   deleteMuxArtifactPaths,
   runFfmpegMux,
@@ -47,12 +49,17 @@ export async function discoverPendingMuxes(params: {
       continue;
     }
     const cached = await getCachedMeta(dl.gid);
-    if (cached?.isCompanionAudio || cached?.companionVideoGid) {
+    if (cached?.isCompanionAudio || cached?.isCompanionSubtitle || cached?.companionVideoGid) {
       companionAudioGids.add(dl.gid);
     }
     if (cached?.companionAudioTracks) {
       for (const track of cached.companionAudioTracks) {
         if (track.gid) companionAudioGids.add(track.gid);
+      }
+    }
+    if (cached?.companionSubtitleTracks) {
+      for (const sub of cached.companionSubtitleTracks) {
+        if (sub.gid) companionAudioGids.add(sub.gid);
       }
     }
 
@@ -66,7 +73,7 @@ export async function discoverPendingMuxes(params: {
       audioTracks = cached.companionAudioTracks;
       audioGid = cached.companionAudioTracks[0].gid;
       finalFilename = decodeFilename(cached.muxFinalFilename);
-    } else if ((cached?.isCompanionAudio || cached?.companionVideoGid) && cached?.companionVideoGid) {
+    } else if ((cached?.isCompanionAudio || cached?.isCompanionSubtitle || cached?.companionVideoGid) && cached?.companionVideoGid) {
       const vCached = await getCachedMeta(cached.companionVideoGid);
       if (
         vCached?.companionAudioTracks &&
@@ -77,7 +84,7 @@ export async function discoverPendingMuxes(params: {
         audioTracks = vCached.companionAudioTracks;
         audioGid = vCached.companionAudioTracks[0].gid;
         finalFilename = decodeFilename(vCached.muxFinalFilename || cached.muxFinalFilename);
-      } else if (cached.muxFinalFilename) {
+      } else if (!cached.isCompanionSubtitle && cached.muxFinalFilename) {
         videoGid = cached.companionVideoGid;
         audioGid = vCached?.companionAudioGid || dl.gid;
         if (cached.audioLanguage || cached.audioLabel || cached.isDefaultAudio !== undefined) {
@@ -130,10 +137,13 @@ export async function discoverPendingMuxes(params: {
         (m) => m.videoGid === videoGid || (m.videoGid === audioGid && m.audioGid === videoGid)
       );
       if (!alreadyTracked) {
+        const vMeta = dl.gid === videoGid ? cached : await getCachedMeta(videoGid);
+        const subtitleTracks = vMeta?.companionSubtitleTracks;
         const newMux: PendingMux = {
           videoGid,
           audioGid,
           ...(audioTracks && audioTracks.length > 0 ? { audioTracks } : {}),
+          ...(subtitleTracks && subtitleTracks.length > 0 ? { subtitleTracks } : {}),
           finalFilename,
           status: 'waiting',
         };
@@ -174,7 +184,10 @@ export async function discoverPendingMuxes(params: {
   }
 
   const pendingMuxes = (get().pendingMuxes || []).map((m) => ({ ...m }));
-  const audioGidSet = new Set([...pendingMuxes.flatMap((m) => getMuxAudioGids(m)), ...companionAudioGids]);
+  const audioGidSet = new Set([
+    ...pendingMuxes.flatMap((m) => [...getMuxAudioGids(m), ...getMuxSubtitleGids(m)]),
+    ...companionAudioGids,
+  ]);
   const videoMuxMap = new Map(pendingMuxes.map((m) => [m.videoGid, m]));
 
   return { pendingMuxes, audioGidSet, videoMuxMap };
@@ -185,10 +198,11 @@ export async function launchWaitingMuxes(params: {
   myGen: number;
   pendingMuxes: PendingMux[];
   completed: Aria2Download[];
+  failed?: Aria2Download[];
   getCachedMeta: GetCachedMetaFn;
   notify: NotifyFn;
 }): Promise<void> {
-  const { ctx, myGen, pendingMuxes, completed, getCachedMeta, notify } = params;
+  const { ctx, myGen, pendingMuxes, completed, failed = [], getCachedMeta, notify } = params;
   const { set, get, getFetchGeneration, reservedFilenames, resolveUniqueFilename } = ctx;
 
   const resolveCompleted = async (gid: string): Promise<Aria2Download | undefined> => {
@@ -236,11 +250,11 @@ export async function launchWaitingMuxes(params: {
     return undefined;
   };
 
-  const handleMuxSuccess = async (muxItem: PendingMux, finalPath: string, vPath: string, aPaths: string[], vComplete: Aria2Download) => { // agyis: no-mutant
+  const handleMuxSuccess = async (muxItem: PendingMux, finalPath: string, vPath: string, aPaths: string[], sPaths: string[], vComplete: Aria2Download) => { // agyis: no-mutant
     notify('Download Complete', '1 file(s) finished downloading.'); // agyis: no-mutant
     const muxTargetDir = vComplete.dir || get().defaultDownloadDir || undefined; // agyis: no-mutant
-    deleteMuxArtifactPaths([vPath, ...aPaths], muxTargetDir); // agyis: no-mutant
-    const muxAudioGids = getMuxAudioGids(muxItem); // agyis: no-mutant
+    deleteMuxArtifactPaths([vPath, ...aPaths, ...sPaths], muxTargetDir); // agyis: no-mutant
+    const muxAudioGids = [...getMuxAudioGids(muxItem), ...getMuxSubtitleGids(muxItem)]; // agyis: no-mutant
     for (const aGid of muxAudioGids) { // agyis: no-mutant
       aria2Client.removeDownloadResult(aGid).catch(console.warn); // agyis: no-mutant
     }
@@ -295,11 +309,12 @@ export async function launchWaitingMuxes(params: {
     notify('Video Processing Failed', 'Failed to merge video and audio tracks.'); // agyis: no-mutant
     set((state) => ({ // agyis: no-mutant
       pendingMuxes: state.pendingMuxes.filter((m) => !isSamePendingMux(m, muxItem)), // agyis: no-mutant
+      ...(state.postQueueArmed ? { postQueueSawError: true } : {}), // agyis: no-mutant
     })); // agyis: no-mutant
 
     try {
       const metaStore = await getMetaStore();
-      for (const gid of [muxItem.videoGid, ...getMuxAudioGids(muxItem)]) { // agyis: no-mutant
+      for (const gid of [muxItem.videoGid, ...getMuxAudioGids(muxItem), ...getMuxSubtitleGids(muxItem)]) { // agyis: no-mutant
         const cached = await metaStore.get<CachedMeta>(gid); // agyis: no-mutant
         if (cached) { // agyis: no-mutant
           await metaStore.set(gid, stripMuxMetaFields(cached)); // agyis: no-mutant
@@ -309,6 +324,15 @@ export async function launchWaitingMuxes(params: {
     } catch (err) { // agyis: no-mutant
       console.warn('Failed to clean up metaStore on mux error:', err); // agyis: no-mutant
     }
+  };
+
+  const isSettledFailedOrRemoved = async (gid: string): Promise<boolean> => {
+    if (failed.some((f) => f.gid === gid)) return true;
+    const failedList = get().failed || [];
+    if (failedList.some((f) => f.gid === gid)) return true;
+    if (cancelledCompanionAudioGids.has(gid)) return true;
+    const cached = await getCachedMeta(gid);
+    return cached?.status === 'error' || cached?.status === 'removed';
   };
 
   for (const mux of [...pendingMuxes]) {
@@ -327,12 +351,36 @@ export async function launchWaitingMuxes(params: {
 
       try {
         const tracks = getMuxAudioTracks(mux);
+        const subTracks = getMuxSubtitleTracks(mux);
         const vComplete = await resolveCompleted(mux.videoGid);
         const aCompletes = await Promise.all(tracks.map((t) => resolveCompleted(t.gid)));
+        const sCompletes = await Promise.all(subTracks.map((t) => resolveCompleted(t.gid)));
+        const sFailedFlags = await Promise.all(
+          subTracks.map((t, idx) => (sCompletes[idx] ? Promise.resolve(false) : isSettledFailedOrRemoved(t.gid)))
+        );
+        const allSubsSettled = subTracks.every((_, idx) => Boolean(sCompletes[idx]) || sFailedFlags[idx]);
 
-        if (vComplete && tracks.length > 0 && aCompletes.every((a): a is Aria2Download => Boolean(a))) {
+        if (
+          vComplete &&
+          tracks.length > 0 &&
+          aCompletes.every((a): a is Aria2Download => Boolean(a)) &&
+          allSubsSettled
+        ) {
           const vPath = vComplete.files[0]?.path;
           const aPaths = aCompletes.map((a) => a.files[0]?.path);
+          const readySubEntries: Array<{ sub: (typeof subTracks)[number]; path: string }> = [];
+          for (let idx = 0; idx < subTracks.length; idx++) {
+            const subComplete = sCompletes[idx];
+            const subPath = subComplete?.files[0]?.path;
+            if (subComplete && subPath) {
+              readySubEntries.push({ sub: subTracks[idx], path: subPath });
+            } else if (sFailedFlags[idx]) {
+              console.warn(`Skipping failed companion subtitle track '${subTracks[idx].lang}' (${subTracks[idx].gid}) during mux.`);
+            }
+          }
+          const sPaths = sCompletes
+            .map((s) => s?.files[0]?.path)
+            .filter((p): p is string => Boolean(p));
 
           if (vPath && aPaths.every((p): p is string => Boolean(p))) {
             const targetDir = (vComplete.dir || get().defaultDownloadDir || '')
@@ -381,6 +429,15 @@ export async function launchWaitingMuxes(params: {
                 label: track.label,
                 isDefault: track.isDefault,
               })),
+              ...(readySubEntries.length > 0
+                ? {
+                    subtitleInputs: readySubEntries.map((entry) => ({
+                      path: entry.path,
+                      language: entry.sub.language,
+                      label: entry.sub.label,
+                    })),
+                  }
+                : {}),
               finalPath,
               totalBytesToMux,
               onProgress: (pct) => {
@@ -401,11 +458,11 @@ export async function launchWaitingMuxes(params: {
                   const muxTargetDir = vComplete.dir || get().defaultDownloadDir || undefined; // agyis: no-mutant
 
                   if (!isStillPending) { // agyis: no-mutant
-                    deleteMuxArtifactPaths([finalPath, vPath, ...aPaths], muxTargetDir, 'Failed to clean up orphaned mux artifact:'); // agyis: no-mutant
+                    deleteMuxArtifactPaths([finalPath, vPath, ...aPaths, ...sPaths], muxTargetDir, 'Failed to clean up orphaned mux artifact:'); // agyis: no-mutant
                     return; // agyis: no-mutant
                   }
 
-                  await handleMuxSuccess(mux, finalPath, vPath, aPaths, vComplete);
+                  await handleMuxSuccess(mux, finalPath, vPath, aPaths, sPaths, vComplete);
                 } else {
                   await handleMuxFailure(mux);
                 }

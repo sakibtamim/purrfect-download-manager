@@ -10,12 +10,15 @@ import {
   Play,
   Check,
   RefreshCw,
+  Link2,
   ExternalLink,
 } from "lucide-react";
 import { openProgressWindow } from "@/lib/platform";
 import { DeleteDownloadDialog } from "@/components/delete-download-dialog";
+import { RefreshAddressDialog } from "@/components/refresh-address-dialog";
 import { OverviewTab } from "@/components/download-details/overview-tab";
 import { PiecesTab } from "@/components/download-details/pieces-tab";
+import { parseAria2LimitToKbps } from "@/components/progress/progressHelpers";
 import {
   NetworkTab,
   RANGE_PROXY_URI_RE,
@@ -35,6 +38,7 @@ import {
   revealDownloadInFolder,
 } from "@/lib/downloadUiHelpers";
 import { formatSpeed, type SpeedUnit } from "@/lib/utils";
+import { formatInvokeError } from "@/lib/diagnostics";
 
 export { resolveConnectionEndpoint };
 
@@ -66,6 +70,25 @@ export function resolveActiveTransferDisplay(
   };
 }
 
+export function parseKbpsInputToBytes(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed === '0') {
+    return '0';
+  }
+  if (!/^\d+$/.test(trimmed)) {
+    throw new Error('Speed limit must be a non-negative integer in KB/s.');
+  }
+  const num = Number(trimmed);
+  if (!Number.isSafeInteger(num) || num < 0) {
+    throw new Error('Speed limit must be a non-negative integer in KB/s.');
+  }
+  const bytes = num * 1024;
+  if (!Number.isSafeInteger(bytes)) {
+    throw new Error('Speed limit is too large.');
+  }
+  return String(bytes);
+}
+
 export function DownloadDetailsPanel() {
   const selectedDownloadId = useAppStore((state) => state.selectedDownloadId);
   if (!selectedDownloadId) return null;
@@ -76,6 +99,7 @@ function DownloadDetailsPanelContent({ selectedDownloadId }: { selectedDownloadI
   const setSelectedDownload = useAppStore((state) => state.setSelectedDownload);
   const deleteDownload = useAppStore((state) => state.deleteDownload);
   const redownload = useAppStore((state) => state.redownload);
+  const setDownloadSpeedLimit = useAppStore((state) => state.setDownloadSpeedLimit);
   const isPlayfulMode = useAppStore((state) => state.isPlayfulMode);
   const speedUnit = useAppStore((state) => state.speedUnit);
   const downloadMetadata = useAppStore((state) => state.downloadMetadata);
@@ -85,13 +109,28 @@ function DownloadDetailsPanelContent({ selectedDownloadId }: { selectedDownloadI
 
   const [activeTab, setActiveTab] = useState<'overview' | 'pieces' | 'network'>('overview');
   const [isDeleteDialogOpen, setIsDeleteDialogOpen] = useState(false);
+  const [isRefreshAddressOpen, setIsRefreshAddressOpen] = useState(false);
   const [checksumOpt, setChecksumOpt] = useState<string | null>(null);
   const [copiedPath, setCopiedPath] = useState(false);
   const [copiedUrl, setCopiedUrl] = useState(false);
   const [isRedownloading, setIsRedownloading] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
+  const [speedLimitInput, setSpeedLimitInput] = useState(() => {
+    const cached = downloadMetadata[selectedDownloadId]?.maxDownloadLimit;
+    const kbps = parseAria2LimitToKbps(cached);
+    return kbps !== null ? String(Math.round(kbps)) : "0";
+  });
+  const [lastCommittedSpeedLimit, setLastCommittedSpeedLimit] = useState(() => {
+    const cached = downloadMetadata[selectedDownloadId]?.maxDownloadLimit;
+    const kbps = parseAria2LimitToKbps(cached);
+    return kbps !== null ? String(Math.round(kbps)) : "0";
+  });
+  const [speedLimitError, setSpeedLimitError] = useState<string | null>(null);
+  const [isUpdatingSpeedLimit, setIsUpdatingSpeedLimit] = useState(false);
 
   const isRedownloadingRef = useRef(false);
+  const isUpdatingSpeedLimitRef = useRef(false);
+  const speedLimitDirtyRef = useRef(false);
   const copiedPathTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const copiedUrlTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -111,13 +150,29 @@ function DownloadDetailsPanelContent({ selectedDownloadId }: { selectedDownloadI
     let isMounted = true;
     if (selectedDownloadId && showConnections) {
       aria2Client.getOption(selectedDownloadId).then(options => {
-        if (isMounted) setChecksumOpt(options.checksum || null);
+        if (!isMounted) return;
+        setChecksumOpt(options.checksum || null);
+        if (speedLimitDirtyRef.current) return;
+        const fallbackLimit = useAppStore.getState().downloadMetadata[selectedDownloadId]?.maxDownloadLimit;
+        const rawLimit = options['max-download-limit'] ?? fallbackLimit;
+        const kbps = parseAria2LimitToKbps(rawLimit);
+        const formatted = kbps !== null ? String(Math.round(kbps)) : "0";
+        setSpeedLimitInput(formatted);
+        setLastCommittedSpeedLimit(formatted);
       }).catch((err: unknown) => {
         const msg = err instanceof Error ? err.message : String(err);
         if (!/is not found/i.test(msg)) {
           console.warn("Failed to get option", err);
         }
-        if (isMounted) setChecksumOpt(null);
+        if (isMounted) {
+          setChecksumOpt(null);
+          if (speedLimitDirtyRef.current) return;
+          const fallbackLimit = useAppStore.getState().downloadMetadata[selectedDownloadId]?.maxDownloadLimit;
+          const kbps = parseAria2LimitToKbps(fallbackLimit);
+          const formatted = kbps !== null ? String(Math.round(kbps)) : "0";
+          setSpeedLimitInput(formatted);
+          setLastCommittedSpeedLimit(formatted);
+        }
       });
     } else {
       Promise.resolve().then(() => {
@@ -126,16 +181,6 @@ function DownloadDetailsPanelContent({ selectedDownloadId }: { selectedDownloadI
     }
     return () => { isMounted = false; };
   }, [selectedDownloadId, showConnections]);
-
-  useEffect(() => {
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        setSelectedDownload(null);
-      }
-    };
-    window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [setSelectedDownload]);
 
   if (!download) {
     return null;
@@ -159,7 +204,7 @@ function DownloadDetailsPanelContent({ selectedDownloadId }: { selectedDownloadI
     try {
       await redownload(download.gid);
     } catch (err) {
-      setActionError(err instanceof Error ? err.message : "Failed to restart download.");
+      setActionError(formatInvokeError(err, "Failed to restart download."));
     } finally {
       isRedownloadingRef.current = false;
       setIsRedownloading(false);
@@ -192,6 +237,39 @@ function DownloadDetailsPanelContent({ selectedDownloadId }: { selectedDownloadI
     });
   };
 
+  const handleSpeedLimitCommit = async () => {
+    if (isUpdatingSpeedLimitRef.current) return;
+    const trimmed = speedLimitInput.trim();
+    const normalizedInput = trimmed === "" ? "0" : trimmed;
+    if (normalizedInput === lastCommittedSpeedLimit && !speedLimitError) {
+      speedLimitDirtyRef.current = false;
+      return;
+    }
+    setSpeedLimitError(null);
+    let bytesPerSecond: string;
+    try {
+      bytesPerSecond = parseKbpsInputToBytes(normalizedInput);
+    } catch (err) {
+      setSpeedLimitError(err instanceof Error ? err.message : "Invalid speed limit.");
+      return;
+    }
+    isUpdatingSpeedLimitRef.current = true;
+    setIsUpdatingSpeedLimit(true);
+    try {
+      await setDownloadSpeedLimit(download.gid, bytesPerSecond);
+      const kbps = parseAria2LimitToKbps(bytesPerSecond);
+      const formatted = kbps !== null ? String(Math.round(kbps)) : "0";
+      speedLimitDirtyRef.current = false;
+      setSpeedLimitInput(formatted);
+      setLastCommittedSpeedLimit(formatted);
+    } catch (err) {
+      setSpeedLimitError(formatInvokeError(err, "Failed to update speed limit."));
+    } finally {
+      isUpdatingSpeedLimitRef.current = false;
+      setIsUpdatingSpeedLimit(false);
+    }
+  };
+
   const { totalLength, completedLength } = getDownloadByteMetrics(download);
 
   const statusText = getStatusText(download.status, {
@@ -201,6 +279,12 @@ function DownloadDetailsPanelContent({ selectedDownloadId }: { selectedDownloadI
   });
 
   const isMuxing = download.status === 'muxing';
+  const canRefreshAddress =
+    !isMuxing &&
+    (download.status === 'paused' ||
+      download.status === 'waiting' ||
+      download.status === 'error' ||
+      download.status === 'removed');
   const speed = parseInt(download.downloadSpeed, 10) || 0;
   const connectionsCount = parseInt(download.connections || "0", 10) || 0;
   const activeTransferDisplay = resolveActiveTransferDisplay(
@@ -368,6 +452,17 @@ function DownloadDetailsPanelContent({ selectedDownloadId }: { selectedDownloadI
 
         {/* Quick Action Bar */}
         <div className="flex items-center gap-1.5">
+          {canRefreshAddress && (
+            <button
+              type="button"
+              onClick={() => setIsRefreshAddressOpen(true)}
+              className="px-2.5 py-1 rounded-md text-xs font-medium bg-card hover:bg-muted border border-border text-primary flex items-center gap-1 transition-colors cursor-pointer"
+              title="Refresh Download Address"
+            >
+              <Link2 className="w-3.5 h-3.5" />
+              Refresh Address
+            </button>
+          )}
           {download.status === 'complete' && (
             download.fileMissing ? (
               <button
@@ -430,10 +525,21 @@ function DownloadDetailsPanelContent({ selectedDownloadId }: { selectedDownloadI
             copiedUrl={copiedUrl}
             onCopyPath={handleCopyPath}
             onCopyUrl={handleCopyUrl}
+            onRefreshAddress={canRefreshAddress ? () => setIsRefreshAddressOpen(true) : undefined}
             checksumOpt={checksumOpt}
             isChecksumError={Boolean(isChecksumError)}
             hashAlgo={hashAlgo}
             hashDigest={hashDigest}
+            canEditSpeedLimit={showConnections}
+            speedLimitInput={speedLimitInput}
+            onSpeedLimitChange={(val) => {
+              speedLimitDirtyRef.current = true;
+              setSpeedLimitInput(val);
+              if (speedLimitError) setSpeedLimitError(null);
+            }}
+            onSpeedLimitCommit={() => void handleSpeedLimitCommit()}
+            speedLimitError={speedLimitError}
+            isUpdatingSpeedLimit={isUpdatingSpeedLimit}
           />
         )}
 
@@ -475,6 +581,12 @@ function DownloadDetailsPanelContent({ selectedDownloadId }: { selectedDownloadI
         onOpenChange={setIsDeleteDialogOpen}
         onConfirm={handleDelete}
         checkboxId="delete-local-panel"
+      />
+
+      <RefreshAddressDialog
+        open={isRefreshAddressOpen}
+        onOpenChange={setIsRefreshAddressOpen}
+        download={download}
       />
     </section>
   );

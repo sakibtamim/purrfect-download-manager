@@ -1,4 +1,4 @@
-import type { YtDlpFormat } from '@/lib/ytdlpClient';
+import type { YtDlpFormat, YtDlpSubtitleTrack } from '@/lib/ytdlpClient';
 import type { DetectedChecksum } from '@/lib/utils';
 import type { UISlice, ViewMode } from './slices/uiSlice';
 import type { SettingsSlice } from './slices/settingsSlice';
@@ -7,6 +7,29 @@ import type { DownloadDataSlice, EngineStatus } from './slices/downloadSlice';
 
 export type { ViewMode, EngineStatus };
 
+export type SubtitleMode = 'sidecar' | 'embed';
+
+export interface SubtitleDownloadInput {
+  url: string;
+  lang: string;
+  iso639_2?: string;
+  label?: string;
+  ext: 'vtt' | 'srt';
+  isAuto?: boolean;
+}
+
+export interface AddDownloadOptions {
+  skipProgressWindow?: boolean;
+  formatId?: string;
+  streamProtocol?: 'http' | 'hls' | 'dash';
+  subtitles?: SubtitleDownloadInput[];
+  subtitleMode?: SubtitleMode;
+  embedChapters?: boolean;
+  embedThumbnail?: boolean;
+  skipAutoRoute?: boolean;
+  skipFilenameTemplate?: boolean;
+}
+
 export interface StagedDownload {
   url: string;
   sourceUrl?: string;
@@ -14,6 +37,9 @@ export interface StagedDownload {
   filename?: string;
   fileSize?: number;
   mediaFormats?: YtDlpFormat[];
+  subtitles?: YtDlpSubtitleTrack[];
+  hasChapters?: boolean;
+  thumbnail?: string;
   checksum?: DetectedChecksum;
   /**
    * When set (e.g. redownloading a YouTube/stream item), the previous entry is deleted
@@ -29,6 +55,14 @@ export interface MuxAudioTrackMeta {
   isDefault?: boolean;
 }
 
+export interface MuxSubtitleTrackMeta {
+  gid: string;
+  lang: string;        // Safe language key (e.g., 'en', 'es')
+  language?: string;   // ISO-639-2/T code (e.g., 'eng', 'spa')
+  label?: string;      // Human-readable title (e.g., 'English', 'Spanish')
+  ext: 'vtt' | 'srt';
+}
+
 export interface AudioDownloadInput {
   url: string;
   ext?: string;
@@ -41,6 +75,7 @@ export interface PendingMux {
   videoGid: string;
   audioGid: string;                 // Primary audio GID (backward-compatible)
   audioTracks?: MuxAudioTrackMeta[]; // Ordered 1..N audio tracks
+  subtitleTracks?: MuxSubtitleTrackMeta[];
   finalFilename: string;
   status: 'waiting' | 'muxing' | 'error';
   progress?: number;
@@ -70,6 +105,7 @@ export interface DownloadMetadata {
   sourceUrl?: string;
   title?: string;
   downloadUrl?: string;
+  maxDownloadLimit?: string;
   completionOptions?: CompletionOptions;
 }
 

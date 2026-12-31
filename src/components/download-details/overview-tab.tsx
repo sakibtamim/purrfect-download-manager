@@ -1,6 +1,6 @@
 "use client";
 
-import { Check, Copy, ExternalLink, FolderOpen } from "lucide-react";
+import { Check, Copy, ExternalLink, FolderOpen, Link2 } from "lucide-react";
 import type { Aria2Download } from "@/lib/aria2Client";
 import { formatBytes } from "@/lib/downloadUiHelpers";
 import { isSafeHttpUrl } from "@/lib/utils";
@@ -20,10 +20,17 @@ export interface OverviewTabProps {
   copiedUrl: boolean;
   onCopyPath: () => void;
   onCopyUrl: () => void;
+  onRefreshAddress?: () => void;
   checksumOpt: string | null;
   isChecksumError: boolean;
   hashAlgo: string;
   hashDigest: string;
+  canEditSpeedLimit?: boolean;
+  speedLimitInput?: string;
+  onSpeedLimitChange?: (value: string) => void;
+  onSpeedLimitCommit?: () => void;
+  speedLimitError?: string | null;
+  isUpdatingSpeedLimit?: boolean;
 }
 
 export function OverviewTab({
@@ -41,10 +48,17 @@ export function OverviewTab({
   copiedUrl,
   onCopyPath,
   onCopyUrl,
+  onRefreshAddress,
   checksumOpt,
   isChecksumError,
   hashAlgo,
   hashDigest,
+  canEditSpeedLimit = false,
+  speedLimitInput = "",
+  onSpeedLimitChange,
+  onSpeedLimitCommit,
+  speedLimitError = null,
+  isUpdatingSpeedLimit = false,
 }: OverviewTabProps) {
   const canOpenUrl = isSafeHttpUrl(displayUrl);
 
@@ -114,6 +128,40 @@ export function OverviewTab({
             </span>
           </div>
         </div>
+
+        {canEditSpeedLimit && (
+          <div className="pt-2 border-t border-border/60 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+            <label htmlFor={`task-speed-limit-${download.gid}`} className="text-muted-foreground font-medium">
+              Speed Limit (KB/s)
+            </label>
+            <div className="flex items-center gap-1.5">
+              <input
+                id={`task-speed-limit-${download.gid}`}
+                type="text"
+                inputMode="numeric"
+                value={speedLimitInput}
+                disabled={isUpdatingSpeedLimit}
+                placeholder="0 = unlimited"
+                aria-label="Per-download speed limit in KB/s"
+                onChange={(e) => onSpeedLimitChange?.(e.target.value)}
+                onBlur={() => onSpeedLimitCommit?.()}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    e.preventDefault();
+                    onSpeedLimitCommit?.();
+                  }
+                }}
+                className="w-28 h-6 px-2 rounded-md border border-border bg-card font-mono text-[11px] text-foreground placeholder:text-muted-foreground/60 focus:outline-none focus:ring-1 focus:ring-primary disabled:opacity-50"
+              />
+              <span className="text-[10px] text-muted-foreground">KB/s</span>
+            </div>
+            {speedLimitError && (
+              <p role="alert" className="w-full text-[10px] text-destructive">
+                {speedLimitError}
+              </p>
+            )}
+          </div>
+        )}
       </div>
 
       {/* Storage & Origin Stacked (One per row) */}
@@ -161,6 +209,18 @@ export function OverviewTab({
               Origin & Integrity Check
             </span>
             <div className="flex items-center gap-2">
+              {onRefreshAddress && (
+                <button
+                  type="button"
+                  onClick={onRefreshAddress}
+                  title="Refresh Download Address"
+                  aria-label="Refresh download address"
+                  className="text-[10px] text-primary hover:underline flex items-center gap-1 transition-colors cursor-pointer"
+                >
+                  <Link2 className="w-2.5 h-2.5" />
+                  <span>Refresh Address</span>
+                </button>
+              )}
               <button
                 type="button"
                 onClick={onCopyUrl}

@@ -14,6 +14,7 @@ const mockStoreState = vi.hoisted(() => ({
   setSelectedDownload: vi.fn(),
   deleteDownload: vi.fn(),
   redownload: vi.fn(),
+  setDownloadSpeedLimit: vi.fn(),
 }));
 
 vi.mock('@/store', () => ({
@@ -25,6 +26,7 @@ vi.mock('@/store', () => ({
 
 import {
   DownloadDetailsPanel,
+  parseKbpsInputToBytes,
   resolveConnectionEndpoint,
   resolveActiveTransferDisplay,
 } from './download-details-panel';
@@ -271,5 +273,60 @@ describe('DownloadDetailsPanel URL sanitization, keying & ARIA', () => {
     expect(html2).toContain('GID: gid-beta');
     expect(html2).not.toContain('href="javascript:');
     expect(html2).not.toContain('<a ');
+  });
+});
+
+describe('parseKbpsInputToBytes and OverviewTab speed limit input', () => {
+  it('converts KB/s input strings to bytes/sec and rejects invalid values', () => {
+    expect(parseKbpsInputToBytes('')).toBe('0');
+    expect(parseKbpsInputToBytes('0')).toBe('0');
+    expect(parseKbpsInputToBytes('512')).toBe('524288');
+    expect(parseKbpsInputToBytes(' 1024 ')).toBe('1048576');
+    expect(() => parseKbpsInputToBytes('-5')).toThrow(/non-negative/i);
+    expect(() => parseKbpsInputToBytes('12.5')).toThrow(/non-negative/i);
+    expect(() => parseKbpsInputToBytes('999999999999999')).toThrow(/too large|non-negative/i);
+    expect(() => parseKbpsInputToBytes('abc')).toThrow(/non-negative/i);
+  });
+
+  it('renders inline speed limit input when canEditSpeedLimit is true', () => {
+    const dl: Aria2Download = {
+      gid: 'gid-limit',
+      status: 'active',
+      totalLength: '1024',
+      completedLength: '256',
+      downloadSpeed: '128',
+      dir: '/downloads',
+      files: [{ path: '/downloads/a.bin', length: '1024', completedLength: '256', uris: [] }],
+    };
+
+    const html = renderToStaticMarkup(
+      React.createElement(OverviewTab, {
+        download: dl,
+        activeTransferDisplay: { primary: '128 B/s', secondary: '• 1 split connection' },
+        progress: 25,
+        completedLength: 256,
+        totalLength: 1024,
+        eta: '6s',
+        isMuxing: false,
+        ext: 'bin',
+        filePath: '/downloads/a.bin',
+        displayUrl: 'https://example.com/a.bin',
+        copiedPath: false,
+        copiedUrl: false,
+        onCopyPath: vi.fn(),
+        onCopyUrl: vi.fn(),
+        checksumOpt: null,
+        isChecksumError: false,
+        hashAlgo: 'SHA-256',
+        hashDigest: 'No hash specified',
+        canEditSpeedLimit: true,
+        speedLimitInput: '512',
+        speedLimitError: 'Invalid speed limit',
+      })
+    );
+
+    expect(html).toContain('aria-label="Per-download speed limit in KB/s"');
+    expect(html).toContain('value="512"');
+    expect(html).toContain('Invalid speed limit');
   });
 });

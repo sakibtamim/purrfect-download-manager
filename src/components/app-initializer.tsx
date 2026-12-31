@@ -9,6 +9,7 @@ import { isTauri } from "@/lib/platform";
 import {
   formatSpeed,
   isDirectMediaUrl,
+  isManifestUrl,
   isMediaPageUrl,
   isPublicHttpUrl,
   isSafeHttpUrl,
@@ -179,9 +180,10 @@ export async function handleBrowserGrabMediaPayload(
   const urlIsMediaPage = isMediaPageUrl(safeUrl);
   const pageIsMediaHost = Boolean(safePageUrl && isMediaPageUrl(safePageUrl));
   const urlIsDirectMedia = isDirectMediaUrl(safeUrl);
+  const urlIsManifest = isManifestUrl(safeUrl);
   // browser-grab-media only fires from the floating media bar/sniffer (regular file downloads
-  // use browser-download), so any non-direct URL should try yt-dlp across all supported sites.
-  const shouldExtract = urlIsMediaPage || pageIsMediaHost || !urlIsDirectMedia;
+  // use browser-download), so any non-direct URL or HLS/DASH manifest should try yt-dlp.
+  const shouldExtract = urlIsMediaPage || pageIsMediaHost || urlIsManifest || !urlIsDirectMedia;
 
   if (shouldExtract) {
     const targetUrl = urlIsMediaPage ? safeUrl : pageIsMediaHost ? safePageUrl! : safeUrl;
@@ -213,6 +215,9 @@ export async function handleBrowserGrabMediaPayload(
           : explicitFilename,
         fileSize: extractedInfo.fileSize || topFormat?.fileSize || undefined,
         mediaFormats: extractedInfo.formats,
+        ...(extractedInfo.subtitles?.length ? { subtitles: extractedInfo.subtitles } : {}),
+        ...(extractedInfo.hasChapters ? { hasChapters: true } : {}),
+        ...(extractedInfo.thumbnail ? { thumbnail: extractedInfo.thumbnail } : {}),
       });
       return;
     }

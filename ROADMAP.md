@@ -38,24 +38,45 @@ Refined user experience for compact desktop viewports, modernized browser extens
 
 ---
 
-## Milestone 3: Advanced Bandwidth Scheduling, Proxy Pools & BitTorrent Expansion (Planned ⏳ — Medium Resolution)
+## Milestone 3: Queue Recovery, Media Engine v2, Scheduler/Proxy & Power UX (Completed ✅ — `feat/milestone-3-phased`)
 
-Focuses on enterprise-grade network controls, protocol expansions, and granular scheduling boundaries.
+Delivered across **32 atomic, independently reviewed commits** with **zero new dependencies** (`Cargo.toml`, `Cargo.lock`, `package.json`, and `pnpm-lock.yaml` untouched).
 
-### Architectural Objectives
-- **Granular Bandwidth Scheduler**:
-  - Time-of-day download speed throttle schedules (e.g., peak vs. off-peak limits).
-  - Priority queues with dynamic connection allocation per download category.
-- **Proxy Pools & Dynamic Routing**:
-  - SOCKS5, HTTP/HTTPS proxy configuration with per-domain routing rules.
-  - Automatic proxy failover and credential keychain integration.
-- **BitTorrent Protocol Expansion**:
-  - Native torrent and magnet link ingestion via aria2 BitTorrent module.
-  - Sequential piece downloading for instant media preview streaming.
-  - Seed-ratio management, peer blocklists, and tracker management dashboard.
-- **Batch Metadata Extraction**:
-  - Multi-URL clipboard batch parser with automatic filetype categorization.
-  - Granular yt-dlp format selector modal (audio-only, custom codecs, subtitle tracks).
+### Delivered Capabilities
+
+- **Phase 3A — Power-User Queue & Expired-Link Recovery**:
+  - `7651dc7` **Refresh Download Address**: Paused/waiting tasks clear old headers (`{ header: '' }`) *before* `changeUri`; error/removed tasks re-add with `continue: 'true'` preserving `.aria2` chunks; cross-origin credential stripping.
+  - `07f196f` **Per-Download Speed Limit & Priority Reordering**: `max-download-limit` synced to `CachedMeta` across all views plus `changePosition` queue ordering controls.
+  - `dfd53cc` **Multi-URL Paste & Queue Import/Export**: Dialog-inside-Rust `import_queue_file`/`export_queue_file` (`.txt`/`.json`, 2 MB cap, canonicalized parent + Unix `O_NOFOLLOW`, blocks all 3 app dirs) reusing `BatchDownloadModal`.
+  - `1ff4723` **Post-Queue Actions**: `notify`, `quit`, `sleep`, and `shutdown` with a 20s safety countdown, automatic error skip for power actions, and async `spawn_blocking` OS commands.
+- **Phase 3B — Media Engine v2**:
+  - `249c034` **Native HLS/DASH Engine**: `.m3u8`/`.mpd` routing fix, tokenized `SidecarProcessRegistry` with cancel/exit cleanup, 120s idle stall watchdog, `ytdlp:*` GID lifecycle, and scoped fragment cleanup.
+  - `9467cbe` **Subtitles & Metadata Embedding**: Manual-over-auto subtitle discovery, sidecar `.srt`/`.vtt` download, and subtitle/metadata embedding (`mov_text`/`webvtt`/`srt` in `ffmpeg_mux`, `-protocol_whitelist file` preserved).
+  - `7e5b5bd` **Opt-In Playlist / Channel Queue Picker**: `--flat-playlist` extraction (cap `1..=200`), quality presets (`best`/`1080p`/`720p`/`audio`), and bounded concurrency (`2`).
+- **Phase 3C — Bandwidth Scheduler & Outbound Proxy Routing**:
+  - `1aed5c2` **Rust Time-of-Day Bandwidth Scheduler**: OS local wall-clock (`libc::localtime_r` / Windows `GetLocalTime`), midnight wrap-around, `aria2-restarted` re-apply hook, scheduler-owned pause tracking, and manual overrides.
+  - `b3dd092` **HTTP/HTTPS Proxy Core & Credential Store**: Ordered domain rules, `0600` credential file store (`proxy-credentials.json`), authenticated loopback HTTP proxy forwarder for `aria2c`, `TempProxyConfigFile` (`0600`) for `yt-dlp`, rev-aware `range_proxy` cache, `net_security` integration, and SSRF target-vs-proxy separation.
+- **Phase 3D — Auto-Categories, Diagnostics, Managed `yt-dlp` Updater & Shortcuts**:
+  - `1e0158f` **Per-Category Auto-Routing & `fs_ops` Whitelist**: Extension/domain/category rules, `fs_ops` root extraction, nested ancestor `is_root_dir` deletion guard, and cross-platform app-dir blocking.
+  - `b96584d` **Smart Filename Templates & Duplicate Detection**: 6 allowlisted tokens with traversal/control-char sanitization, plus non-blocking duplicate warning banner (Rename / Replace List Entry / Reveal).
+  - `f156a1d` **Diagnostics Panel & Managed `yt-dlp` Updater**: Internal backend 200-entry redacted ring buffer (local timestamps, no `Z`), 2s subprocess probes, read-only PDM release check, and pure-Rust FIPS 180-4 SHA-256 managed `yt-dlp` updater (host-pinned GitHub HTTPS + `release-assets.githubusercontent.com` + release-download prefix check, `0700`/`0600` atomic swap, parent-dir symlink & writable-bit guards).
+  - `054d8d2` **Keyboard Shortcuts & Command Palette**: `Ctrl/Cmd+K/N/F`, `Space`, `Delete`, layered `Escape`, and globally mounted `DeleteDownloadDialog`.
+- **Post-Phase Polish & Hardening**:
+  - **Settings Sub-Tabs & Pinned Header**: 5 hash-routed Settings tabs (`General`, `Downloads`, `Network`, `Extension`, `Advanced`) in a pinned flex-column header.
+  - **Customizable Keyboard Shortcuts**: Keycap recorder with conflict checks and per-shortcut/global reset.
+  - **Friendly Advanced Tab & Add Download Cleanup**: Collapsed to 2 scannable cards with raw ports/paths behind technical toggles (removed on-screen log viewer, `Copy report`, and manual `Refresh` buttons; local timestamps without `Z`), plus removed manual checksum input from the Add Download modal.
+  - **Security & Race Hardening**: Proxy bounds (`MAX_PROXIES = 64`, `MAX_RULES = 256`, `MAX_CREDENTIALS_BYTES = 128 KiB`), stale-revision forwarder TOCTOU fix (`insert_forwarder_checked`), fail-closed `TempProxyConfigFile`, bounded yt-dlp maps, mux/sidecar race closures, and `formatInvokeError` surfacing across UI actions.
+
+### Verification Baseline (Milestone 3)
+- **Automated Tests**: 518 Vitest tests (50/50 files) and 157 Rust unit tests (`0` failed, `0` ignored).
+- **Static Quality & Build**: `pnpm lint`, `pnpm typecheck`, `pnpm build` (`14/14` static pages), and `cargo clippy --manifest-path src-tauri/Cargo.toml -- -D warnings` clean.
+
+### Deferred & Dependency-Gated Scope
+- **BitTorrent / Magnet Support**: Deferred to a later milestone (sequential pieces, seed-ratio controls, tracker dashboard).
+- **Opt-In Clipboard Monitor (PR 3A-5)**: Gated on dependency approval **G1** (`tauri-plugin-clipboard-manager` / `arboard`).
+- **OS Keychain Proxy Credentials**: Gated on **G2** (`keyring`; currently uses `0600` file store fallback).
+- **SOCKS5 Upstream Proxy & Pool Failover**: Gated on **G3** (`tauri-plugin-http` `socks-proxy` feature).
+- **Binary PDM Self-Updater**: Deferred per **G5** (`tauri-plugin-updater`; currently provides a read-only GitHub release check).
 
 ---
 

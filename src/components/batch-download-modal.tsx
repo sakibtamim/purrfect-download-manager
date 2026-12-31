@@ -4,6 +4,7 @@ import { useState, useEffect, useMemo } from "react";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { FolderOpen, AlertCircle, CheckSquare, Square } from "lucide-react";
 import { useAppStore } from "@/store";
+import { formatInvokeError } from "@/lib/diagnostics";
 import type { BatchDownloadPayload } from "@/store/types";
 import {
   Dialog,
@@ -191,7 +192,7 @@ function BatchDownloadDialogContent({ payload, onClose }: BatchDownloadDialogCon
       if (res.status === "rejected") {
         const failedItem = selectedItems[idx];
         failedIds.add(failedItem.id);
-        const reason = res.reason instanceof Error ? res.reason.message : "Failed to queue download";
+        const reason = formatInvokeError(res.reason, "Failed to queue download");
         failureMessages.push(`${failedItem.filename}: ${reason}`);
       }
     });

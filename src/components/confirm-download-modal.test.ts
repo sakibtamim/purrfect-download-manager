@@ -8,7 +8,17 @@ const mockStoreState = vi.hoisted(() => ({
   stagedDownload: null as StagedDownload | null,
   clearStagedDownload: vi.fn(),
   addDownload: vi.fn(),
+  deleteDownload: vi.fn(),
   defaultDownloadDir: '/downloads',
+  autoRouteByCategory: false,
+  categoryFolders: {},
+  folderRules: [],
+  filenameTemplate: '',
+  active: [] as Record<string, unknown>[],
+  completed: [] as Record<string, unknown>[],
+  failed: [] as Record<string, unknown>[],
+  downloadMetadata: {} as Record<string, Record<string, unknown>>,
+  pendingMuxes: [] as Record<string, unknown>[],
   getUniqueFilename: vi.fn(async (n: string) => n),
 }));
 
@@ -35,6 +45,7 @@ vi.mock('./ui/dialog', () => ({
 
 import {
   ConfirmDownloadModal,
+  resolveEffectiveReplaceGid,
   formatResolutionLabel,
   resolveInitialDownloadSelection,
   mergeFormatHeaders,
@@ -43,6 +54,9 @@ import {
   reconcileSelectedAudioUrls,
   isConfirmSubmitDisabled,
   getInitialFilename,
+  buildSelectedSubtitleInputs,
+  canEmbedSubtitles,
+  isManifestDownloadFormat,
   syncFilenameExtension,
 } from './confirm-download-modal';
 
@@ -486,5 +500,141 @@ describe('ConfirmDownloadModal submission guard & format_id selection', () => {
     const html = renderToStaticMarkup(React.createElement(ConfirmDownloadModal));
     expect(html).toContain('value="Sample.2026.Video.mp4"');
     expect(html).not.toContain('value="Sample.2026.Video.webm"');
+  });
+
+  it('renders collapsible subtitles section and embed toggles for HLS/DASH formats', () => {
+    const subs = [
+      {
+        lang: 'en',
+        iso639_2: 'eng',
+        label: 'English',
+        isAuto: false,
+        ext: 'srt' as const,
+        url: 'https://subs.example.com/en.srt',
+      },
+      {
+        lang: 'es',
+        iso639_2: 'spa',
+        label: 'Spanish',
+        isAuto: true,
+        ext: 'vtt' as const,
+        url: 'https://subs.example.com/es.vtt',
+      },
+    ];
+    expect(buildSelectedSubtitleInputs(subs, ['en'])).toEqual([
+      {
+        url: 'https://subs.example.com/en.srt',
+        lang: 'en',
+        iso639_2: 'eng',
+        label: 'English',
+        ext: 'srt',
+        isAuto: false,
+      },
+    ]);
+
+    const hlsFormat: YtDlpFormat = {
+      format_id: 'hls-1080',
+      ext: 'mp4',
+      resolution: '1920x1080',
+      fileSize: 0,
+      url: 'https://cdn.example.com/master.m3u8',
+      streamProtocol: 'hls',
+    };
+    expect(isManifestDownloadFormat(hlsFormat)).toBe(true);
+    expect(isManifestDownloadFormat({ ...hlsFormat, streamProtocol: 'http' })).toBe(false);
+    expect(canEmbedSubtitles(hlsFormat)).toBe(true);
+    expect(canEmbedSubtitles({ ...hlsFormat, streamProtocol: 'http', audioUrl: 'https://cdn.example.com/a.m4a' })).toBe(true);
+    expect(canEmbedSubtitles({ ...hlsFormat, streamProtocol: 'http' })).toBe(false);
+
+    mockStoreState.stagedDownload = {
+      url: hlsFormat.url,
+      headers: [],
+      filename: 'stream.mp4',
+      mediaFormats: [hlsFormat],
+      subtitles: subs,
+      hasChapters: true,
+      thumbnail: 'https://img.example.com/thumb.jpg',
+    };
+    const html = renderToStaticMarkup(React.createElement(ConfirmDownloadModal));
+    expect(html).toContain('Subtitles');
+    expect(html).toContain('2 available');
+    expect(html).toContain('Embed Chapters');
+    expect(html).toContain('Embed Thumbnail');
+  });
+
+  it('pre-populates filename using filenameTemplate when configured', () => {
+    mockStoreState.filenameTemplate = '{domain}-{category}-{name}.{ext}';
+    mockStoreState.active = [];
+    mockStoreState.completed = [];
+    mockStoreState.failed = [];
+    mockStoreState.downloadMetadata = {};
+    mockStoreState.stagedDownload = {
+      url: 'https://releases.ubuntu.com/ubuntu-24.04.iso',
+      headers: [],
+      filename: 'ubuntu-24.04.iso',
+    };
+
+    const html = renderToStaticMarkup(React.createElement(ConfirmDownloadModal));
+    expect(html).toContain('value="releases.ubuntu.com-archives-ubuntu-24.04.iso"');
+    mockStoreState.filenameTemplate = '';
+  });
+
+  it('renders duplicate detection warning banner with rename and replace actions', () => {
+    mockStoreState.filenameTemplate = '';
+    mockStoreState.active = [];
+    mockStoreState.failed = [];
+    mockStoreState.completed = [
+      {
+        gid: 'dup-1',
+        status: 'complete',
+        totalLength: '2048',
+        completedLength: '2048',
+        downloadSpeed: '0',
+        dir: '/downloads',
+        files: [
+          {
+            path: '/downloads/sample.iso',
+            length: '2048',
+            completedLength: '2048',
+            uris: [{ status: 'used', uri: 'https://cdn.example.com/sample.iso' }],
+          },
+        ],
+      },
+    ];
+    mockStoreState.downloadMetadata = {
+      'dup-1': {
+        downloadUrl: 'https://cdn.example.com/sample.iso',
+      },
+    };
+    mockStoreState.stagedDownload = {
+      url: 'https://cdn.example.com/sample.iso#fragment',
+      headers: [],
+      filename: 'sample.iso',
+      fileSize: 2048,
+    };
+
+    const html = renderToStaticMarkup(React.createElement(ConfirmDownloadModal));
+    expect(html).toContain('Duplicate Detected');
+    expect(html).toContain('Download Anyway (Rename)');
+    expect(html).toContain('Replace List Entry');
+    expect(html).toContain('previous file stays on disk');
+
+    mockStoreState.stagedDownload = {
+      ...mockStoreState.stagedDownload,
+      replaceGid: 'dup-1',
+    };
+    const replacedHtml = renderToStaticMarkup(React.createElement(ConfirmDownloadModal));
+    expect(replacedHtml).not.toContain('Duplicate Detected');
+
+    mockStoreState.completed = [];
+    mockStoreState.downloadMetadata = {};
+  });
+
+  it('resolves effectiveReplaceGid only when staged or matching the active duplicate', () => {
+    expect(resolveEffectiveReplaceGid('staged-1', 'other-2', 'dup-3')).toBe('staged-1');
+    expect(resolveEffectiveReplaceGid(undefined, 'dup-3', 'dup-3')).toBe('dup-3');
+    expect(resolveEffectiveReplaceGid(undefined, 'stale-2', 'dup-3')).toBeUndefined();
+    expect(resolveEffectiveReplaceGid(undefined, 'stale-2', undefined)).toBeUndefined();
+    expect(resolveEffectiveReplaceGid(undefined, null, 'dup-3')).toBeUndefined();
   });
 });

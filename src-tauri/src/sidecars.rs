@@ -1,10 +1,12 @@
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tauri::{Emitter, Manager};
 use tauri_plugin_http::reqwest;
-use tauri_plugin_shell::process::CommandEvent;
+use tauri_plugin_shell::process::{CommandChild, CommandEvent};
 use tauri_plugin_shell::ShellExt;
 
 use crate::net_security::{validate_public_url_dns, validate_public_url_syntax};
@@ -14,10 +16,136 @@ const MAX_SIDECAR_OUTPUT_BYTES: usize = 512 * 1024;
 const MAX_BUFFERED_STDOUT_BYTES: usize = 16 * 1024 * 1024;
 const MAX_BUFFERED_STDERR_BYTES: usize = 1024 * 1024;
 const BUFFERED_COMMAND_TIMEOUT: Duration = Duration::from_secs(60);
-const MAX_TASK_ID_LEN: usize = 128;
+const SIDECAR_IDLE_STALL_TIMEOUT: Duration = Duration::from_secs(120);
+const MAX_TASK_ID_LEN: usize = 64;
 const MAX_FORMAT_ID_LEN: usize = 64;
 const MAX_COOKIE_HEADER_BYTES: usize = 32 * 1024;
 const MAX_EXTRACT_HEADER_VALUE_BYTES: usize = 1024;
+const DEFAULT_PLAYLIST_MAX_ITEMS: u32 = 50;
+const MAX_PLAYLIST_MAX_ITEMS: u32 = 200;
+const YTDLP_PROGRESS_TEMPLATE: &str = "download:PDM_PROGRESS:%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s|%(progress._percent_str)s";
+
+struct RegisteredSidecarChild {
+    token: u64,
+    child: Option<CommandChild>,
+    cancelled: Arc<AtomicBool>,
+}
+
+#[derive(Clone, Default)]
+pub struct SidecarProcessRegistry {
+    next_token: Arc<AtomicU64>,
+    children: Arc<Mutex<HashMap<String, RegisteredSidecarChild>>>,
+}
+
+impl SidecarProcessRegistry {
+    fn alloc_token(&self) -> u64 {
+        self.next_token.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    fn register(&self, task_id: &str, child: CommandChild) -> (u64, Arc<AtomicBool>) {
+        let token = self.alloc_token();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let replaced = {
+            let mut guard = self.children.lock().unwrap_or_else(|p| p.into_inner());
+            guard.insert(
+                task_id.to_string(),
+                RegisteredSidecarChild {
+                    token,
+                    child: Some(child),
+                    cancelled: Arc::clone(&cancelled),
+                },
+            )
+        };
+        if let Some(mut old) = replaced {
+            old.cancelled.store(true, Ordering::Release);
+            if let Some(prev_child) = old.child.take() {
+                kill_child_process_tree(prev_child);
+            }
+        }
+        (token, cancelled)
+    }
+
+    fn take_child_for_token(&self, task_id: &str, token: u64) -> Option<CommandChild> {
+        let mut guard = self.children.lock().unwrap_or_else(|p| p.into_inner());
+        let entry = guard.get_mut(task_id)?;
+        if entry.token != token {
+            return None;
+        }
+        entry.child.take()
+    }
+
+    fn remove_for_token(&self, task_id: &str, token: u64) -> bool {
+        let mut guard = self.children.lock().unwrap_or_else(|p| p.into_inner());
+        if guard.get(task_id).is_some_and(|e| e.token == token) {
+            guard.remove(task_id);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn cancel(&self, task_id: &str) -> bool {
+        let entry = {
+            let mut guard = self.children.lock().unwrap_or_else(|p| p.into_inner());
+            guard.remove(task_id)
+        };
+        if let Some(mut registered) = entry {
+            registered.cancelled.store(true, Ordering::Release);
+            if let Some(child) = registered.child.take() {
+                kill_child_process_tree(child);
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn kill_all(&self) {
+        let entries: Vec<RegisteredSidecarChild> = {
+            let mut guard = self.children.lock().unwrap_or_else(|p| p.into_inner());
+            guard.drain().map(|(_, v)| v).collect()
+        };
+        for mut registered in entries {
+            registered.cancelled.store(true, Ordering::Release);
+            if let Some(child) = registered.child.take() {
+                kill_child_process_tree(child);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn is_registered(&self, task_id: &str) -> bool {
+        let guard = self.children.lock().unwrap_or_else(|p| p.into_inner());
+        guard.contains_key(task_id)
+    }
+
+    #[cfg(test)]
+    fn insert_token_only(&self, task_id: &str) -> u64 {
+        let token = self.alloc_token();
+        let mut guard = self.children.lock().unwrap_or_else(|p| p.into_inner());
+        guard.insert(
+            task_id.to_string(),
+            RegisteredSidecarChild {
+                token,
+                child: None,
+                cancelled: Arc::new(AtomicBool::new(false)),
+            },
+        );
+        token
+    }
+}
+
+struct RegistryCleanupGuard<'a> {
+    registry: &'a SidecarProcessRegistry,
+    task_id: String,
+    token: u64,
+}
+
+impl Drop for RegistryCleanupGuard<'_> {
+    fn drop(&mut self) {
+        self.registry.remove_for_token(&self.task_id, self.token);
+    }
+}
 
 const SUBDOMAIN_COOKIE_ALLOWLIST: &[&str] = &[
     "x.com",
@@ -38,6 +166,8 @@ pub struct YtdlpDownloadResult {
     pub code: i32,
     pub stdout: String,
     pub stderr: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
 }
 
 #[derive(serde::Deserialize)]
@@ -49,6 +179,14 @@ pub struct FfmpegAudioInput {
     pub is_default: Option<bool>,
 }
 
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FfmpegSubtitleInput {
+    pub path: String,
+    pub language: Option<String>,
+    pub label: Option<String>,
+}
+
 #[derive(Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 struct SidecarProgressPayload {
@@ -56,11 +194,26 @@ struct SidecarProgressPayload {
     line: String,
 }
 
+#[derive(Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SidecarTerminalPayload {
+    task_id: String,
+    status: &'static str,
+    code: Option<i32>,
+    error: Option<String>,
+}
+
 struct ValidatedFfmpegAudio {
     path: String,
     language: String,
     label: String,
     is_default: bool,
+}
+
+struct ValidatedFfmpegSubtitle {
+    path: String,
+    language: String,
+    label: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -101,13 +254,16 @@ async fn validate_public_http_url_with_dns(raw_url: &str) -> Result<reqwest::Url
     Ok(parsed)
 }
 
-fn validate_task_id(task_id: &str) -> Result<String, String> {
+pub(crate) fn validate_task_id(task_id: &str) -> Result<String, String> {
     let trimmed = task_id.trim();
     if trimmed.is_empty() || trimmed.len() > MAX_TASK_ID_LEN {
         return Err("Invalid taskId length".to_string());
     }
-    if trimmed.chars().any(|c| c.is_control()) {
-        return Err("taskId must not contain control characters".to_string());
+    if !trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err("taskId must match ^[a-zA-Z0-9_-]{1,64}$".to_string());
     }
     Ok(trimmed.to_string())
 }
@@ -345,6 +501,29 @@ pub(crate) fn validate_ffmpeg_output_path(
     Ok(path_for_cli(&final_path))
 }
 
+pub(crate) fn validate_subtitle_lang(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 20 {
+        return Err(format!("Invalid subtitle language code '{}'", raw));
+    }
+    if trimmed.starts_with('-') {
+        return Err(format!(
+            "Subtitle language code must not start with '-': '{}'",
+            raw
+        ));
+    }
+    if !trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err(format!(
+            "Subtitle language code contains disallowed characters: '{}'",
+            raw
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
 pub(crate) fn validate_ffmpeg_language(lang: Option<&str>) -> Result<String, String> {
     let Some(raw) = lang.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok("und".to_string());
@@ -384,11 +563,131 @@ fn has_node_on_path() -> bool {
         .any(|dir| bin_names.iter().any(|name| dir.join(name).is_file()))
 }
 
+fn has_binary_on_path(bin_names: &[&str]) -> bool {
+    let Some(path_var) = std::env::var_os("PATH") else {
+        return false;
+    };
+    std::env::split_paths(&path_var).any(|dir| {
+        bin_names
+            .iter()
+            .any(|name| is_usable_sidecar_binary(&dir.join(name)))
+    })
+}
+
+fn has_system_ffmpeg_and_ffprobe() -> bool {
+    #[cfg(windows)]
+    let (ffmpeg_names, ffprobe_names) = (["ffmpeg.exe", "ffmpeg"], ["ffprobe.exe", "ffprobe"]);
+    #[cfg(not(windows))]
+    let (ffmpeg_names, ffprobe_names) = (["ffmpeg"], ["ffprobe"]);
+    has_binary_on_path(&ffmpeg_names) && has_binary_on_path(&ffprobe_names)
+}
+
+pub(crate) fn should_use_bundled_ffmpeg_location(
+    ffmpeg_path: &Path,
+    system_ffmpeg_available: bool,
+) -> bool {
+    if !is_usable_sidecar_binary(ffmpeg_path) {
+        return false;
+    }
+    #[cfg(windows)]
+    let ffprobe_names = ["ffprobe.exe", "ffprobe"];
+    #[cfg(not(windows))]
+    let ffprobe_names = ["ffprobe"];
+
+    let has_sibling_ffprobe = ffmpeg_path.parent().is_some_and(|dir| {
+        ffprobe_names
+            .iter()
+            .any(|name| is_usable_sidecar_binary(&dir.join(name)))
+    });
+    has_sibling_ffprobe || !system_ffmpeg_available
+}
+
 #[derive(Default)]
 pub(crate) struct YtdlpExtractOptions<'a> {
     pub(crate) cookies_path: Option<&'a Path>,
+    pub(crate) proxy_config_path: Option<&'a Path>,
     pub(crate) user_agent: Option<&'a str>,
     pub(crate) referrer: Option<&'a str>,
+}
+
+/// Ephemeral `0600` yt-dlp config file carrying `--proxy <url>` so credentials
+/// never appear in `/proc/<pid>/cmdline`. Removed automatically on `Drop`.
+struct TempProxyConfigFile(PathBuf);
+
+impl TempProxyConfigFile {
+    fn create_for_proxy(
+        app: Option<&tauri::AppHandle>,
+        proxy: &crate::proxy::ResolvedProxy,
+    ) -> Result<Self, String> {
+        let base = app
+            .and_then(|a| a.path().app_local_data_dir().ok())
+            .ok_or_else(|| {
+                "Failed to resolve application local data directory for ephemeral proxy config"
+                    .to_string()
+            })?;
+        Self::create_for_proxy_in_base_dir(&base, proxy)
+    }
+
+    fn create_for_proxy_in_base_dir(
+        base: &Path,
+        proxy: &crate::proxy::ResolvedProxy,
+    ) -> Result<Self, String> {
+        let token = crate::bridge::generate_ephemeral_token()?;
+        let file_name = format!("pdm-ytdlp-proxy-{}.conf", token);
+        let dir = base.join("proxy-tmp");
+        fs::create_dir_all(&dir)
+            .map_err(|_| "Failed to create ephemeral proxy config directory".to_string())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).map_err(|_| {
+                "Failed to secure ephemeral proxy config directory permissions".to_string()
+            })?;
+        }
+        let contents = format!("--proxy {}\n", proxy.url_with_credentials());
+        Self::create_at(dir.join(&file_name), contents.as_bytes())
+    }
+
+    fn create_at(path: PathBuf, contents: &[u8]) -> Result<Self, String> {
+        use std::io::Write;
+        let mut open_opts = fs::OpenOptions::new();
+        open_opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            open_opts.mode(0o600);
+        }
+        let mut file = open_opts
+            .open(&path)
+            .map_err(|_| "Failed to create ephemeral proxy config file".to_string())?;
+        let guard = Self(path);
+        if file
+            .write_all(contents)
+            .and_then(|()| file.sync_all())
+            .is_err()
+        {
+            return Err("Failed to write ephemeral proxy config file".to_string());
+        }
+        drop(file);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if fs::set_permissions(&guard.0, fs::Permissions::from_mode(0o600)).is_err() {
+                return Err("Failed to secure ephemeral proxy config file permissions".to_string());
+            }
+        }
+        Ok(guard)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempProxyConfigFile {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
 }
 
 struct TempCookieFile(PathBuf);
@@ -493,6 +792,31 @@ pub(crate) fn prune_orphaned_cookie_files_in_dir(dir: &Path) {
 pub(crate) fn prune_orphaned_cookie_files(app: &tauri::AppHandle) {
     if let Ok(base) = app.path().app_local_data_dir() {
         prune_orphaned_cookie_files_in_dir(&base.join("cookies"));
+    }
+}
+
+pub(crate) fn prune_orphaned_proxy_config_files_in_dir(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let is_proxy_file = entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| name.starts_with("pdm-ytdlp-proxy-") && name.ends_with(".conf"));
+        if !is_proxy_file {
+            continue;
+        }
+        if fs::symlink_metadata(&path).is_ok_and(|meta| meta.file_type().is_file()) {
+            let _ = fs::remove_file(&path);
+        }
+    }
+}
+
+pub(crate) fn prune_orphaned_proxy_config_files(app: &tauri::AppHandle) {
+    if let Ok(base) = app.path().app_local_data_dir() {
+        prune_orphaned_proxy_config_files_in_dir(&base.join("proxy-tmp"));
     }
 }
 
@@ -687,6 +1011,10 @@ pub(crate) fn build_ytdlp_extract_args_with_options(
         args.push("--cookies".to_string());
         args.push(path_for_cli(cookie_path));
     }
+    if let Some(proxy_cfg) = options.proxy_config_path {
+        args.push("--config-location".to_string());
+        args.push(path_for_cli(proxy_cfg));
+    }
     if let Some(ua) = sanitize_extract_header_value(options.user_agent) {
         args.push("--user-agent".to_string());
         args.push(ua);
@@ -698,6 +1026,57 @@ pub(crate) fn build_ytdlp_extract_args_with_options(
     args.push("--".to_string());
     args.push(validated_url.to_string());
     args
+}
+
+pub(crate) fn validate_playlist_max_items(max_items: Option<u32>) -> Result<u32, String> {
+    match max_items {
+        None => Ok(DEFAULT_PLAYLIST_MAX_ITEMS),
+        Some(n) if (1..=MAX_PLAYLIST_MAX_ITEMS).contains(&n) => Ok(n),
+        Some(_) => Err(format!(
+            "maxItems must be between 1 and {}",
+            MAX_PLAYLIST_MAX_ITEMS
+        )),
+    }
+}
+
+pub(crate) fn build_ytdlp_playlist_args_with_options(
+    validated_url: &str,
+    max_items: Option<u32>,
+    include_node_runtime: bool,
+    options: &YtdlpExtractOptions<'_>,
+) -> Result<Vec<String>, String> {
+    let cap = validate_playlist_max_items(max_items)?;
+    let mut args = vec![
+        "--flat-playlist".to_string(),
+        "--dump-single-json".to_string(),
+        "--no-warnings".to_string(),
+        "--no-exec".to_string(),
+        "--playlist-end".to_string(),
+        cap.to_string(),
+    ];
+    if include_node_runtime {
+        args.push("--js-runtimes".to_string());
+        args.push("node".to_string());
+    }
+    if let Some(cookie_path) = options.cookies_path {
+        args.push("--cookies".to_string());
+        args.push(path_for_cli(cookie_path));
+    }
+    if let Some(proxy_cfg) = options.proxy_config_path {
+        args.push("--config-location".to_string());
+        args.push(path_for_cli(proxy_cfg));
+    }
+    if let Some(ua) = sanitize_extract_header_value(options.user_agent) {
+        args.push("--user-agent".to_string());
+        args.push(ua);
+    }
+    if let Some(referer) = sanitize_extract_header_value(options.referrer) {
+        args.push("--referer".to_string());
+        args.push(referer);
+    }
+    args.push("--".to_string());
+    args.push(validated_url.to_string());
+    Ok(args)
 }
 
 #[cfg(test)]
@@ -717,18 +1096,39 @@ pub(crate) fn build_ytdlp_extract_args(validated_url: &str) -> Vec<String> {
     build_ytdlp_extract_args_with_node(validated_url, has_node_on_path())
 }
 
-pub(crate) fn build_ytdlp_download_args_with_node(
+#[derive(Default)]
+pub(crate) struct YtdlpDownloadOptions<'a> {
+    pub(crate) cookies_path: Option<&'a Path>,
+    pub(crate) proxy_config_path: Option<&'a Path>,
+    pub(crate) user_agent: Option<&'a str>,
+    pub(crate) referrer: Option<&'a str>,
+    pub(crate) ffmpeg_location: Option<&'a Path>,
+    pub(crate) subtitle_langs: Option<&'a [String]>,
+    pub(crate) include_auto_subs: bool,
+    pub(crate) embed_subs: bool,
+    pub(crate) embed_chapters: bool,
+    pub(crate) embed_thumbnail: bool,
+}
+
+pub(crate) fn build_ytdlp_download_args_with_options(
     validated_stream_url: &str,
     output_dir: &Path,
     safe_filename: &str,
     format_id: Option<&str>,
     include_node_runtime: bool,
+    options: &YtdlpDownloadOptions<'_>,
 ) -> Vec<String> {
     let mut args = vec![
         "-N".to_string(),
         "16".to_string(),
         "--no-playlist".to_string(),
         "--no-warnings".to_string(),
+        "--newline".to_string(),
+        "--progress-template".to_string(),
+        YTDLP_PROGRESS_TEMPLATE.to_string(),
+        "--merge-output-format".to_string(),
+        "mp4".to_string(),
+        "--continue".to_string(),
         "--extractor-args".to_string(),
         "youtube:player_client=default".to_string(),
     ];
@@ -736,9 +1136,55 @@ pub(crate) fn build_ytdlp_download_args_with_node(
         args.push("--js-runtimes".to_string());
         args.push("node".to_string());
     }
+    if let Some(ffmpeg_path) = options.ffmpeg_location {
+        args.push("--ffmpeg-location".to_string());
+        args.push(path_for_cli(ffmpeg_path));
+    }
+    if let Some(cookie_path) = options.cookies_path {
+        args.push("--cookies".to_string());
+        args.push(path_for_cli(cookie_path));
+    }
+    if let Some(proxy_cfg) = options.proxy_config_path {
+        args.push("--config-location".to_string());
+        args.push(path_for_cli(proxy_cfg));
+    }
+    if let Some(ua) = sanitize_extract_header_value(options.user_agent) {
+        args.push("--user-agent".to_string());
+        args.push(ua);
+    }
+    if let Some(referer) = sanitize_extract_header_value(options.referrer) {
+        args.push("--referer".to_string());
+        args.push(referer);
+    }
     if let Some(fid) = format_id {
         args.push("-f".to_string());
         args.push(fid.to_string());
+    }
+    if let Some(langs) = options.subtitle_langs.filter(|l| !l.is_empty()) {
+        let mut deduped: Vec<&str> = Vec::with_capacity(langs.len());
+        for lang in langs {
+            let s = lang.as_str();
+            if !deduped.contains(&s) {
+                deduped.push(s);
+            }
+        }
+        args.push("--write-subs".to_string());
+        if options.include_auto_subs {
+            args.push("--write-auto-subs".to_string());
+        }
+        args.push("--sub-langs".to_string());
+        args.push(deduped.join(","));
+        args.push("--sub-format".to_string());
+        args.push("srt/vtt/best".to_string());
+        if options.embed_subs {
+            args.push("--embed-subs".to_string());
+        }
+    }
+    if options.embed_chapters {
+        args.push("--embed-chapters".to_string());
+    }
+    if options.embed_thumbnail {
+        args.push("--embed-thumbnail".to_string());
     }
     let output_template = path_for_cli(&output_dir.join(safe_filename));
     args.push("-o".to_string());
@@ -748,24 +1194,28 @@ pub(crate) fn build_ytdlp_download_args_with_node(
     args
 }
 
-pub(crate) fn build_ytdlp_download_args(
+#[cfg(test)]
+pub(crate) fn build_ytdlp_download_args_with_node(
     validated_stream_url: &str,
     output_dir: &Path,
     safe_filename: &str,
     format_id: Option<&str>,
+    include_node_runtime: bool,
 ) -> Vec<String> {
-    build_ytdlp_download_args_with_node(
+    build_ytdlp_download_args_with_options(
         validated_stream_url,
         output_dir,
         safe_filename,
         format_id,
-        has_node_on_path(),
+        include_node_runtime,
+        &YtdlpDownloadOptions::default(),
     )
 }
 
 fn build_ffmpeg_mux_args(
     v_path: &str,
     audio_inputs: &[ValidatedFfmpegAudio],
+    subtitle_inputs: &[ValidatedFfmpegSubtitle],
     final_path: &str,
 ) -> Vec<String> {
     let mut args = vec![
@@ -786,13 +1236,17 @@ fn build_ffmpeg_mux_args(
         args.push("-i".to_string());
         args.push(input.path.clone());
     }
+    for sub in subtitle_inputs {
+        args.push("-i".to_string());
+        args.push(sub.path.clone());
+    }
 
     let has_explicit_meta = audio_inputs.len() > 1
         || audio_inputs
             .iter()
             .any(|a| a.language != "und" || !a.label.is_empty());
 
-    if !has_explicit_meta {
+    if !has_explicit_meta && subtitle_inputs.is_empty() {
         args.push("-c:v".to_string());
         args.push("copy".to_string());
         args.push("-c:a".to_string());
@@ -807,11 +1261,31 @@ fn build_ffmpeg_mux_args(
         args.push("-map".to_string());
         args.push(format!("{}:a:0", idx + 1));
     }
+    let sub_input_offset = 1 + audio_inputs.len();
+    for idx in 0..subtitle_inputs.len() {
+        args.push("-map".to_string());
+        args.push(format!("{}:s:0", sub_input_offset + idx));
+    }
 
     args.push("-c:v".to_string());
     args.push("copy".to_string());
     args.push("-c:a".to_string());
     args.push("copy".to_string());
+
+    if !subtitle_inputs.is_empty() {
+        let out_ext = Path::new(final_path)
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .unwrap_or_default();
+        let sub_codec = match out_ext.as_str() {
+            "mp4" | "m4v" => "mov_text",
+            "webm" => "webvtt",
+            _ => "srt",
+        };
+        args.push("-c:s".to_string());
+        args.push(sub_codec.to_string());
+    }
 
     let default_idx = audio_inputs.iter().position(|a| a.is_default).unwrap_or(0);
 
@@ -825,6 +1299,17 @@ fn build_ffmpeg_mux_args(
         if !input.label.is_empty() {
             args.push(format!("-metadata:s:a:{}", idx));
             args.push(format!("title={}", input.label));
+        }
+    }
+
+    for (idx, sub) in subtitle_inputs.iter().enumerate() {
+        if sub.language != "und" {
+            args.push(format!("-metadata:s:s:{}", idx));
+            args.push(format!("language={}", sub.language));
+        }
+        if !sub.label.is_empty() {
+            args.push(format!("-metadata:s:s:{}", idx));
+            args.push(format!("title={}", sub.label));
         }
     }
 
@@ -902,6 +1387,125 @@ pub(crate) fn resolve_sidecar_binary_path(sidecar_name: &str) -> Option<PathBuf>
     Some(command_path)
 }
 
+#[cfg(windows)]
+pub(crate) const YTDLP_MANAGED_BIN_NAME: &str = "yt-dlp.exe";
+#[cfg(not(windows))]
+pub(crate) const YTDLP_MANAGED_BIN_NAME: &str = "yt-dlp";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum YtdlpBinarySource {
+    Managed(PathBuf),
+    Bundled(PathBuf),
+    System(PathBuf),
+    Missing,
+}
+
+/// Checks that a user-managed override binary exists inside a real (non-symlink) parent
+/// directory, is a regular non-symlink non-empty file, and on Unix is executable and
+/// neither group- nor world-writable.
+pub(crate) fn is_valid_managed_binary(path: &Path) -> bool {
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    let Ok(parent_meta) = fs::symlink_metadata(parent) else {
+        return false;
+    };
+    if parent_meta.file_type().is_symlink() || !parent_meta.is_dir() {
+        return false;
+    }
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if !meta.file_type().is_file() || meta.len() == 0 {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = meta.permissions().mode();
+        (mode & 0o111) != 0 && (mode & 0o022) == 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+/// Ensures `app_local_data_dir()/bin` exists, is not a symlink, and has `0700` permissions on Unix.
+pub(crate) fn ensure_managed_bin_dir(dir: &Path) -> Result<(), String> {
+    if let Ok(meta) = fs::symlink_metadata(dir) {
+        if !meta.file_type().is_dir() {
+            return Err(format!(
+                "Managed bin path '{}' exists and is not a regular directory",
+                dir.display()
+            ));
+        }
+    } else {
+        fs::create_dir_all(dir).map_err(|e| {
+            format!(
+                "Failed to create managed bin directory '{}': {}",
+                dir.display(),
+                e
+            )
+        })?;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let meta = fs::symlink_metadata(dir).map_err(|e| {
+            format!(
+                "Failed to inspect managed bin directory '{}': {}",
+                dir.display(),
+                e
+            )
+        })?;
+        if !meta.file_type().is_dir() {
+            return Err(format!(
+                "Managed bin path '{}' is not a regular directory",
+                dir.display()
+            ));
+        }
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).map_err(|e| {
+            format!(
+                "Failed to enforce 0700 permissions on '{}': {}",
+                dir.display(),
+                e
+            )
+        })?;
+    }
+    Ok(())
+}
+
+pub(crate) fn managed_ytdlp_path(app: &tauri::AppHandle) -> Option<PathBuf> {
+    app.path()
+        .app_local_data_dir()
+        .ok()
+        .map(|d| d.join("bin").join(YTDLP_MANAGED_BIN_NAME))
+}
+
+#[allow(dead_code)]
+pub(crate) fn is_managed_ytdlp_present(app: &tauri::AppHandle) -> bool {
+    managed_ytdlp_path(app).is_some_and(|p| is_valid_managed_binary(&p))
+}
+
+/// Resolution order for `yt-dlp`: (1) managed override -> (2) bundled `pdm-yt-dlp` -> (3) system `yt-dlp`.
+pub(crate) fn resolve_ytdlp_binary_order(
+    managed: Option<&Path>,
+    bundled: Option<&Path>,
+    system: Option<&Path>,
+) -> YtdlpBinarySource {
+    if let Some(m) = managed.filter(|p| is_valid_managed_binary(p)) {
+        return YtdlpBinarySource::Managed(m.to_path_buf());
+    }
+    if let Some(b) = bundled.filter(|p| is_usable_sidecar_binary(p)) {
+        return YtdlpBinarySource::Bundled(b.to_path_buf());
+    }
+    if let Some(s) = system.filter(|p| is_usable_sidecar_binary(p)) {
+        return YtdlpBinarySource::System(s.to_path_buf());
+    }
+    YtdlpBinarySource::Missing
+}
+
 pub(crate) fn has_usable_sidecar(sidecar_name: &str) -> bool {
     resolve_sidecar_binary_path(sidecar_name).is_some_and(|path| is_usable_sidecar_binary(&path))
 }
@@ -972,12 +1576,21 @@ fn format_system_only_ytdlp_error(system_res: &Result<SidecarExecOutput, String>
     }
 }
 
+fn is_non_fallback_sidecar_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("timed out")
+        || lower.contains("exceeded maximum allowed size")
+        || lower.contains("cancelled")
+        || lower.contains("stalled")
+}
+
 fn should_fallback_to_system_ytdlp(sidecar_res: &Result<SidecarExecOutput, String>) -> bool {
     // Only fall back to system yt-dlp when the bundled sidecar fails to spawn / is missing,
-    // not on normal non-zero exits (e.g. HTTP 404 or video unavailable), timeouts, or overflows.
+    // not on normal non-zero exits (e.g. HTTP 404 or video unavailable), timeouts, overflows,
+    // cancellations, or idle stalls.
     match sidecar_res {
         Ok(_) => false,
-        Err(err) => !err.contains("timed out") && !err.contains("exceeded maximum allowed size"),
+        Err(err) => !is_non_fallback_sidecar_error(err),
     }
 }
 
@@ -1112,11 +1725,70 @@ async fn run_command_streaming_once(
     label: &str,
     task_id: &str,
     progress_event: &str,
+    registry: Option<&SidecarProcessRegistry>,
+    idle_timeout: Duration,
 ) -> Result<SidecarExecOutput, String> {
     let cmd = cmd_res.map_err(|e| format!("Failed to create {} command: {}", label, e))?;
-    let (mut rx, _child) = cmd
+    let (mut rx, child) = cmd
         .spawn()
         .map_err(|e| format!("Failed to spawn {}: {}", label, e))?;
+
+    let (reg_token, cancelled_flag, local_child_slot, _guard) = if let Some(reg) = registry {
+        let (token, flag) = reg.register(task_id, child);
+        let guard = RegistryCleanupGuard {
+            registry: reg,
+            task_id: task_id.to_string(),
+            token,
+        };
+        (Some(token), flag, None, Some(guard))
+    } else {
+        (
+            None,
+            Arc::new(AtomicBool::new(false)),
+            Some(Arc::new(Mutex::new(Some(child)))),
+            None,
+        )
+    };
+
+    let start_instant = Instant::now();
+    let last_activity_ms = Arc::new(AtomicU64::new(0));
+    let stalled = Arc::new(AtomicBool::new(false));
+    let done = Arc::new(AtomicBool::new(false));
+
+    let wd_done = Arc::clone(&done);
+    let wd_stalled = Arc::clone(&stalled);
+    let wd_last = Arc::clone(&last_activity_ms);
+    let wd_registry = registry.cloned();
+    let wd_task_id = task_id.to_string();
+    let wd_local_slot = local_child_slot.clone();
+    let _ = std::thread::Builder::new()
+        .name("pdm-sidecar-stall-watchdog".to_string())
+        .spawn(move || {
+            let poll = Duration::from_secs(1).min(idle_timeout);
+            while !wd_done.load(Ordering::Acquire) {
+                std::thread::sleep(poll);
+                if wd_done.load(Ordering::Acquire) {
+                    break;
+                }
+                let elapsed_ms = start_instant.elapsed().as_millis() as u64;
+                let last_ms = wd_last.load(Ordering::Acquire);
+                if elapsed_ms.saturating_sub(last_ms) >= idle_timeout.as_millis() as u64 {
+                    wd_stalled.store(true, Ordering::Release);
+                    if let (Some(ref reg), Some(tok)) = (&wd_registry, reg_token) {
+                        if let Some(c) = reg.take_child_for_token(&wd_task_id, tok) {
+                            kill_child_process_tree(c);
+                        }
+                    } else if let Some(ref slot) = wd_local_slot {
+                        if let Ok(mut guard) = slot.lock() {
+                            if let Some(c) = guard.take() {
+                                kill_child_process_tree(c);
+                            }
+                        }
+                    }
+                    break;
+                }
+            }
+        });
 
     let mut stdout = String::new();
     let mut stderr = String::new();
@@ -1126,6 +1798,10 @@ async fn run_command_streaming_once(
     while let Some(event) = rx.recv().await {
         match event {
             CommandEvent::Stdout(bytes) => {
+                last_activity_ms.store(
+                    start_instant.elapsed().as_millis() as u64,
+                    Ordering::Release,
+                );
                 let line = String::from_utf8_lossy(&bytes).into_owned();
                 append_bounded_line(&mut stdout, &line);
                 let _ = app.emit(
@@ -1137,6 +1813,10 @@ async fn run_command_streaming_once(
                 );
             }
             CommandEvent::Stderr(bytes) => {
+                last_activity_ms.store(
+                    start_instant.elapsed().as_millis() as u64,
+                    Ordering::Release,
+                );
                 let line = String::from_utf8_lossy(&bytes).into_owned();
                 append_bounded_line(&mut stderr, &line);
                 let _ = app.emit(
@@ -1156,6 +1836,19 @@ async fn run_command_streaming_once(
             }
             _ => {}
         }
+    }
+
+    done.store(true, Ordering::Release);
+
+    if cancelled_flag.load(Ordering::Acquire) {
+        return Err("Download cancelled".to_string());
+    }
+    if stalled.load(Ordering::Acquire) {
+        return Err(format!(
+            "{} stalled (no output for {}s)",
+            label,
+            idle_timeout.as_secs()
+        ));
     }
 
     match terminated_code {
@@ -1385,14 +2078,52 @@ async fn run_command_buffered_once(
 async fn run_ytdlp_with_fallback(
     app: &tauri::AppHandle,
     args: &[String],
-    streaming_progress: Option<(&str, &str)>,
+    streaming_progress: Option<(&str, &str, Option<&SidecarProcessRegistry>)>,
 ) -> Result<SidecarExecOutput, String> {
+    // 1. User-managed yt-dlp override (never mutates system binaries)
+    if let Some(managed_path) = managed_ytdlp_path(app).filter(|p| is_valid_managed_binary(p)) {
+        let managed_cmd = Ok(app.shell().command(managed_path.as_os_str()).args(args));
+        let res = match streaming_progress {
+            Some((task_id, progress_event, registry)) => {
+                run_command_streaming_once(
+                    app,
+                    managed_cmd,
+                    "yt-dlp (managed)",
+                    task_id,
+                    progress_event,
+                    registry,
+                    SIDECAR_IDLE_STALL_TIMEOUT,
+                )
+                .await
+            }
+            None => run_command_buffered_once(managed_cmd, "yt-dlp (managed)").await,
+        };
+        if !should_fallback_to_system_ytdlp(&res) {
+            return select_ytdlp_outcome(Some(res), None);
+        }
+        if let Err(err) = &res {
+            log::warn!(
+                "Managed yt-dlp override failed to spawn ({}), falling back to bundled/system yt-dlp",
+                err
+            );
+        }
+    }
+
+    // 2. Bundled pdm-yt-dlp sidecar
     let sidecar_res = if has_usable_sidecar("pdm-yt-dlp") {
         let sidecar_cmd = app.shell().sidecar("pdm-yt-dlp").map(|cmd| cmd.args(args));
         let res = match streaming_progress {
-            Some((task_id, progress_event)) => {
-                run_command_streaming_once(app, sidecar_cmd, "pdm-yt-dlp", task_id, progress_event)
-                    .await
+            Some((task_id, progress_event, registry)) => {
+                run_command_streaming_once(
+                    app,
+                    sidecar_cmd,
+                    "pdm-yt-dlp",
+                    task_id,
+                    progress_event,
+                    registry,
+                    SIDECAR_IDLE_STALL_TIMEOUT,
+                )
+                .await
             }
             None => run_command_buffered_once(sidecar_cmd, "pdm-yt-dlp").await,
         };
@@ -1419,8 +2150,17 @@ async fn run_ytdlp_with_fallback(
 
     let system_cmd = Ok(app.shell().command("yt-dlp").args(args));
     let system_res = match streaming_progress {
-        Some((task_id, progress_event)) => {
-            run_command_streaming_once(app, system_cmd, "yt-dlp", task_id, progress_event).await
+        Some((task_id, progress_event, registry)) => {
+            run_command_streaming_once(
+                app,
+                system_cmd,
+                "yt-dlp",
+                task_id,
+                progress_event,
+                registry,
+                SIDECAR_IDLE_STALL_TIMEOUT,
+            )
+            .await
         }
         None => run_command_buffered_once(system_cmd, "yt-dlp").await,
     };
@@ -1438,18 +2178,26 @@ async fn run_sidecar_streaming(
 ) -> Result<SidecarExecOutput, String> {
     let run_system = || async {
         let fallback = Ok(app.shell().command(fallback_cmd).args(args));
-        run_command_streaming_once(app, fallback, fallback_cmd, task_id, progress_event)
-            .await
-            .map_err(|err| {
-                if is_command_not_found_error(&err) {
-                    format!(
-                        "{} is not installed on this system. Install {} to enable media muxing.",
-                        fallback_cmd, fallback_cmd
-                    )
-                } else {
-                    format!("{} failed: {}", fallback_cmd, concise_stderr(&err))
-                }
-            })
+        run_command_streaming_once(
+            app,
+            fallback,
+            fallback_cmd,
+            task_id,
+            progress_event,
+            None,
+            SIDECAR_IDLE_STALL_TIMEOUT,
+        )
+        .await
+        .map_err(|err| {
+            if is_command_not_found_error(&err) {
+                format!(
+                    "{} is not installed on this system. Install {} to enable media muxing.",
+                    fallback_cmd, fallback_cmd
+                )
+            } else {
+                format!("{} failed: {}", fallback_cmd, concise_stderr(&err))
+            }
+        })
     };
 
     if !has_usable_sidecar(sidecar_name) {
@@ -1461,10 +2209,22 @@ async fn run_sidecar_streaming(
     }
 
     let sidecar_cmd = app.shell().sidecar(sidecar_name).map(|cmd| cmd.args(args));
-    match run_command_streaming_once(app, sidecar_cmd, sidecar_name, task_id, progress_event).await
+    match run_command_streaming_once(
+        app,
+        sidecar_cmd,
+        sidecar_name,
+        task_id,
+        progress_event,
+        None,
+        SIDECAR_IDLE_STALL_TIMEOUT,
+    )
+    .await
     {
         Ok(out) => Ok(out),
         Err(sidecar_err) => {
+            if is_non_fallback_sidecar_error(&sidecar_err) {
+                return Err(sidecar_err);
+            }
             log::warn!(
                 "Sidecar '{}' spawn failed ({}), falling back to system '{}'",
                 sidecar_name,
@@ -1479,12 +2239,33 @@ async fn run_sidecar_streaming(
 #[tauri::command]
 pub async fn ytdlp_extract_info(
     app: tauri::AppHandle,
+    proxy_state: tauri::State<'_, Arc<crate::proxy::ProxyRouterState>>,
     video_url: String,
     cookies: Option<String>,
     user_agent: Option<String>,
     referrer: Option<String>,
 ) -> Result<String, String> {
-    let parsed = validate_public_http_url_with_dns(&video_url).await?;
+    let parsed_syntax = validate_public_url_syntax(&video_url)?;
+    let resolved_proxy = proxy_state.resolve_for_url(parsed_syntax.as_str())?;
+    let parsed = if resolved_proxy.is_none() {
+        validate_public_http_url_with_dns(&video_url).await?
+    } else {
+        parsed_syntax
+    };
+    let proxy_config_file = match resolved_proxy.as_ref() {
+        Some(p) => {
+            let host = p.host.clone();
+            let port = p.port;
+            let allow_local = p.allow_local_proxy;
+            tauri::async_runtime::spawn_blocking(move || {
+                crate::proxy::resolve_checked_upstream_addrs(&host, port, allow_local)
+            })
+            .await
+            .map_err(|e| format!("Proxy DNS validation task failed: {}", e))??;
+            Some(TempProxyConfigFile::create_for_proxy(Some(&app), p)?)
+        }
+        None => None,
+    };
     let cookie_file = match cookies.as_deref() {
         Some(raw) => match format_netscape_cookies(raw, &parsed)? {
             Some(jar) => Some(TempCookieFile::create_for_app(&app, jar.as_bytes())?),
@@ -1494,13 +2275,85 @@ pub async fn ytdlp_extract_info(
     };
     let options = YtdlpExtractOptions {
         cookies_path: cookie_file.as_ref().map(TempCookieFile::path),
+        proxy_config_path: proxy_config_file.as_ref().map(TempProxyConfigFile::path),
         user_agent: user_agent.as_deref(),
         referrer: referrer.as_deref(),
     };
     let args = build_ytdlp_extract_args_with_options(parsed.as_str(), has_node_on_path(), &options);
     let output = run_ytdlp_with_fallback(&app, &args, None).await;
     drop(cookie_file);
-    Ok(output?.stdout)
+    drop(proxy_config_file);
+    Ok(output
+        .map_err(|e| crate::proxy::redact_proxy_userinfo(&e))?
+        .stdout)
+}
+
+#[tauri::command]
+pub async fn ytdlp_extract_playlist(
+    app: tauri::AppHandle,
+    proxy_state: tauri::State<'_, Arc<crate::proxy::ProxyRouterState>>,
+    url: String,
+    max_items: Option<u32>,
+    cookies: Option<String>,
+    user_agent: Option<String>,
+    referer: Option<String>,
+) -> Result<String, String> {
+    let validated_cap = validate_playlist_max_items(max_items)?;
+    let parsed_syntax = validate_public_url_syntax(&url)?;
+    let resolved_proxy = proxy_state.resolve_for_url(parsed_syntax.as_str())?;
+    let parsed = if resolved_proxy.is_none() {
+        validate_public_http_url_with_dns(&url).await?
+    } else {
+        parsed_syntax
+    };
+    let proxy_config_file = match resolved_proxy.as_ref() {
+        Some(p) => {
+            let host = p.host.clone();
+            let port = p.port;
+            let allow_local = p.allow_local_proxy;
+            tauri::async_runtime::spawn_blocking(move || {
+                crate::proxy::resolve_checked_upstream_addrs(&host, port, allow_local)
+            })
+            .await
+            .map_err(|e| format!("Proxy DNS validation task failed: {}", e))??;
+            Some(TempProxyConfigFile::create_for_proxy(Some(&app), p)?)
+        }
+        None => None,
+    };
+    let cookie_file = match cookies.as_deref() {
+        Some(raw) => match format_netscape_cookies(raw, &parsed)? {
+            Some(jar) => Some(TempCookieFile::create_for_app(&app, jar.as_bytes())?),
+            None => None,
+        },
+        None => None,
+    };
+    let options = YtdlpExtractOptions {
+        cookies_path: cookie_file.as_ref().map(TempCookieFile::path),
+        proxy_config_path: proxy_config_file.as_ref().map(TempProxyConfigFile::path),
+        user_agent: user_agent.as_deref(),
+        referrer: referer.as_deref(),
+    };
+    let args = build_ytdlp_playlist_args_with_options(
+        parsed.as_str(),
+        Some(validated_cap),
+        has_node_on_path(),
+        &options,
+    )?;
+    let output = run_ytdlp_with_fallback(&app, &args, None).await;
+    drop(cookie_file);
+    drop(proxy_config_file);
+    Ok(output
+        .map_err(|e| crate::proxy::redact_proxy_userinfo(&e))?
+        .stdout)
+}
+
+#[tauri::command]
+pub fn cancel_sidecar_task(
+    registry: tauri::State<'_, SidecarProcessRegistry>,
+    task_id: String,
+) -> Result<bool, String> {
+    let validated_task_id = validate_task_id(&task_id)?;
+    Ok(registry.cancel(&validated_task_id))
 }
 
 #[tauri::command]
@@ -1508,27 +2361,56 @@ pub async fn ytdlp_extract_info(
 pub async fn ytdlp_download_media_stream(
     app: tauri::AppHandle,
     range_proxy: tauri::State<'_, Arc<RangeProxyState>>,
+    proxy_state: tauri::State<'_, Arc<crate::proxy::ProxyRouterState>>,
+    registry: tauri::State<'_, SidecarProcessRegistry>,
     task_id: String,
     stream_url: String,
     output_dir: Option<String>,
     filename: Option<String>,
     format_id: Option<String>,
     range_proxy_target: Option<String>,
+    cookies: Option<String>,
+    user_agent: Option<String>,
+    referrer: Option<String>,
+    subtitle_langs: Option<Vec<String>>,
+    include_auto_subs: Option<bool>,
+    embed_subs: Option<bool>,
+    embed_chapters: Option<bool>,
+    embed_thumbnail: Option<bool>,
 ) -> Result<YtdlpDownloadResult, String> {
     let validated_task_id = validate_task_id(&task_id)?;
     let validated_url =
         validate_ytdlp_stream_url(&stream_url, range_proxy_target.as_deref(), &range_proxy)?;
-    if range_proxy_target
+    let using_range_proxy = range_proxy_target
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .is_none()
-    {
+        .is_some();
+    let resolved_proxy = if using_range_proxy {
+        None
+    } else {
+        proxy_state.resolve_for_url(validated_url.as_str())?
+    };
+    if !using_range_proxy && resolved_proxy.is_none() {
         let parsed_for_dns = validated_url.clone();
         tauri::async_runtime::spawn_blocking(move || validate_public_url_dns(&parsed_for_dns))
             .await
             .map_err(|e| format!("DNS validation task failed: {}", e))??;
     }
+    let proxy_config_file = match resolved_proxy.as_ref() {
+        Some(p) => {
+            let host = p.host.clone();
+            let port = p.port;
+            let allow_local = p.allow_local_proxy;
+            tauri::async_runtime::spawn_blocking(move || {
+                crate::proxy::resolve_checked_upstream_addrs(&host, port, allow_local)
+            })
+            .await
+            .map_err(|e| format!("Proxy DNS validation task failed: {}", e))??;
+            Some(TempProxyConfigFile::create_for_proxy(Some(&app), p)?)
+        }
+        None => None,
+    };
     let allowed_roots = crate::fs_ops::resolve_allowed_download_roots(&app);
     let resolved_output_dir = match output_dir
         .as_deref()
@@ -1551,25 +2433,118 @@ pub async fn ytdlp_download_media_stream(
         _ => None,
     };
 
-    let args = build_ytdlp_download_args(
+    let cookie_file = match cookies.as_deref() {
+        Some(raw) => match format_netscape_cookies(raw, &validated_url)? {
+            Some(jar) => Some(TempCookieFile::create_for_app(&app, jar.as_bytes())?),
+            None => None,
+        },
+        None => None,
+    };
+    let ffmpeg_location = resolve_sidecar_binary_path("pdm-ffmpeg")
+        .filter(|path| should_use_bundled_ffmpeg_location(path, has_system_ffmpeg_and_ffprobe()));
+
+    let validated_subtitle_langs: Option<Vec<String>> = match subtitle_langs {
+        Some(langs) if !langs.is_empty() => {
+            let mut out = Vec::with_capacity(langs.len());
+            for lang in &langs {
+                let validated = validate_subtitle_lang(lang)?;
+                if !out.contains(&validated) {
+                    out.push(validated);
+                }
+            }
+            Some(out)
+        }
+        _ => None,
+    };
+
+    let options = YtdlpDownloadOptions {
+        cookies_path: cookie_file.as_ref().map(TempCookieFile::path),
+        proxy_config_path: proxy_config_file.as_ref().map(TempProxyConfigFile::path),
+        user_agent: user_agent.as_deref(),
+        referrer: referrer.as_deref(),
+        ffmpeg_location: ffmpeg_location.as_deref(),
+        subtitle_langs: validated_subtitle_langs.as_deref(),
+        include_auto_subs: include_auto_subs.unwrap_or(false),
+        embed_subs: embed_subs.unwrap_or(false),
+        embed_chapters: embed_chapters.unwrap_or(false),
+        embed_thumbnail: embed_thumbnail.unwrap_or(false),
+    };
+
+    let args = build_ytdlp_download_args_with_options(
         validated_url.as_str(),
         &canon_dir,
         &safe_filename,
         validated_format_id.as_deref(),
+        has_node_on_path(),
+        &options,
     );
 
-    let out = run_ytdlp_with_fallback(
+    let res = run_ytdlp_with_fallback(
         &app,
         &args,
-        Some((&validated_task_id, "ytdlp-download-progress")),
+        Some((
+            &validated_task_id,
+            "ytdlp-download-progress",
+            Some(&registry),
+        )),
     )
-    .await?;
+    .await;
+    drop(cookie_file);
+    drop(proxy_config_file);
 
-    Ok(YtdlpDownloadResult {
-        code: out.code,
-        stdout: out.stdout,
-        stderr: out.stderr,
-    })
+    let resolved_path = if filename
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty())
+    {
+        Some(path_for_cli(&canon_dir.join(&safe_filename)))
+    } else {
+        None
+    };
+
+    match res {
+        Ok(out) => {
+            let safe_stderr = crate::proxy::redact_proxy_userinfo(&out.stderr);
+            let status = if out.code == 0 { "complete" } else { "error" };
+            let _ = app.emit(
+                "ytdlp-download-terminal",
+                SidecarTerminalPayload {
+                    task_id: validated_task_id,
+                    status,
+                    code: Some(out.code),
+                    error: if out.code == 0 {
+                        None
+                    } else {
+                        Some(concise_stderr(&safe_stderr))
+                    },
+                },
+            );
+            Ok(YtdlpDownloadResult {
+                code: out.code,
+                stdout: out.stdout,
+                stderr: safe_stderr,
+                path: resolved_path,
+            })
+        }
+        Err(err) => {
+            let safe_err = crate::proxy::redact_proxy_userinfo(&err);
+            let status = if safe_err.to_ascii_lowercase().contains("cancelled") {
+                "cancelled"
+            } else {
+                "error"
+            };
+            let _ = app.emit(
+                "ytdlp-download-terminal",
+                SidecarTerminalPayload {
+                    task_id: validated_task_id,
+                    status,
+                    code: None,
+                    error: Some(safe_err.clone()),
+                },
+            );
+            Err(safe_err)
+        }
+    }
 }
 
 #[tauri::command]
@@ -1578,6 +2553,7 @@ pub async fn ffmpeg_mux(
     task_id: String,
     v_path: String,
     audio_inputs: Vec<FfmpegAudioInput>,
+    subtitle_inputs: Option<Vec<FfmpegSubtitleInput>>,
     final_path: String,
 ) -> Result<i32, String> {
     let validated_task_id = validate_task_id(&task_id)?;
@@ -1601,8 +2577,28 @@ pub async fn ffmpeg_mux(
         });
     }
 
+    let mut validated_subtitles = Vec::new();
+    if let Some(subs) = subtitle_inputs {
+        validated_subtitles.reserve(subs.len());
+        for sub in &subs {
+            let safe_s_path = validate_ffmpeg_input_file(&sub.path, &allowed_roots)?;
+            let language = validate_ffmpeg_language(sub.language.as_deref())?;
+            let label = sanitize_ffmpeg_label(sub.label.as_deref());
+            validated_subtitles.push(ValidatedFfmpegSubtitle {
+                path: safe_s_path,
+                language,
+                label,
+            });
+        }
+    }
+
     let safe_final_path = validate_ffmpeg_output_path(&final_path, &allowed_roots)?;
-    let args = build_ffmpeg_mux_args(&safe_v_path, &validated_audios, &safe_final_path);
+    let args = build_ffmpeg_mux_args(
+        &safe_v_path,
+        &validated_audios,
+        &validated_subtitles,
+        &safe_final_path,
+    );
 
     let out = run_sidecar_streaming(
         &app,
@@ -1673,6 +2669,48 @@ mod tests {
         assert!(validate_format_id("-exec").is_err());
         assert!(validate_format_id("137;rm -rf /").is_err());
         assert!(validate_format_id(&"a".repeat(65)).is_err());
+    }
+
+    #[test]
+    fn test_temp_proxy_config_file_permissions_and_drop() {
+        let proxy = crate::proxy::ResolvedProxy {
+            id: "test-p".to_string(),
+            protocol: crate::proxy::ProxyProtocol::Http,
+            host: "1.2.3.4".to_string(),
+            port: 8080,
+            username: Some("alice".to_string()),
+            password: Some("s3cr3t".to_string()),
+            allow_local_proxy: false,
+        };
+        assert!(
+            TempProxyConfigFile::create_for_proxy(None, &proxy).is_err(),
+            "TempProxyConfigFile must fail closed when app_local_data_dir is unavailable"
+        );
+        let base_dir = std::env::temp_dir().join(format!(
+            "pdm-proxy-tmp-test-{}",
+            crate::bridge::generate_ephemeral_token().unwrap()
+        ));
+        let path = {
+            let tmp = TempProxyConfigFile::create_for_proxy_in_base_dir(&base_dir, &proxy)
+                .expect("create temp cfg");
+            let p = tmp.path().to_path_buf();
+            assert!(p.exists());
+            assert!(p.starts_with(base_dir.join("proxy-tmp")));
+            let content = fs::read_to_string(&p).expect("read temp cfg");
+            assert!(content.contains("--proxy http://alice:s3cr3t@1.2.3.4:8080"));
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = fs::metadata(&p).unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode, 0o600);
+            }
+            p
+        };
+        assert!(
+            !path.exists(),
+            "TempProxyConfigFile must be removed on Drop"
+        );
+        let _ = fs::remove_dir_all(&base_dir);
     }
 
     #[test]
@@ -1771,6 +2809,7 @@ mod tests {
                     is_default: false,
                 },
             ],
+            &[],
             &final_ok.to_string_lossy(),
         );
         assert!(args.starts_with(&[
@@ -1795,7 +2834,131 @@ mod tests {
         assert!(args.contains(&"language=eng".to_string()));
         assert!(args.contains(&"title=Spanish".to_string()));
 
+        // Subtitle muxing: MP4 -> mov_text, MKV -> srt, preserving -protocol_whitelist file
+        let s_file = allowed_dir.join("en.srt");
+        fs::write(&s_file, b"1\n00:00:00,000 --> 00:00:01,000\nhi\n").unwrap();
+        let sub_inputs = vec![ValidatedFfmpegSubtitle {
+            path: s_file.to_string_lossy().into_owned(),
+            language: "eng".to_string(),
+            label: "English".to_string(),
+        }];
+        let mp4_sub_args = build_ffmpeg_mux_args(
+            &v_file.to_string_lossy(),
+            &[ValidatedFfmpegAudio {
+                path: a_file.to_string_lossy().into_owned(),
+                language: "und".to_string(),
+                label: String::new(),
+                is_default: true,
+            }],
+            &sub_inputs,
+            &final_ok.to_string_lossy(),
+        );
+        assert!(mp4_sub_args
+            .windows(2)
+            .any(|w| w == ["-protocol_whitelist", "file"]));
+        assert!(mp4_sub_args.windows(2).any(|w| w == ["-map", "2:s:0"]));
+        assert!(mp4_sub_args.windows(2).any(|w| w == ["-c:s", "mov_text"]));
+        assert!(mp4_sub_args
+            .windows(2)
+            .any(|w| w == ["-metadata:s:s:0", "language=eng"]));
+        assert!(mp4_sub_args
+            .windows(2)
+            .any(|w| w == ["-metadata:s:s:0", "title=English"]));
+
+        let final_mkv = allowed_dir.join("final.mkv");
+        let mkv_sub_args = build_ffmpeg_mux_args(
+            &v_file.to_string_lossy(),
+            &[ValidatedFfmpegAudio {
+                path: a_file.to_string_lossy().into_owned(),
+                language: "und".to_string(),
+                label: String::new(),
+                is_default: true,
+            }],
+            &sub_inputs,
+            &final_mkv.to_string_lossy(),
+        );
+        assert!(mkv_sub_args
+            .windows(2)
+            .any(|w| w == ["-protocol_whitelist", "file"]));
+        assert!(mkv_sub_args.windows(2).any(|w| w == ["-c:s", "srt"]));
+
+        let final_webm = allowed_dir.join("final.webm");
+        let webm_sub_args = build_ffmpeg_mux_args(
+            &v_file.to_string_lossy(),
+            &[ValidatedFfmpegAudio {
+                path: a_file.to_string_lossy().into_owned(),
+                language: "und".to_string(),
+                label: String::new(),
+                is_default: true,
+            }],
+            &sub_inputs,
+            &final_webm.to_string_lossy(),
+        );
+        assert!(webm_sub_args
+            .windows(2)
+            .any(|w| w == ["-protocol_whitelist", "file"]));
+        assert!(webm_sub_args.windows(2).any(|w| w == ["-c:s", "webvtt"]));
+
         let _ = fs::remove_dir_all(temp_dir);
+    }
+
+    #[test]
+    fn test_ytdlp_subtitle_and_embed_flags_and_injection_rejection() {
+        assert_eq!(validate_subtitle_lang("en").unwrap(), "en");
+        assert_eq!(validate_subtitle_lang("en-US").unwrap(), "en-US");
+        assert_eq!(validate_subtitle_lang("zh_Hans").unwrap(), "zh_Hans");
+        assert!(validate_subtitle_lang("-exec").is_err());
+        assert!(validate_subtitle_lang("en,fr;rm").is_err());
+        assert!(validate_subtitle_lang("en fr").is_err());
+        assert!(validate_subtitle_lang("../en").is_err());
+        assert!(validate_subtitle_lang("").is_err());
+        assert!(validate_subtitle_lang(&"a".repeat(21)).is_err());
+
+        let langs = vec!["en".to_string(), "es-MX".to_string(), "en".to_string()];
+        let opts = YtdlpDownloadOptions {
+            subtitle_langs: Some(&langs),
+            include_auto_subs: true,
+            embed_subs: true,
+            embed_chapters: true,
+            embed_thumbnail: true,
+            ..Default::default()
+        };
+        let args = build_ytdlp_download_args_with_options(
+            "https://example.com/playlist.m3u8",
+            Path::new("/tmp/dl"),
+            "out.mp4",
+            Some("137"),
+            false,
+            &opts,
+        );
+        assert!(args.iter().any(|a| a == "--write-subs"));
+        assert!(args.iter().any(|a| a == "--write-auto-subs"));
+        assert!(args.windows(2).any(|w| w == ["--sub-langs", "en,es-MX"]));
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["--sub-format", "srt/vtt/best"]));
+        assert!(args.iter().any(|a| a == "--embed-subs"));
+        assert!(args.iter().any(|a| a == "--embed-chapters"));
+        assert!(args.iter().any(|a| a == "--embed-thumbnail"));
+        let dash_pos = args.iter().position(|a| a == "--").unwrap();
+        let sub_pos = args.iter().position(|a| a == "--sub-langs").unwrap();
+        assert!(sub_pos < dash_pos);
+
+        // Without subtitle_langs, no --write-subs / --embed-subs emitted
+        let no_sub_opts = YtdlpDownloadOptions {
+            embed_subs: true,
+            ..Default::default()
+        };
+        let no_sub_args = build_ytdlp_download_args_with_options(
+            "https://example.com/playlist.m3u8",
+            Path::new("/tmp/dl"),
+            "out.mp4",
+            None,
+            false,
+            &no_sub_opts,
+        );
+        assert!(!no_sub_args.iter().any(|a| a == "--write-subs"));
+        assert!(!no_sub_args.iter().any(|a| a == "--embed-subs"));
     }
 
     #[test]
@@ -1921,6 +3084,70 @@ mod tests {
         prune_orphaned_cookie_files_in_dir(&temp_dir);
         assert!(!orphan.exists());
         assert!(keep.exists());
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_prune_orphaned_proxy_config_files_removes_only_pdm_confs() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("pdm_test_proxy_prune_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp_dir);
+        fs::create_dir_all(&temp_dir).unwrap();
+
+        let orphan = temp_dir.join("pdm-ytdlp-proxy-deadbeef.conf");
+        let keep = temp_dir.join("unrelated-file.conf");
+        fs::write(&orphan, b"--proxy http://127.0.0.1:8080\n").unwrap();
+        fs::write(&keep, b"keep").unwrap();
+
+        #[cfg(unix)]
+        let symlink_path = {
+            let link = temp_dir.join("pdm-ytdlp-proxy-link.conf");
+            std::os::unix::fs::symlink(&keep, &link).unwrap();
+            link
+        };
+
+        prune_orphaned_proxy_config_files_in_dir(&temp_dir);
+        assert!(!orphan.exists());
+        assert!(keep.exists());
+        #[cfg(unix)]
+        assert!(fs::symlink_metadata(&symlink_path).is_ok());
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_should_use_bundled_ffmpeg_location_checks_sibling_ffprobe() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("pdm_test_ffmpeg_loc_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp_dir);
+        fs::create_dir_all(&temp_dir).unwrap();
+
+        let ffmpeg = temp_dir.join("pdm-ffmpeg");
+        assert!(!should_use_bundled_ffmpeg_location(&ffmpeg, false));
+
+        fs::write(&ffmpeg, b"#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&ffmpeg, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        // No sibling ffprobe: omit if system ffmpeg/ffprobe exists, use otherwise.
+        assert!(!should_use_bundled_ffmpeg_location(&ffmpeg, true));
+        assert!(should_use_bundled_ffmpeg_location(&ffmpeg, false));
+
+        let ffprobe = temp_dir.join("ffprobe");
+        fs::write(&ffprobe, b"#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&ffprobe, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        // With sibling ffprobe: use bundled ffmpeg even when system ffmpeg exists.
+        assert!(should_use_bundled_ffmpeg_location(&ffmpeg, true));
+        assert!(should_use_bundled_ffmpeg_location(&ffmpeg, false));
 
         let _ = fs::remove_dir_all(&temp_dir);
     }
@@ -2132,6 +3359,7 @@ mod tests {
         let cookie_path = Path::new("/tmp/pdm-ytdlp-cookies-test.txt");
         let opts = YtdlpExtractOptions {
             cookies_path: Some(cookie_path),
+            proxy_config_path: None,
             user_agent: Some("MyBrowser/1.0\r\nX-Injected: bad\0"),
             referrer: Some("https://x.com/user/status/1\r\nEvil: 1"),
         };
@@ -2164,6 +3392,7 @@ mod tests {
         // Leading-dash header values are omitted to prevent flag injection
         let bad_opts = YtdlpExtractOptions {
             cookies_path: None,
+            proxy_config_path: None,
             user_agent: Some("--exec=bad"),
             referrer: Some("-flag"),
         };
@@ -2202,5 +3431,297 @@ mod tests {
         }
         drop(guard);
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn test_validate_task_id_strict_pattern() {
+        assert_eq!(validate_task_id("task_1-ABC").unwrap(), "task_1-ABC");
+        assert_eq!(validate_task_id(&"a".repeat(64)).unwrap().len(), 64);
+        assert!(validate_task_id("").is_err());
+        assert!(validate_task_id("   ").is_err());
+        assert!(validate_task_id(&"a".repeat(65)).is_err());
+        assert!(validate_task_id("task:1").is_err());
+        assert!(validate_task_id("task/1").is_err());
+        assert!(validate_task_id("task 1").is_err());
+        assert!(validate_task_id("task\n1").is_err());
+    }
+
+    #[test]
+    fn test_sidecar_process_registry_lifecycle() {
+        let registry = SidecarProcessRegistry::default();
+        assert!(!registry.is_registered("missing"));
+        assert!(!registry.cancel("missing"));
+
+        let guard = RegistryCleanupGuard {
+            registry: &registry,
+            task_id: "never-inserted".to_string(),
+            token: 999,
+        };
+        drop(guard);
+        assert!(!registry.is_registered("never-inserted"));
+
+        // Stale cleanup guard for run #1 must NOT evict resumed run #2 sharing the same task_id.
+        let tok1 = registry.insert_token_only("shared-task");
+        let tok2 = registry.insert_token_only("shared-task");
+        assert_ne!(tok1, tok2);
+        {
+            let stale_guard = RegistryCleanupGuard {
+                registry: &registry,
+                task_id: "shared-task".to_string(),
+                token: tok1,
+            };
+            drop(stale_guard);
+        }
+        assert!(registry.is_registered("shared-task"));
+        assert!(registry.take_child_for_token("shared-task", tok1).is_none());
+
+        // Matching guard for run #2 removes the entry cleanly.
+        {
+            let current_guard = RegistryCleanupGuard {
+                registry: &registry,
+                task_id: "shared-task".to_string(),
+                token: tok2,
+            };
+            drop(current_guard);
+        }
+        assert!(!registry.is_registered("shared-task"));
+
+        // kill_all on empty registry is safe and idempotent.
+        registry.kill_all();
+    }
+
+    #[test]
+    fn test_should_fallback_to_system_ytdlp_blocks_cancel_and_stall() {
+        assert!(!should_fallback_to_system_ytdlp(&Err(
+            "Download cancelled".to_string()
+        )));
+        assert!(!should_fallback_to_system_ytdlp(&Err(
+            "pdm-yt-dlp stalled (no output for 120s)".to_string()
+        )));
+        assert!(!should_fallback_to_system_ytdlp(&Err(
+            "yt-dlp timed out after 60s".to_string()
+        )));
+        assert!(!should_fallback_to_system_ytdlp(&Err(
+            "stdout exceeded maximum allowed size".to_string()
+        )));
+        assert!(should_fallback_to_system_ytdlp(&Err(
+            "Failed to spawn pdm-yt-dlp: No such file or directory".to_string()
+        )));
+    }
+
+    #[test]
+    fn test_build_ytdlp_download_args_with_options() {
+        let cookie_path = Path::new("/tmp/pdm-ytdlp-cookies-dl.txt");
+        let ffmpeg_path = Path::new("/opt/pdm/pdm-ffmpeg");
+        let out_dir = Path::new("/tmp/downloads");
+        let opts = YtdlpDownloadOptions {
+            cookies_path: Some(cookie_path),
+            user_agent: Some("TestUA/1.0\r\nBad: 1"),
+            referrer: Some("https://example.com/watch"),
+            ffmpeg_location: Some(ffmpeg_path),
+            ..Default::default()
+        };
+        let args = build_ytdlp_download_args_with_options(
+            "https://cdn.example.com/live/master.m3u8",
+            out_dir,
+            "stream.mp4",
+            Some("best"),
+            false,
+            &opts,
+        );
+        let dash_dash = args.iter().position(|a| a == "--").unwrap();
+        assert!(args.contains(&"--newline".to_string()));
+        assert!(args.contains(&"--progress-template".to_string()));
+        assert!(args.contains(&YTDLP_PROGRESS_TEMPLATE.to_string()));
+        assert!(args.contains(&"--merge-output-format".to_string()));
+        assert!(args.contains(&"mp4".to_string()));
+        assert!(args.contains(&"--continue".to_string()));
+        let ffmpeg_pos = args.iter().position(|a| a == "--ffmpeg-location").unwrap();
+        assert_eq!(args[ffmpeg_pos + 1], path_for_cli(ffmpeg_path));
+        let cookies_pos = args.iter().position(|a| a == "--cookies").unwrap();
+        assert!(cookies_pos < dash_dash);
+        assert_eq!(args[cookies_pos + 1], path_for_cli(cookie_path));
+        let ua_pos = args.iter().position(|a| a == "--user-agent").unwrap();
+        assert_eq!(args[ua_pos + 1], "TestUA/1.0Bad: 1");
+        let ref_pos = args.iter().position(|a| a == "--referer").unwrap();
+        assert_eq!(args[ref_pos + 1], "https://example.com/watch");
+        assert!(!args
+            .iter()
+            .any(|a| a.to_ascii_lowercase().contains("cookie:")));
+    }
+
+    #[test]
+    fn test_build_ytdlp_playlist_args_with_options_and_cap_validation() {
+        let cookie_path = Path::new("/tmp/pdm-ytdlp-cookies-pl.txt");
+        let opts = YtdlpExtractOptions {
+            cookies_path: Some(cookie_path),
+            proxy_config_path: None,
+            user_agent: Some("PlaylistUA/1.0\r\nBad: 1"),
+            referrer: Some("https://www.youtube.com/playlist?list=PL123"),
+        };
+
+        // Default cap is 50
+        let default_args = build_ytdlp_playlist_args_with_options(
+            "https://www.youtube.com/playlist?list=PL123",
+            None,
+            false,
+            &YtdlpExtractOptions::default(),
+        )
+        .expect("default playlist args");
+        assert!(default_args
+            .windows(2)
+            .any(|w| w == ["--playlist-end", "50"]));
+        assert!(default_args.iter().any(|a| a == "--flat-playlist"));
+        assert!(default_args.iter().any(|a| a == "--dump-single-json"));
+        assert!(default_args.iter().any(|a| a == "--no-warnings"));
+        assert!(default_args.iter().any(|a| a == "--no-exec"));
+        assert!(!default_args.iter().any(|a| a == "--js-runtimes"));
+        assert!(!default_args.iter().any(|a| a == "--cookies"));
+        assert!(default_args.ends_with(&[
+            "--".to_string(),
+            "https://www.youtube.com/playlist?list=PL123".to_string()
+        ]));
+
+        // Explicit cap with options and cookie file hygiene
+        let args = build_ytdlp_playlist_args_with_options(
+            "https://www.youtube.com/playlist?list=PL123",
+            Some(200),
+            true,
+            &opts,
+        )
+        .expect("valid playlist args");
+        let dash_dash = args.iter().position(|a| a == "--").unwrap();
+        let cookies_pos = args.iter().position(|a| a == "--cookies").unwrap();
+        let ua_pos = args.iter().position(|a| a == "--user-agent").unwrap();
+        let ref_pos = args.iter().position(|a| a == "--referer").unwrap();
+        let end_pos = args.iter().position(|a| a == "--playlist-end").unwrap();
+        assert!(end_pos < dash_dash);
+        assert_eq!(args[end_pos + 1], "200");
+        assert!(cookies_pos < dash_dash);
+        assert_eq!(args[cookies_pos + 1], path_for_cli(cookie_path));
+        assert!(ua_pos < dash_dash);
+        assert_eq!(args[ua_pos + 1], "PlaylistUA/1.0Bad: 1");
+        assert!(ref_pos < dash_dash);
+        assert!(args.windows(2).any(|w| w == ["--js-runtimes", "node"]));
+        assert!(!args
+            .iter()
+            .any(|a| a.to_ascii_lowercase().contains("cookie:")));
+
+        // Boundary rejections
+        assert!(build_ytdlp_playlist_args_with_options(
+            "https://www.youtube.com/playlist?list=PL123",
+            Some(0),
+            false,
+            &YtdlpExtractOptions::default(),
+        )
+        .is_err());
+        assert!(build_ytdlp_playlist_args_with_options(
+            "https://www.youtube.com/playlist?list=PL123",
+            Some(201),
+            false,
+            &YtdlpExtractOptions::default(),
+        )
+        .is_err());
+        assert!(build_ytdlp_playlist_args_with_options(
+            "https://www.youtube.com/playlist?list=PL123",
+            Some(1),
+            false,
+            &YtdlpExtractOptions::default(),
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn test_resolve_ytdlp_binary_order_managed_bundled_system() {
+        let unique = format!(
+            "pdm-ytdlp-order-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let dir = std::env::temp_dir().join(unique);
+        fs::create_dir_all(&dir).unwrap();
+
+        let make_exec = |name: &str| {
+            let p = dir.join(name);
+            fs::write(&p, b"#!/bin/sh\necho 2025.01.01\n").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            p
+        };
+
+        let managed = make_exec("managed-yt-dlp");
+        let bundled = make_exec("bundled-yt-dlp");
+        let system = make_exec("system-yt-dlp");
+
+        // All three present -> managed wins
+        assert_eq!(
+            resolve_ytdlp_binary_order(Some(&managed), Some(&bundled), Some(&system)),
+            YtdlpBinarySource::Managed(managed.clone())
+        );
+
+        // Managed absent -> bundled wins
+        assert_eq!(
+            resolve_ytdlp_binary_order(None, Some(&bundled), Some(&system)),
+            YtdlpBinarySource::Bundled(bundled.clone())
+        );
+
+        // Only system present -> system wins
+        assert_eq!(
+            resolve_ytdlp_binary_order(None, None, Some(&system)),
+            YtdlpBinarySource::System(system.clone())
+        );
+
+        // None present -> missing
+        assert_eq!(
+            resolve_ytdlp_binary_order(None, None, None),
+            YtdlpBinarySource::Missing
+        );
+
+        // Symlinked managed override must be ignored
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            let link = dir.join("managed-link");
+            std::os::unix::fs::symlink(&system, &link).unwrap();
+            assert!(!is_valid_managed_binary(&link));
+            assert_eq!(
+                resolve_ytdlp_binary_order(Some(&link), Some(&bundled), Some(&system)),
+                YtdlpBinarySource::Bundled(bundled.clone())
+            );
+
+            // Group/world-writable managed override (0o777) must be rejected
+            let writable = dir.join("managed-writable");
+            fs::write(&writable, b"#!/bin/sh\necho 2025.01.01\n").unwrap();
+            fs::set_permissions(&writable, fs::Permissions::from_mode(0o777)).unwrap();
+            assert!(!is_valid_managed_binary(&writable));
+            assert_eq!(
+                resolve_ytdlp_binary_order(Some(&writable), Some(&bundled), Some(&system)),
+                YtdlpBinarySource::Bundled(bundled.clone())
+            );
+
+            // Managed binary inside a symlinked parent bin/ directory must be rejected
+            let real_bin = dir.join("real-bin");
+            fs::create_dir_all(&real_bin).unwrap();
+            let inside_real = real_bin.join("yt-dlp");
+            fs::write(&inside_real, b"#!/bin/sh\necho 2025.01.01\n").unwrap();
+            fs::set_permissions(&inside_real, fs::Permissions::from_mode(0o755)).unwrap();
+            let link_bin = dir.join("link-bin");
+            std::os::unix::fs::symlink(&real_bin, &link_bin).unwrap();
+            let via_symlink_dir = link_bin.join("yt-dlp");
+            assert!(!is_valid_managed_binary(&via_symlink_dir));
+            assert_eq!(
+                resolve_ytdlp_binary_order(Some(&via_symlink_dir), Some(&bundled), Some(&system)),
+                YtdlpBinarySource::Bundled(bundled.clone())
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

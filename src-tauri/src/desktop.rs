@@ -368,6 +368,137 @@ pub fn open_progress_window(app: tauri::AppHandle, gid: String) -> Result<(), St
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PostQueueAction {
+    Quit,
+    Sleep,
+    Shutdown,
+}
+
+pub(crate) fn build_post_queue_command(
+    action: PostQueueAction,
+) -> Option<(&'static str, &'static [&'static str])> {
+    match action {
+        PostQueueAction::Quit => None,
+        PostQueueAction::Sleep => {
+            #[cfg(target_os = "linux")]
+            {
+                Some(("systemctl", &["suspend"]))
+            }
+            #[cfg(target_os = "macos")]
+            {
+                Some(("pmset", &["sleepnow"]))
+            }
+            #[cfg(target_os = "windows")]
+            {
+                Some(("rundll32.exe", &["powrprof.dll,SetSuspendState", "0,1,0"]))
+            }
+            #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+            {
+                None
+            }
+        }
+        PostQueueAction::Shutdown => {
+            #[cfg(target_os = "linux")]
+            {
+                Some(("systemctl", &["poweroff"]))
+            }
+            #[cfg(target_os = "macos")]
+            {
+                Some((
+                    "osascript",
+                    &["-e", "tell app \"System Events\" to shut down"],
+                ))
+            }
+            #[cfg(target_os = "windows")]
+            {
+                Some(("shutdown", &["/s", "/t", "0"]))
+            }
+            #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+            {
+                None
+            }
+        }
+    }
+}
+
+fn sanitize_command_output(raw: &[u8], max_chars: usize) -> String {
+    let collapsed = String::from_utf8_lossy(raw)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if collapsed.chars().count() <= max_chars {
+        return collapsed;
+    }
+    let truncated: String = collapsed.chars().take(max_chars).collect();
+    format!("{}...", truncated)
+}
+
+#[tauri::command]
+pub async fn execute_post_queue_action(
+    app: tauri::AppHandle,
+    action: PostQueueAction,
+) -> Result<(), String> {
+    if action == PostQueueAction::Quit {
+        app.exit(0);
+        return Ok(());
+    }
+
+    let (program, args) = build_post_queue_command(action)
+        .ok_or_else(|| "Unsupported platform for this post-queue action".to_string())?;
+    let action_name = match action {
+        PostQueueAction::Quit => "quit",
+        PostQueueAction::Sleep => "sleep",
+        PostQueueAction::Shutdown => "shutdown",
+    };
+
+    tauri::async_runtime::spawn_blocking(move || {
+        let run_command = |bin: &str| {
+            let mut cmd = std::process::Command::new(bin);
+            cmd.args(args);
+            #[cfg(target_os = "windows")]
+            {
+                use std::os::windows::process::CommandExt;
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                cmd.creation_flags(CREATE_NO_WINDOW);
+            }
+            cmd.output()
+        };
+
+        let output = match run_command(program) {
+            Ok(out) => out,
+            Err(err) if cfg!(target_os = "linux") && err.kind() == std::io::ErrorKind::NotFound => {
+                run_command("/usr/bin/systemctl").map_err(|fallback_err| {
+                    format!("Failed to invoke systemctl: {}", fallback_err)
+                })?
+            }
+            Err(err) => return Err(format!("Failed to invoke {}: {}", program, err)),
+        };
+
+        if output.status.success() {
+            Ok(())
+        } else {
+            const MAX_ERR_CHARS: usize = 256;
+            let stderr = sanitize_command_output(&output.stderr, MAX_ERR_CHARS);
+            let stdout = sanitize_command_output(&output.stdout, MAX_ERR_CHARS);
+            let detail = if !stderr.is_empty() {
+                stderr
+            } else if !stdout.is_empty() {
+                stdout
+            } else {
+                format!("exit status {}", output.status)
+            };
+            Err(format!(
+                "Failed to run {} action ({}): {}",
+                action_name, program, detail
+            ))
+        }
+    })
+    .await
+    .map_err(|err| format!("Post-queue action task failed: {}", err))?
+}
+
 #[tauri::command]
 pub fn raise_window(app_handle: tauri::AppHandle) {
     activate_app_window(&app_handle);
@@ -1027,5 +1158,75 @@ mod tests {
         assert!(validate_progress_gid("abc-def").is_err());
         assert!(validate_progress_gid("xyz123").is_err());
         assert!(validate_progress_gid("abcd ").is_err());
+    }
+
+    #[test]
+    fn test_post_queue_action_deserialize() {
+        let quit: PostQueueAction = serde_json::from_str("\"quit\"").unwrap();
+        let sleep: PostQueueAction = serde_json::from_str("\"sleep\"").unwrap();
+        let shutdown: PostQueueAction = serde_json::from_str("\"shutdown\"").unwrap();
+        assert_eq!(quit, PostQueueAction::Quit);
+        assert_eq!(sleep, PostQueueAction::Sleep);
+        assert_eq!(shutdown, PostQueueAction::Shutdown);
+        assert!(serde_json::from_str::<PostQueueAction>("\"notify\"").is_err());
+        assert!(serde_json::from_str::<PostQueueAction>("\"SHUTDOWN\"").is_err());
+    }
+
+    #[test]
+    fn test_build_post_queue_command() {
+        assert_eq!(build_post_queue_command(PostQueueAction::Quit), None);
+
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!(
+                build_post_queue_command(PostQueueAction::Sleep),
+                Some(("systemctl", &["suspend"][..]))
+            );
+            assert_eq!(
+                build_post_queue_command(PostQueueAction::Shutdown),
+                Some(("systemctl", &["poweroff"][..]))
+            );
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            assert_eq!(
+                build_post_queue_command(PostQueueAction::Sleep),
+                Some(("pmset", &["sleepnow"][..]))
+            );
+            assert_eq!(
+                build_post_queue_command(PostQueueAction::Shutdown),
+                Some((
+                    "osascript",
+                    &["-e", "tell app \"System Events\" to shut down"][..]
+                ))
+            );
+        }
+
+        #[cfg(target_os = "windows")]
+        {
+            assert_eq!(
+                build_post_queue_command(PostQueueAction::Sleep),
+                Some((
+                    "rundll32.exe",
+                    &["powrprof.dll,SetSuspendState", "0,1,0"][..]
+                ))
+            );
+            assert_eq!(
+                build_post_queue_command(PostQueueAction::Shutdown),
+                Some(("shutdown", &["/s", "/t", "0"][..]))
+            );
+        }
+    }
+
+    #[test]
+    fn test_sanitize_command_output_collapses_and_bounds() {
+        let short = sanitize_command_output(b"  permission\n\tdenied\nby polkit  ", 256);
+        assert_eq!(short, "permission denied by polkit");
+
+        let long_input = "a".repeat(300);
+        let bounded = sanitize_command_output(long_input.as_bytes(), 256);
+        assert_eq!(bounded.len(), 259);
+        assert!(bounded.ends_with("..."));
     }
 }

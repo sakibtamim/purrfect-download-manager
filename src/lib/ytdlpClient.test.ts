@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { ytdlpClient, downloadMediaStream, isDirectHttp, groupAudioTracksByLanguage, RawFormat } from './ytdlpClient';
+import { ytdlpClient, extractPlaylistInfo, downloadMediaStream, cancelSidecarTask, isDirectHttp, getStreamProtocol, parseYtdlpProgressLine, groupAudioTracksByLanguage, RawFormat } from './ytdlpClient';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 
@@ -303,6 +303,75 @@ describe('ytdlpClient.extractVideoInfo', () => {
         },
       },
     ]);
+  });
+});
+
+describe('getStreamProtocol and parseYtdlpProgressLine', () => {
+  it('classifies http, hls, and dash protocols accurately', () => {
+    expect(getStreamProtocol({ url: 'https://cdn.example.com/video.mp4', protocol: 'https' })).toBe('http');
+    expect(getStreamProtocol({ url: 'https://cdn.example.com/master.m3u8', protocol: 'm3u8_native' })).toBe('hls');
+    expect(getStreamProtocol({ url: 'https://cdn.example.com/manifest.mpd', protocol: 'http_dash_segments' })).toBe('dash');
+    expect(getStreamProtocol({ url: 'https://cdn.example.com/manifest.mpd?alt=x.m3u8', protocol: 'https' })).toBe('dash');
+    expect(getStreamProtocol({ url: 'javascript:alert(1)', protocol: 'https' })).toBeNull();
+  });
+
+  it('parses structured PDM_PROGRESS lines', () => {
+    expect(parseYtdlpProgressLine('PDM_PROGRESS:1024|4096|4200|512.4| 25.0%')).toEqual({
+      downloadedBytes: 1024,
+      totalBytes: 4096,
+      speedBytesPerSec: 512,
+      percent: 25,
+    });
+    expect(parseYtdlpProgressLine('PDM_PROGRESS:500|NA|2000|NA|NA')).toEqual({
+      downloadedBytes: 500,
+      totalBytes: 2000,
+    });
+    expect(parseYtdlpProgressLine('[download] Destination: out.mp4')).toBeNull();
+  });
+
+  it('falls back to HLS/DASH formats when no direct HTTP formats exist', async () => {
+    vi.mocked(invoke).mockResolvedValueOnce(
+      JSON.stringify({
+        title: 'Live Replay',
+        duration: 120,
+        formats: [
+          {
+            format_id: 'hls-1080',
+            url: 'https://cdn.example.com/live/1080.m3u8',
+            protocol: 'm3u8_native',
+            vcodec: 'avc1',
+            acodec: 'mp4a',
+            width: 1920,
+            height: 1080,
+            tbr: 2500,
+          },
+          {
+            format_id: 'dash-720',
+            url: 'https://cdn.example.com/live/720.mpd',
+            protocol: 'http_dash_segments',
+            vcodec: 'avc1',
+            acodec: 'mp4a',
+            width: 1280,
+            height: 720,
+            tbr: 1500,
+          },
+        ],
+      })
+    );
+
+    const info = await ytdlpClient.extractVideoInfo('https://example.com/live/replay');
+    expect(info.formats).toHaveLength(2);
+    expect(info.formats[0].format_id).toBe('hls-1080');
+    expect(info.formats[0].streamProtocol).toBe('hls');
+    expect(info.formats[1].format_id).toBe('dash-720');
+    expect(info.formats[1].streamProtocol).toBe('dash');
+    expect(info.url).toBe('https://cdn.example.com/live/1080.m3u8');
+  });
+
+  it('calls cancel_sidecar_task with taskId', async () => {
+    vi.mocked(invoke).mockResolvedValueOnce(true);
+    await expect(cancelSidecarTask('task-123')).resolves.toBe(true);
+    expect(invoke).toHaveBeenCalledWith('cancel_sidecar_task', { taskId: 'task-123' });
   });
 });
 
@@ -662,5 +731,117 @@ describe('multi-language audio track discovery & grouping', () => {
       label: 'Hindi',
       isDefault: true,
     });
+  });
+});
+
+describe('extractPlaylistInfo', () => {
+  beforeEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('parses playlist entries, filters unsafe/private URLs, and resolves YouTube IDs', async () => {
+    vi.mocked(invoke).mockResolvedValue(
+      JSON.stringify({
+        title: 'My Mix',
+        entries: [
+          {
+            id: 'dQw4w9WgXcQ',
+            title: 'Track One',
+            url: 'dQw4w9WgXcQ',
+            duration: 212,
+            thumbnail: 'https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg',
+          },
+          {
+            id: 'direct-1',
+            title: 'Direct Entry',
+            url: 'https://www.youtube.com/watch?v=abc12345678',
+          },
+          {
+            id: 'unsafe-js',
+            title: 'Bad JS',
+            url: 'javascript:alert(1)',
+          },
+          {
+            id: 'private-ip',
+            title: 'Internal',
+            url: 'http://127.0.0.1:8080/secret',
+          },
+        ],
+      })
+    );
+
+    const res = await extractPlaylistInfo('https://www.youtube.com/playlist?list=PL123', {
+      maxItems: 4,
+    });
+
+    expect(invoke).toHaveBeenCalledWith('ytdlp_extract_playlist', {
+      url: 'https://www.youtube.com/playlist?list=PL123',
+      maxItems: 4,
+    });
+    expect(res.title).toBe('My Mix');
+    expect(res.truncated).toBe(true);
+    expect(res.entries).toEqual([
+      {
+        id: 'dQw4w9WgXcQ',
+        title: 'Track One',
+        url: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+        duration: 212,
+        thumbnail: 'https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg',
+      },
+      {
+        id: 'direct-1',
+        title: 'Direct Entry',
+        url: 'https://www.youtube.com/watch?v=abc12345678',
+      },
+    ]);
+  });
+
+  it('deduplicates repeated entry IDs uniquely', async () => {
+    vi.mocked(invoke).mockResolvedValue(
+      JSON.stringify({
+        title: 'Dupes',
+        entries: [
+          { id: 'dup-id', title: 'First', url: 'https://example.com/1' },
+          { id: 'dup-id', title: 'Second', url: 'https://example.com/2' },
+        ],
+      })
+    );
+
+    const res = await extractPlaylistInfo('https://example.com/playlist');
+    expect(res.entries.map((e) => e.id)).toEqual(['dup-id', 'dup-id-1']);
+  });
+
+  it('never rewrites 11-char IDs to youtube.com for non-YouTube playlists', async () => {
+    vi.mocked(invoke).mockResolvedValue(
+      JSON.stringify({
+        title: 'SoundCloud Set',
+        entries: [
+          { id: 'abcdefghijk', title: 'Bare ID', url: 'abcdefghijk' },
+          { id: 'ok-1', title: 'Valid URL', url: 'https://soundcloud.com/a/b' },
+        ],
+      })
+    );
+
+    const res = await extractPlaylistInfo('https://soundcloud.com/artist/sets/mix');
+    expect(res.entries).toEqual([
+      { id: 'ok-1', title: 'Valid URL', url: 'https://soundcloud.com/a/b' },
+    ]);
+  });
+
+  it('rejects non-public playlist URLs and out-of-range or non-integer maxItems', async () => {
+    await expect(extractPlaylistInfo('http://127.0.0.1/playlist')).rejects.toThrow(/HTTP\/HTTPS/i);
+    await expect(
+      extractPlaylistInfo('https://www.youtube.com/playlist?list=PL123', { maxItems: 0 })
+    ).rejects.toThrow(/maxItems/i);
+    await expect(
+      extractPlaylistInfo('https://www.youtube.com/playlist?list=PL123', { maxItems: 201 })
+    ).rejects.toThrow(/maxItems/i);
+    await expect(
+      extractPlaylistInfo('https://www.youtube.com/playlist?list=PL123', { maxItems: 1.5 })
+    ).rejects.toThrow(/maxItems/i);
+    await expect(
+      extractPlaylistInfo('https://www.youtube.com/playlist?list=PL123', { maxItems: Number.NaN })
+    ).rejects.toThrow(/maxItems/i);
+    expect(invoke).not.toHaveBeenCalled();
   });
 });

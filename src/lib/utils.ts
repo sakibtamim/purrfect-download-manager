@@ -235,6 +235,26 @@ export function isSafeHttpUrl(rawUrl: string): boolean {
   }
 }
 
+/**
+ * Checks whether rawUrl is an http: or https: loopback range-proxy URL targeting `/stream/...`.
+ */
+export function isLoopbackRangeProxyUrl(rawUrl: string): boolean {
+  if (typeof rawUrl !== 'string') return false;
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return false;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+    const host = parsed.hostname.toLowerCase();
+    return (
+      (host === '127.0.0.1' || host === '::1' || host === '[::1]') &&
+      parsed.pathname.startsWith('/stream/')
+    );
+  } catch {
+    return false;
+  }
+}
+
 function parseIpv4Octets(ip: string): [number, number, number, number] | null {
   const parts = ip.split('.');
   if (parts.length !== 4) return null;
@@ -400,12 +420,55 @@ export function isMediaPageUrl(rawUrl: string): boolean {
   }
 }
 
+/**
+ * Returns true when rawUrl is an HTTP(S) URL that looks like a playlist, channel,
+ * set, or album page suitable for opt-in flat playlist extraction.
+ */
+export function isPlaylistLikeUrl(rawUrl: string): boolean {
+  if (!isSafeHttpUrl(rawUrl)) return false;
+  try {
+    const parsed = new URL(rawUrl.trim());
+    if (parsed.searchParams.get('list')?.trim()) {
+      return true;
+    }
+    const path = parsed.pathname.toLowerCase();
+    if (path === '/playlist' || path.startsWith('/playlist/')) {
+      return true;
+    }
+    if (path.includes('/channel/') || path.includes('/sets/') || path.includes('/album/')) {
+      return true;
+    }
+    if (path.startsWith('/@') || path.includes('/@')) {
+      return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+const MANIFEST_EXT_RE = /\.(?:m3u8|mpd)$/i;
+
+/**
+ * Returns true when rawUrl is an HTTP(S) URL whose pathname ends with an HLS (.m3u8)
+ * or DASH (.mpd) streaming manifest extension (case-insensitive, query/hash safe).
+ */
+export function isManifestUrl(rawUrl: string): boolean {
+  if (!isSafeHttpUrl(rawUrl)) return false;
+  try {
+    const parsed = new URL(rawUrl.trim());
+    return MANIFEST_EXT_RE.test(parsed.pathname);
+  } catch {
+    return false;
+  }
+}
+
 const DIRECT_MEDIA_EXT_RE =
-  /\.(?:mp4|mkv|webm|mov|avi|flv|wmv|m4v|mp3|m4a|aac|ogg|opus|flac|wav|m3u8|mpd|ts|m4s)$/i;
+  /\.(?:mp4|mkv|webm|mov|avi|flv|wmv|m4v|mp3|m4a|aac|ogg|opus|flac|wav|ts|m4s)$/i;
 
 /**
  * Returns true when rawUrl is an HTTP(S) URL whose pathname ends with a direct
- * downloadable video, audio, or streaming manifest extension.
+ * downloadable video or audio extension (excluding HLS/DASH manifests).
  */
 export function isDirectMediaUrl(rawUrl: string): boolean {
   if (!isSafeHttpUrl(rawUrl)) return false;

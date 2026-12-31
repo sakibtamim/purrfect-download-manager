@@ -121,6 +121,7 @@ fn validate_and_delete_path(
     app_data_dir: Option<&std::path::Path>,
     configured_dir: Option<&std::path::Path>,
     custom_target_dir: Option<&std::path::Path>,
+    allowed_roots: &[std::path::PathBuf],
     home_dir: Option<&std::path::Path>,
 ) -> Result<(), String> {
     let is_in_download = download_dir.map(|d| target.starts_with(d)).unwrap_or(false);
@@ -144,7 +145,8 @@ fn validate_and_delete_path(
         let is_root_dir = download_dir.map(|d| target == d).unwrap_or(false)
             || app_data_dir.map(|d| target == d).unwrap_or(false)
             || configured_dir.map(|d| target == d).unwrap_or(false)
-            || custom_target_dir.map(|d| target == d).unwrap_or(false);
+            || custom_target_dir.map(|d| target == d).unwrap_or(false)
+            || allowed_roots.iter().any(|r| r.starts_with(target));
 
         if is_root_dir {
             return Err("Cannot remove root download directory".to_string());
@@ -245,10 +247,15 @@ pub(crate) fn is_forbidden_download_root(
     is_forbidden_root_or_system_dir(dir, home_dir) || is_sensitive_home_dotdir(dir, home_dir)
 }
 
+fn is_in_app_data_dirs(dir: &std::path::Path, app_dirs: &[std::path::PathBuf]) -> bool {
+    app_dirs.iter().any(|d| is_path_inside_dir(dir, d))
+}
+
 fn push_unique_allowed_root(
     roots: &mut Vec<std::path::PathBuf>,
     candidate: &std::path::Path,
     home_dir: Option<&std::path::Path>,
+    app_dirs: &[std::path::PathBuf],
 ) {
     if candidate.as_os_str().is_empty() {
         return;
@@ -256,6 +263,7 @@ fn push_unique_allowed_root(
     if let Ok(canon) = candidate.canonicalize() {
         if canon.is_dir()
             && !is_forbidden_download_root(&canon, home_dir)
+            && !is_in_app_data_dirs(&canon, app_dirs)
             && !roots.contains(&canon)
         {
             roots.push(canon);
@@ -293,30 +301,108 @@ fn extract_meta_dir_candidate(val: &Value) -> Option<&std::path::Path> {
 fn collect_persisted_meta_dirs(
     entries: &[(String, Value)],
     home_dir: Option<&std::path::Path>,
+    app_dirs: &[std::path::PathBuf],
 ) -> Vec<std::path::PathBuf> {
     let mut dirs = Vec::new();
     for (_key, val) in entries {
         if let Some(candidate) = extract_meta_dir_candidate(val) {
-            push_unique_allowed_root(&mut dirs, candidate, home_dir);
+            push_unique_allowed_root(&mut dirs, candidate, home_dir, app_dirs);
         }
     }
     dirs
 }
 
+fn collect_configured_routing_dirs(
+    category_folders: Option<&Value>,
+    folder_rules: Option<&Value>,
+    roots: &mut Vec<std::path::PathBuf>,
+    home_dir: Option<&std::path::Path>,
+    app_dirs: &[std::path::PathBuf],
+) {
+    if let Some(Value::Object(map)) = category_folders {
+        for val in map.values() {
+            if let Some(dir_str) = val.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                push_unique_allowed_root(roots, std::path::Path::new(dir_str), home_dir, app_dirs);
+            }
+        }
+    }
+    if let Some(Value::Array(rules)) = folder_rules {
+        for rule in rules {
+            if let Some(dir_str) = rule
+                .get("targetDir")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                push_unique_allowed_root(roots, std::path::Path::new(dir_str), home_dir, app_dirs);
+            }
+        }
+    }
+}
+
+fn validate_download_folder_with_home(
+    raw_path: &str,
+    home_dir: Option<&std::path::Path>,
+    app_dirs: &[std::path::PathBuf],
+) -> Result<String, String> {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() {
+        return Err("Folder path cannot be empty.".to_string());
+    }
+    let canon = std::path::Path::new(trimmed)
+        .canonicalize()
+        .map_err(|e| format!("Folder does not exist or cannot be accessed: {}", e))?;
+    if !canon.is_dir() {
+        return Err("Selected path is not a directory.".to_string());
+    }
+    if is_forbidden_download_root(&canon, home_dir) || is_in_app_data_dirs(&canon, app_dirs) {
+        return Err("Selected folder is a protected system or application directory.".to_string());
+    }
+    Ok(canon.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+pub async fn validate_download_folder(
+    app: tauri::AppHandle,
+    path: String,
+) -> Result<String, String> {
+    let home_dir = app
+        .path()
+        .home_dir()
+        .ok()
+        .and_then(|h| h.canonicalize().ok());
+    let app_dirs = collect_app_data_dirs(&app);
+    tauri::async_runtime::spawn_blocking(move || {
+        validate_download_folder_with_home(&path, home_dir.as_deref(), &app_dirs)
+    })
+    .await
+    .map_err(|e| format!("Folder validation task failed: {}", e))?
+}
+
 fn resolve_allowed_download_roots_from_parts(
     download_dir: Option<&std::path::Path>,
     configured_dir: Option<&std::path::Path>,
+    category_folders: Option<&Value>,
+    folder_rules: Option<&Value>,
     meta_entries: &[(String, Value)],
     home_dir: Option<&std::path::Path>,
+    app_dirs: &[std::path::PathBuf],
 ) -> Vec<std::path::PathBuf> {
     let mut roots = Vec::new();
     if let Some(dd) = download_dir {
-        push_unique_allowed_root(&mut roots, dd, home_dir);
+        push_unique_allowed_root(&mut roots, dd, home_dir, app_dirs);
     }
     if let Some(cd) = configured_dir {
-        push_unique_allowed_root(&mut roots, cd, home_dir);
+        push_unique_allowed_root(&mut roots, cd, home_dir, app_dirs);
     }
-    for dir in collect_persisted_meta_dirs(meta_entries, home_dir) {
+    collect_configured_routing_dirs(
+        category_folders,
+        folder_rules,
+        &mut roots,
+        home_dir,
+        app_dirs,
+    );
+    for dir in collect_persisted_meta_dirs(meta_entries, home_dir, app_dirs) {
         if !roots.contains(&dir) {
             roots.push(dir);
         }
@@ -330,16 +416,22 @@ pub(crate) fn resolve_allowed_download_roots(app: &tauri::AppHandle) -> Vec<std:
         .home_dir()
         .ok()
         .and_then(|h| h.canonicalize().ok());
+    let app_dirs = collect_app_data_dirs(app);
     let download_dir = app.path().download_dir().ok();
-    let configured_dir = app
+    let (configured_dir, category_folders, folder_rules) = app
         .store("settings.json")
         .ok()
-        .and_then(|store| store.get("defaultDownloadDir"))
-        .and_then(|v| {
-            v.as_str()
-                .filter(|s| !s.trim().is_empty())
-                .map(std::path::PathBuf::from)
-        });
+        .map(|store| {
+            let cd = store.get("defaultDownloadDir").and_then(|v| {
+                v.as_str()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(std::path::PathBuf::from)
+            });
+            let cf = store.get("categoryFolders");
+            let fr = store.get("folderRules");
+            (cd, cf, fr)
+        })
+        .unwrap_or((None, None, None));
     let meta_entries = app
         .store("download-meta.json")
         .ok()
@@ -349,8 +441,11 @@ pub(crate) fn resolve_allowed_download_roots(app: &tauri::AppHandle) -> Vec<std:
     resolve_allowed_download_roots_from_parts(
         download_dir.as_deref(),
         configured_dir.as_deref(),
+        category_folders.as_ref(),
+        folder_rules.as_ref(),
         &meta_entries,
         home_dir.as_deref(),
+        &app_dirs,
     )
 }
 
@@ -588,7 +683,8 @@ pub fn delete_downloaded_file(
 
     let matched_allowed_root = allowed_roots
         .iter()
-        .find(|r| target.starts_with(r))
+        .find(|r| target == r.as_path())
+        .or_else(|| allowed_roots.iter().find(|r| target.starts_with(r)))
         .map(|r| r.as_path());
     let effective_custom_dir = safe_custom_dir.as_deref().or(matched_allowed_root);
 
@@ -598,8 +694,142 @@ pub fn delete_downloaded_file(
         app_data_dir.as_deref(),
         safe_configured_dir.as_deref(), // agyis: no-mutant
         effective_custom_dir,           // agyis: no-mutant
+        &allowed_roots,
         home_dir.as_deref(),
     )
+}
+
+fn is_matching_sidecar_fragment(entry_name: &str, file_name: &str, stem: &str) -> bool {
+    if entry_name == file_name {
+        return true;
+    }
+    if entry_name == format!("{}.part", file_name) || entry_name == format!("{}.ytdl", file_name) {
+        return true;
+    }
+    if entry_name.starts_with(&format!("{}.part-Frag", file_name)) {
+        return true;
+    }
+    if !stem.is_empty() {
+        if entry_name.starts_with(&format!("{}.part-Frag", stem)) {
+            return true;
+        }
+        let prefix = format!("{}.f", stem);
+        if let Some(rest) = entry_name.strip_prefix(&prefix) {
+            let digits_len = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+            if digits_len > 0 && rest.as_bytes().get(digits_len) == Some(&b'.') {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub(crate) fn delete_sidecar_fragments_in_roots(
+    raw_path: &str,
+    allowed_roots: &[std::path::PathBuf],
+    home_dir: Option<&std::path::Path>,
+) -> Result<usize, String> {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control()) {
+        return Err("Invalid target path".to_string());
+    }
+    let p = std::path::Path::new(trimmed);
+    if !p.is_absolute() {
+        return Err("Permission denied: Target path must be absolute".to_string());
+    }
+    if p.components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err("Permission denied: Target path must not contain '..'".to_string());
+    }
+
+    let parent = p
+        .parent()
+        .ok_or_else(|| "Target path must have a parent directory".to_string())?;
+    let file_name = p
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| "Target path is missing filename".to_string())?;
+    if file_name.is_empty()
+        || file_name == "."
+        || file_name == ".."
+        || file_name.contains('/')
+        || file_name.contains('\\')
+    {
+        return Err("Invalid target filename".to_string());
+    }
+
+    let canon_parent = match std::fs::canonicalize(parent) {
+        Ok(cp) => cp,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(format!("Failed to resolve parent directory: {}", e)),
+    };
+    if !canon_parent.is_dir()
+        || is_forbidden_download_root(&canon_parent, home_dir)
+        || !allowed_roots
+            .iter()
+            .any(|root| canon_parent == *root || canon_parent.starts_with(root))
+    {
+        return Err(
+            "Permission denied: Target directory is outside allowed download directories"
+                .to_string(),
+        );
+    }
+
+    let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or(file_name);
+
+    let entries = std::fs::read_dir(&canon_parent)
+        .map_err(|e| format!("Failed to read target directory: {}", e))?;
+
+    let mut deleted = 0usize;
+    for entry in entries.flatten() {
+        let entry_path = entry.path();
+        let Some(entry_name) = entry_path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !is_matching_sidecar_fragment(entry_name, file_name, stem) {
+            continue;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(&entry_path) else {
+            continue;
+        };
+        // Reject symlinks and non-regular files to stay strictly inside the canonical parent dir.
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            continue;
+        }
+        if safe_remove_file(&entry_path).is_ok() {
+            deleted += 1;
+        }
+    }
+
+    Ok(deleted)
+}
+
+#[tauri::command]
+pub fn delete_sidecar_fragments(
+    app: tauri::AppHandle,
+    path: String,
+    custom_dir: Option<String>,
+) -> Result<usize, String> {
+    if path.trim().is_empty() {
+        return Ok(0);
+    }
+    let home_dir = app
+        .path()
+        .home_dir()
+        .ok()
+        .and_then(|h| h.canonicalize().ok());
+    let mut allowed_roots = resolve_allowed_download_roots(&app);
+    if let Some(safe_custom) = validate_custom_dir_against_allowed_roots(
+        custom_dir.as_deref(),
+        &allowed_roots,
+        home_dir.as_deref(),
+    ) {
+        if !allowed_roots.contains(&safe_custom) {
+            allowed_roots.push(safe_custom);
+        }
+    }
+    delete_sidecar_fragments_in_roots(&path, &allowed_roots, home_dir.as_deref())
 }
 
 /// Builds an `xdg-open` command without `--`, which `xdg-open` rejects as an unexpected option.
@@ -732,6 +962,370 @@ pub fn check_downloaded_file_exists(app: tauri::AppHandle, path: String) -> bool
     check_file_exists_in_allowed_roots(&path, &allowed_roots)
 }
 
+pub const MAX_QUEUE_FILE_BYTES: usize = 2 * 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct QueueFileContent {
+    pub name: String,
+    pub content: String,
+}
+
+fn normalize_queue_format(format: &str) -> Result<&'static str, String> {
+    match format.trim().to_ascii_lowercase().as_str() {
+        "txt" => Ok("txt"),
+        "json" => Ok("json"),
+        _ => Err("Unsupported queue format. Expected 'txt' or 'json'.".to_string()),
+    }
+}
+
+fn validate_queue_file_extension(
+    path: &std::path::Path,
+    expected_ext: Option<&str>,
+) -> Result<String, String> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .ok_or_else(|| "Queue file must have a .txt or .json extension.".to_string())?;
+    if ext != "txt" && ext != "json" {
+        return Err("Queue file must have a .txt or .json extension.".to_string());
+    }
+    if let Some(expected) = expected_ext {
+        if ext != expected {
+            return Err(format!("Queue file extension must be .{}.", expected));
+        }
+    }
+    Ok(ext)
+}
+
+fn is_path_inside_dir(path: &std::path::Path, dir: &std::path::Path) -> bool {
+    let canon_dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+    path == canon_dir || path.starts_with(&canon_dir)
+}
+
+fn collect_app_data_dirs(app: &tauri::AppHandle) -> Vec<std::path::PathBuf> {
+    let mut dirs = Vec::new();
+    for candidate in [
+        app.path().app_local_data_dir().ok(),
+        app.path().app_config_dir().ok(),
+        app.path().app_data_dir().ok(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if !dirs.contains(&candidate) {
+            dirs.push(candidate);
+        }
+    }
+    dirs
+}
+
+fn is_direct_home_dir(dir: &std::path::Path, home_dir: Option<&std::path::Path>) -> bool {
+    if let Some(h) = home_dir {
+        if dir == h {
+            return true;
+        }
+    }
+    if let Some(home_env) = std::env::var("HOME")
+        .or_else(|_| std::env::var("USERPROFILE"))
+        .ok()
+        .and_then(|h| std::path::PathBuf::from(h).canonicalize().ok())
+    {
+        if dir == home_env {
+            return true;
+        }
+    }
+    false
+}
+
+fn validate_queue_file_path(
+    path: &std::path::Path,
+    expected_ext: Option<&str>,
+    app_dirs: &[std::path::PathBuf],
+    home_dir: Option<&std::path::Path>,
+) -> Result<std::path::PathBuf, String> {
+    let raw = path.as_os_str().to_string_lossy();
+    if raw.trim().is_empty() || raw.chars().any(|c| c.is_control()) {
+        return Err("Invalid queue file path.".to_string());
+    }
+    if !path.is_absolute() {
+        return Err("Queue file path must be absolute.".to_string());
+    }
+    let file_name = path
+        .file_name()
+        .ok_or_else(|| "Queue file path must point to a file.".to_string())?;
+    validate_queue_file_extension(path, expected_ext)?;
+
+    // Reject symlinks directly without following them.
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err("Refusing to access symbolic link for queue file.".to_string());
+        }
+        if !meta.file_type().is_file() {
+            return Err("Queue file path must refer to a regular file.".to_string());
+        }
+    }
+
+    let parent = path
+        .parent()
+        .ok_or_else(|| "Queue file path has no parent directory.".to_string())?;
+    let canon_parent = parent
+        .canonicalize()
+        .map_err(|e| format!("Failed to resolve queue file directory: {}", e))?;
+
+    let is_home_root = is_direct_home_dir(&canon_parent, home_dir);
+    if !is_home_root && is_forbidden_download_root(&canon_parent, home_dir) {
+        return Err(
+            "Refusing to access queue file inside a restricted system directory.".to_string(),
+        );
+    }
+    for app_dir in app_dirs {
+        if is_path_inside_dir(&canon_parent, app_dir) || is_path_inside_dir(path, app_dir) {
+            return Err(
+                "Refusing to access queue file inside application data directory.".to_string(),
+            );
+        }
+    }
+
+    let safe_path = canon_parent.join(file_name);
+    if let Ok(meta) = std::fs::symlink_metadata(&safe_path) {
+        if meta.file_type().is_symlink() {
+            return Err("Refusing to access symbolic link for queue file.".to_string());
+        }
+        if !meta.file_type().is_file() {
+            return Err("Queue file path must refer to a regular file.".to_string());
+        }
+    }
+    if safe_path.exists() {
+        let canon_file = safe_path
+            .canonicalize()
+            .map_err(|e| format!("Failed to resolve queue file path: {}", e))?;
+        if is_forbidden_download_root(&canon_file, home_dir) {
+            return Err("Refusing to access queue file at a restricted path.".to_string());
+        }
+        for app_dir in app_dirs {
+            if is_path_inside_dir(&canon_file, app_dir) {
+                return Err(
+                    "Refusing to access queue file inside application data directory.".to_string(),
+                );
+            }
+        }
+    }
+
+    Ok(safe_path)
+}
+
+fn read_bounded_queue_file(
+    path: &std::path::Path,
+    app_dirs: &[std::path::PathBuf],
+    home_dir: Option<&std::path::Path>,
+) -> Result<QueueFileContent, String> {
+    use std::io::Read;
+
+    let safe_path = validate_queue_file_path(path, None, app_dirs, home_dir)?;
+
+    let mut open_opts = std::fs::OpenOptions::new();
+    open_opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open_opts.custom_flags(libc::O_NOFOLLOW);
+    }
+
+    let file = open_opts
+        .open(&safe_path)
+        .map_err(|e| format!("Failed to open queue file: {}", e))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("Failed to inspect queue file: {}", e))?;
+    if !meta.file_type().is_file() {
+        return Err("Selected queue path is not a regular file.".to_string());
+    }
+    if meta.len() > MAX_QUEUE_FILE_BYTES as u64 {
+        return Err("Queue file exceeds maximum allowed size of 2 MB.".to_string());
+    }
+
+    let mut buf = Vec::new();
+    file.take((MAX_QUEUE_FILE_BYTES + 1) as u64)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("Failed to read queue file: {}", e))?;
+    if buf.len() > MAX_QUEUE_FILE_BYTES {
+        return Err("Queue file exceeds maximum allowed size of 2 MB.".to_string());
+    }
+
+    let content =
+        String::from_utf8(buf).map_err(|_| "Queue file must be valid UTF-8 text.".to_string())?;
+    let name = safe_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("queue")
+        .to_string();
+
+    Ok(QueueFileContent { name, content })
+}
+
+fn write_bounded_queue_file(
+    path: &std::path::Path,
+    content: &str,
+    format: &str,
+    app_dirs: &[std::path::PathBuf],
+    home_dir: Option<&std::path::Path>,
+) -> Result<(), String> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    let fmt = normalize_queue_format(format)?;
+    if content.len() > MAX_QUEUE_FILE_BYTES {
+        return Err("Queue export exceeds maximum allowed size of 2 MB.".to_string());
+    }
+
+    let safe_path = validate_queue_file_path(path, Some(fmt), app_dirs, home_dir)?;
+
+    let parent = safe_path
+        .parent()
+        .ok_or_else(|| "Queue export path has no parent directory.".to_string())?;
+    let tmp_name = format!(
+        ".pdm-queue-{}-{}.tmp",
+        std::process::id(),
+        TMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+    );
+    let tmp_path = parent.join(tmp_name);
+
+    let mut open_opts = std::fs::OpenOptions::new();
+    open_opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open_opts.mode(0o600);
+    }
+
+    let write_res = (|| -> Result<(), String> {
+        let mut file = open_opts
+            .open(&tmp_path)
+            .map_err(|e| format!("Failed to create temporary export file: {}", e))?;
+        file.write_all(content.as_bytes())
+            .map_err(|e| format!("Failed to write queue export file: {}", e))?;
+        file.flush()
+            .map_err(|e| format!("Failed to flush queue export file: {}", e))?;
+        file.sync_all()
+            .map_err(|e| format!("Failed to sync queue export file: {}", e))?;
+        drop(file);
+
+        // Re-check destination is not a symlink immediately before rename.
+        if let Ok(meta) = std::fs::symlink_metadata(&safe_path) {
+            if meta.file_type().is_symlink() {
+                return Err("Refusing to overwrite a symbolic link.".to_string());
+            }
+            if !meta.file_type().is_file() {
+                return Err("Queue export destination is not a regular file.".to_string());
+            }
+        }
+
+        std::fs::rename(&tmp_path, &safe_path)
+            .map_err(|e| format!("Failed to finalize queue export file: {}", e))?;
+        Ok(())
+    })();
+
+    if write_res.is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+    write_res
+}
+
+fn ensure_queue_export_extension(mut path: std::path::PathBuf, fmt: &str) -> std::path::PathBuf {
+    if path.extension().is_none() {
+        path.set_extension(fmt);
+    }
+    path
+}
+
+#[tauri::command]
+pub async fn import_queue_file(app: tauri::AppHandle) -> Result<Option<QueueFileContent>, String> {
+    use tauri_plugin_dialog::DialogExt;
+
+    let app_dirs = collect_app_data_dirs(&app);
+    let home_dir = app
+        .path()
+        .home_dir()
+        .ok()
+        .and_then(|p| p.canonicalize().ok());
+
+    tauri::async_runtime::spawn_blocking(move || {
+        let Some(picked) = app
+            .dialog()
+            .file()
+            .set_title("Import Download Queue")
+            .add_filter("Queue files", &["txt", "json"])
+            .blocking_pick_file()
+        else {
+            return Ok(None);
+        };
+
+        let path = picked
+            .into_path()
+            .map_err(|e| format!("Invalid selected queue file path: {}", e))?;
+        read_bounded_queue_file(&path, &app_dirs, home_dir.as_deref()).map(Some)
+    })
+    .await
+    .map_err(|e| format!("Queue import task failed: {}", e))?
+}
+
+#[tauri::command]
+pub async fn export_queue_file(
+    app: tauri::AppHandle,
+    content: String,
+    format: String,
+) -> Result<bool, String> {
+    use tauri_plugin_dialog::DialogExt;
+
+    let fmt = normalize_queue_format(&format)?;
+    if content.len() > MAX_QUEUE_FILE_BYTES {
+        return Err("Queue export exceeds maximum allowed size of 2 MB.".to_string());
+    }
+
+    let app_dirs = collect_app_data_dirs(&app);
+    let home_dir = app
+        .path()
+        .home_dir()
+        .ok()
+        .and_then(|p| p.canonicalize().ok());
+
+    tauri::async_runtime::spawn_blocking(move || {
+        let default_name = if fmt == "json" {
+            "pdm-queue.json"
+        } else {
+            "pdm-queue.txt"
+        };
+        let label = if fmt == "json" {
+            "JSON queue file"
+        } else {
+            "Text URL list"
+        };
+
+        let Some(picked) = app
+            .dialog()
+            .file()
+            .set_title("Export Download Queue")
+            .set_file_name(default_name)
+            .add_filter(label, &[fmt])
+            .blocking_save_file()
+        else {
+            return Ok(false);
+        };
+
+        let raw_path = picked
+            .into_path()
+            .map_err(|e| format!("Invalid queue export destination path: {}", e))?;
+        let target_path = ensure_queue_export_extension(raw_path, fmt);
+        write_bounded_queue_file(&target_path, &content, fmt, &app_dirs, home_dir.as_deref())?;
+        Ok(true)
+    })
+    .await
+    .map_err(|e| format!("Queue export task failed: {}", e))?
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -749,7 +1343,7 @@ mod tests {
         let target = test_file.canonicalize().unwrap();
         let allowed = temp_dir.canonicalize().unwrap();
 
-        let res = validate_and_delete_path(&target, None, None, None, Some(&allowed), None);
+        let res = validate_and_delete_path(&target, None, None, None, Some(&allowed), &[], None);
         assert!(res.is_ok());
         assert!(!target.exists());
 
@@ -771,7 +1365,7 @@ mod tests {
         let target = test_file.canonicalize().unwrap();
         let allowed = temp_dir.canonicalize().unwrap();
 
-        let res = validate_and_delete_path(&target, None, None, None, Some(&allowed), None);
+        let res = validate_and_delete_path(&target, None, None, None, Some(&allowed), &[], None);
         assert!(res.is_err());
         assert!(res.unwrap_err().contains("Permission denied"));
         assert!(target.exists());
@@ -790,7 +1384,7 @@ mod tests {
         let target = sub_dir.canonicalize().unwrap();
         let allowed = temp_dir.canonicalize().unwrap();
 
-        let res = validate_and_delete_path(&target, None, None, None, Some(&allowed), None);
+        let res = validate_and_delete_path(&target, None, None, None, Some(&allowed), &[], None);
         assert!(res.is_ok());
         assert!(!target.exists());
         assert!(allowed.exists());
@@ -806,7 +1400,7 @@ mod tests {
         let allowed = temp_dir.canonicalize().unwrap();
         let target = allowed.clone();
 
-        let res = validate_and_delete_path(&target, None, None, None, Some(&allowed), None);
+        let res = validate_and_delete_path(&target, None, None, None, Some(&allowed), &[], None);
         assert!(res.is_err());
         assert!(res
             .unwrap_err()
@@ -832,6 +1426,7 @@ mod tests {
             None,
             None,
             Some(&allowed),
+            &[],
             Some(&home_target),
         );
         assert!(res.is_err());
@@ -860,6 +1455,7 @@ mod tests {
             None,
             None,
             Some(&allowed),
+            &[],
             Some(&home_canon),
         );
         assert!(res.is_err()); // agyis: no-mutant
@@ -1091,8 +1687,11 @@ mod tests {
         let allowed_roots = resolve_allowed_download_roots_from_parts(
             Some(&downloads),
             None,
+            None,
+            None,
             &meta_entries,
             Some(&home_canon),
+            &[],
         );
         assert!(allowed_roots.contains(&downloads.canonicalize().unwrap()));
         assert!(allowed_roots.contains(&secondary_drive.canonicalize().unwrap()));
@@ -1222,5 +1821,438 @@ mod tests {
         assert_eq!(cmd.get_program(), "xdg-open");
         let args: Vec<&std::ffi::OsStr> = cmd.get_args().collect();
         assert_eq!(args, vec![target.as_os_str()]);
+    }
+
+    struct TempTestDir(std::path::PathBuf);
+
+    impl TempTestDir {
+        fn new(label: &str) -> Self {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "pdm_queue_test_{}_{}_{}",
+                label,
+                std::process::id(),
+                COUNTER.fetch_add(1, Ordering::Relaxed)
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempTestDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn test_queue_file_import_export_valid_roundtrip() {
+        let tmp = TempTestDir::new("roundtrip");
+        let home = tmp.0.join("home");
+        let app_data = tmp.0.join("app_data");
+        let docs = home.join("Documents");
+        fs::create_dir_all(&docs).unwrap();
+        fs::create_dir_all(&app_data).unwrap();
+        let home_canon = home.canonicalize().unwrap();
+        let app_dirs = vec![app_data.clone()];
+
+        let txt_path = docs.join("links.TXT");
+        write_bounded_queue_file(
+            &txt_path,
+            "https://example.com/a.zip\n",
+            "txt",
+            &app_dirs,
+            Some(&home_canon),
+        )
+        .unwrap();
+        let loaded_txt = read_bounded_queue_file(&txt_path, &app_dirs, Some(&home_canon)).unwrap();
+        assert_eq!(loaded_txt.name, "links.TXT");
+        assert_eq!(loaded_txt.content, "https://example.com/a.zip\n");
+
+        let json_path = ensure_queue_export_extension(docs.join("queue"), "json");
+        assert_eq!(json_path.extension().and_then(|e| e.to_str()), Some("json"));
+        let json_payload = r#"{"version":1,"items":[{"url":"https://example.com/b.bin"}]}"#;
+        write_bounded_queue_file(
+            &json_path,
+            json_payload,
+            "JSON",
+            &app_dirs,
+            Some(&home_canon),
+        )
+        .unwrap();
+        let loaded_json =
+            read_bounded_queue_file(&json_path, &app_dirs, Some(&home_canon)).unwrap();
+        assert_eq!(loaded_json.name, "queue.json");
+        assert_eq!(loaded_json.content, json_payload);
+    }
+
+    #[test]
+    fn test_queue_file_allows_direct_home_and_returns_canonical_path() {
+        let tmp = TempTestDir::new("home_direct");
+        let home = tmp.0.join("home");
+        fs::create_dir_all(&home).unwrap();
+        let home_canon = home.canonicalize().unwrap();
+
+        let direct_home_file = home_canon.join("pdm-queue.json");
+        let validated =
+            validate_queue_file_path(&direct_home_file, Some("json"), &[], Some(&home_canon))
+                .unwrap();
+        assert_eq!(validated, direct_home_file);
+
+        let payload = r#"{"version":1,"items":[]}"#;
+        write_bounded_queue_file(&direct_home_file, payload, "json", &[], Some(&home_canon))
+            .unwrap();
+        let loaded = read_bounded_queue_file(&direct_home_file, &[], Some(&home_canon)).unwrap();
+        assert_eq!(loaded.name, "pdm-queue.json");
+        assert_eq!(loaded.content, payload);
+
+        #[cfg(unix)]
+        {
+            let etc_file = std::path::Path::new("/etc/pdm-queue.json");
+            assert!(
+                validate_queue_file_path(etc_file, Some("json"), &[], Some(&home_canon)).is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn test_queue_file_rejects_bad_extensions_formats_and_size_caps() {
+        let tmp = TempTestDir::new("limits");
+        let docs = tmp.0.join("docs");
+        fs::create_dir_all(&docs).unwrap();
+
+        let bad_ext = docs.join("links.sh");
+        fs::write(&bad_ext, "echo hi").unwrap();
+        assert!(read_bounded_queue_file(&bad_ext, &[], None).is_err());
+        assert!(write_bounded_queue_file(&bad_ext, "x", "txt", &[], None).is_err());
+        assert!(write_bounded_queue_file(&docs.join("a.txt"), "x", "xml", &[], None).is_err());
+
+        let oversized_path = docs.join("big.txt");
+        let oversized = "a".repeat(MAX_QUEUE_FILE_BYTES + 1);
+        assert!(write_bounded_queue_file(&oversized_path, &oversized, "txt", &[], None).is_err());
+        assert!(!oversized_path.exists());
+
+        fs::write(&oversized_path, oversized.as_bytes()).unwrap();
+        assert!(read_bounded_queue_file(&oversized_path, &[], None).is_err());
+
+        let invalid_utf8 = docs.join("bad_utf8.txt");
+        fs::write(&invalid_utf8, [0xff_u8, 0xfe_u8]).unwrap();
+        assert!(read_bounded_queue_file(&invalid_utf8, &[], None).is_err());
+    }
+
+    #[test]
+    fn test_queue_file_rejects_all_app_dirs_and_forbidden_roots() {
+        let tmp = TempTestDir::new("roots");
+        let home = tmp.0.join("home");
+        let app_local = home.join("app_local_data");
+        let app_config = home.join("app_config");
+        let app_roaming = home.join("app_roaming_data");
+        let ssh_dir = home.join(".ssh");
+        fs::create_dir_all(&app_local).unwrap();
+        fs::create_dir_all(&app_config).unwrap();
+        fs::create_dir_all(&app_roaming).unwrap();
+        fs::create_dir_all(&ssh_dir).unwrap();
+        let home_canon = home.canonicalize().unwrap();
+        let app_dirs = vec![app_local.clone(), app_config.clone(), app_roaming.clone()];
+
+        for blocked_dir in [&app_local, &app_config, &app_roaming, &ssh_dir] {
+            let file_path = blocked_dir.join("queue.json");
+            fs::write(&file_path, "{}").unwrap();
+            assert!(
+                read_bounded_queue_file(&file_path, &app_dirs, Some(&home_canon)).is_err(),
+                "expected read to be blocked inside {:?}",
+                blocked_dir
+            );
+            assert!(
+                write_bounded_queue_file(&file_path, "{}", "json", &app_dirs, Some(&home_canon))
+                    .is_err(),
+                "expected write to be blocked inside {:?}",
+                blocked_dir
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_queue_file_rejects_symlinks_on_import_and_export() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = TempTestDir::new("symlink");
+        let target = tmp.0.join("real.txt");
+        let link = tmp.0.join("link.txt");
+        fs::write(&target, "https://example.com/secret").unwrap();
+        symlink(&target, &link).unwrap();
+
+        assert!(read_bounded_queue_file(&link, &[], None).is_err());
+        assert!(write_bounded_queue_file(&link, "overwrite", "txt", &[], None).is_err());
+        assert_eq!(
+            fs::read_to_string(&target).unwrap(),
+            "https://example.com/secret"
+        );
+    }
+
+    #[test]
+    fn test_delete_sidecar_fragments_same_dir_and_root_boundaries() {
+        let tmp = TempTestDir::new("fragments");
+        let dl_dir = tmp.0.join("downloads");
+        let outside_dir = tmp.0.join("outside");
+        fs::create_dir_all(&dl_dir).unwrap();
+        fs::create_dir_all(&outside_dir).unwrap();
+        let dl_canon = dl_dir.canonicalize().unwrap();
+
+        let main_file = dl_dir.join("movie.mp4");
+        let part_file = dl_dir.join("movie.mp4.part");
+        let ytdl_file = dl_dir.join("movie.mp4.ytdl");
+        let frag_file = dl_dir.join("movie.part-Frag42");
+        let fmt_file = dl_dir.join("movie.f137.mp4");
+        let fmt_part = dl_dir.join("movie.f140.m4a.part");
+        let unrelated = dl_dir.join("other.mp4");
+        let outside_target = outside_dir.join("movie.mp4");
+
+        for f in [
+            &main_file,
+            &part_file,
+            &ytdl_file,
+            &frag_file,
+            &fmt_file,
+            &fmt_part,
+            &unrelated,
+            &outside_target,
+        ] {
+            fs::write(f, "data").unwrap();
+        }
+
+        // Outside root must be rejected
+        assert!(delete_sidecar_fragments_in_roots(
+            outside_target.to_str().unwrap(),
+            std::slice::from_ref(&dl_canon),
+            None
+        )
+        .is_err());
+        assert!(outside_target.exists());
+
+        // Parent traversal must be rejected
+        let traversal = dl_dir.join("..").join("outside").join("movie.mp4");
+        assert!(delete_sidecar_fragments_in_roots(
+            traversal.to_str().unwrap(),
+            std::slice::from_ref(&dl_canon),
+            None
+        )
+        .is_err());
+
+        // Valid same-dir cleanup deletes only matching fragments
+        let deleted = delete_sidecar_fragments_in_roots(
+            main_file.to_str().unwrap(),
+            std::slice::from_ref(&dl_canon),
+            None,
+        )
+        .unwrap();
+        assert_eq!(deleted, 6);
+        assert!(!main_file.exists());
+        assert!(!part_file.exists());
+        assert!(!ytdl_file.exists());
+        assert!(!frag_file.exists());
+        assert!(!fmt_file.exists());
+        assert!(!fmt_part.exists());
+        assert!(unrelated.exists());
+    }
+
+    #[test]
+    fn test_resolve_allowed_roots_includes_category_and_rule_dirs_and_rejects_forbidden() {
+        let tmp = TempTestDir::new("routing_roots");
+        let home = tmp.0.join("home");
+        let downloads = home.join("Downloads");
+        let work = downloads.join("Work");
+        let videos = work.join("Videos");
+        let archives = tmp.0.join("Archives");
+        let rule_dir = tmp.0.join("RuleTarget");
+        let ssh_dir = home.join(".ssh");
+        let app_data = home.join("AppData").join("Local").join("PDM");
+        fs::create_dir_all(&videos).unwrap();
+        fs::create_dir_all(&archives).unwrap();
+        fs::create_dir_all(&rule_dir).unwrap();
+        fs::create_dir_all(&ssh_dir).unwrap();
+        fs::create_dir_all(&app_data).unwrap();
+        let home_canon = home.canonicalize().unwrap();
+        let dl_canon = downloads.canonicalize().unwrap();
+        let work_canon = work.canonicalize().unwrap();
+        let videos_canon = videos.canonicalize().unwrap();
+        let archives_canon = archives.canonicalize().unwrap();
+        let rule_canon = rule_dir.canonicalize().unwrap();
+        let ssh_canon = ssh_dir.canonicalize().unwrap();
+        let app_data_canon = app_data.canonicalize().unwrap();
+        let app_dirs = vec![app_data_canon.clone()];
+
+        let category_folders = serde_json::json!({
+            "media": videos,
+            "archives": archives,
+            "software": ssh_dir,
+            "documents": app_data,
+            "other": "",
+        });
+        let folder_rules = serde_json::json!([
+            { "id": "r1", "matchType": "domain", "pattern": "example.com", "targetDir": rule_dir, "enabled": true },
+            { "id": "r2", "matchType": "extension", "pattern": "key", "targetDir": ssh_dir, "enabled": true },
+            { "id": "r3", "matchType": "extension", "pattern": "bin", "targetDir": tmp.0.join("missing_dir"), "enabled": true },
+            { "id": "r4", "matchType": "extension", "pattern": "cfg", "targetDir": app_data, "enabled": true }
+        ]);
+
+        let allowed_roots = resolve_allowed_download_roots_from_parts(
+            Some(&downloads),
+            None,
+            Some(&category_folders),
+            Some(&folder_rules),
+            &[],
+            Some(&home_canon),
+            &app_dirs,
+        );
+
+        assert!(allowed_roots.contains(&dl_canon));
+        assert!(allowed_roots.contains(&videos_canon));
+        assert!(allowed_roots.contains(&archives_canon));
+        assert!(allowed_roots.contains(&rule_canon));
+        assert!(!allowed_roots.contains(&ssh_canon));
+        assert!(!allowed_roots.contains(&app_data_canon));
+
+        // Subfolder root guard: deleting ~/Downloads/Work/Videos must be rejected
+        let res = validate_and_delete_path(
+            &videos_canon,
+            Some(&dl_canon),
+            None,
+            None,
+            Some(&dl_canon),
+            &allowed_roots,
+            Some(&home_canon),
+        );
+        assert!(res.is_err());
+        assert!(res
+            .unwrap_err()
+            .contains("Cannot remove root download directory"));
+        assert!(videos_canon.exists());
+
+        // Intermediate ancestor guard: deleting ~/Downloads/Work must also be rejected
+        let ancestor_res = validate_and_delete_path(
+            &work_canon,
+            Some(&dl_canon),
+            None,
+            None,
+            Some(&dl_canon),
+            &allowed_roots,
+            Some(&home_canon),
+        );
+        assert!(ancestor_res.is_err());
+        assert!(ancestor_res
+            .unwrap_err()
+            .contains("Cannot remove root download directory"));
+        assert!(work_canon.exists());
+    }
+
+    #[test]
+    fn test_validate_download_folder_command_helper() {
+        let tmp = TempTestDir::new("validate_dl_folder");
+        let home = tmp.0.join("home");
+        let valid_dir = home.join("Downloads").join("Media");
+        let ssh_dir = home.join(".ssh");
+        let app_config_dir = home.join("AppConfig").join("PDM");
+        let app_config_sub = app_config_dir.join("nested");
+        let regular_file = tmp.0.join("not_a_dir.txt");
+        fs::create_dir_all(&valid_dir).unwrap();
+        fs::create_dir_all(&ssh_dir).unwrap();
+        fs::create_dir_all(&app_config_sub).unwrap();
+        fs::write(&regular_file, "hello").unwrap();
+        let home_canon = home.canonicalize().unwrap();
+        let app_dirs = vec![app_config_dir.canonicalize().unwrap()];
+
+        assert!(validate_download_folder_with_home("", Some(&home_canon), &app_dirs).is_err());
+        assert!(validate_download_folder_with_home(
+            tmp.0.join("does_not_exist").to_str().unwrap(),
+            Some(&home_canon),
+            &app_dirs
+        )
+        .is_err());
+        assert!(validate_download_folder_with_home(
+            regular_file.to_str().unwrap(),
+            Some(&home_canon),
+            &app_dirs
+        )
+        .is_err());
+        assert!(validate_download_folder_with_home(
+            ssh_dir.to_str().unwrap(),
+            Some(&home_canon),
+            &app_dirs
+        )
+        .is_err());
+        assert!(validate_download_folder_with_home(
+            home.to_str().unwrap(),
+            Some(&home_canon),
+            &app_dirs
+        )
+        .is_err());
+        assert!(validate_download_folder_with_home(
+            app_config_dir.to_str().unwrap(),
+            Some(&home_canon),
+            &app_dirs
+        )
+        .is_err());
+        assert!(validate_download_folder_with_home(
+            app_config_sub.to_str().unwrap(),
+            Some(&home_canon),
+            &app_dirs
+        )
+        .is_err());
+
+        let validated = validate_download_folder_with_home(
+            valid_dir.to_str().unwrap(),
+            Some(&home_canon),
+            &app_dirs,
+        )
+        .unwrap();
+        assert_eq!(
+            validated,
+            valid_dir.canonicalize().unwrap().to_string_lossy()
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let evil_link = tmp.0.join("link_to_ssh");
+            symlink(&ssh_dir, &evil_link).unwrap();
+            assert!(validate_download_folder_with_home(
+                evil_link.to_str().unwrap(),
+                Some(&home_canon),
+                &app_dirs
+            )
+            .is_err());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_delete_sidecar_fragments_skips_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = TempTestDir::new("fragments_symlink");
+        let dl_dir = tmp.0.join("downloads");
+        let outside_dir = tmp.0.join("outside");
+        fs::create_dir_all(&dl_dir).unwrap();
+        fs::create_dir_all(&outside_dir).unwrap();
+        let dl_canon = dl_dir.canonicalize().unwrap();
+
+        let outside_secret = outside_dir.join("secret.txt");
+        fs::write(&outside_secret, "keep").unwrap();
+        let symlink_part = dl_dir.join("clip.mp4.part");
+        symlink(&outside_secret, &symlink_part).unwrap();
+
+        let deleted = delete_sidecar_fragments_in_roots(
+            dl_dir.join("clip.mp4").to_str().unwrap(),
+            &[dl_canon],
+            None,
+        )
+        .unwrap();
+        assert_eq!(deleted, 0);
+        assert!(symlink_part.symlink_metadata().is_ok());
+        assert!(outside_secret.exists());
     }
 }

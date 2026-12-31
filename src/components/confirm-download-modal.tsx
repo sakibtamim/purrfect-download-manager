@@ -1,9 +1,9 @@
 "use client";
 
-import { useState, useEffect, useRef } from "react";
+import { useState, useEffect, useMemo, useRef } from "react";
 import { useRouter } from "next/navigation";
 import { useAppStore } from "@/store";
-import type { StagedDownload } from "@/store/types";
+import type { AddDownloadOptions, StagedDownload, SubtitleMode } from "@/store/types";
 import { open } from "@tauri-apps/plugin-dialog";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, DialogFooter } from "@/components/ui/dialog";
 import { Button } from "@/components/ui/button";
@@ -11,11 +11,15 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Badge } from "@/components/ui/badge";
 import { DriveQuickPicker } from "@/components/drive-quick-picker";
-import { FolderOpen, AlertCircle, Check } from "lucide-react";
-import { type DetectedChecksum, type SystemDrive, parseContentDispositionFilename, isPublicHttpUrl, sanitizeHeaderLines } from "@/lib/utils";
-import { formatBytes } from "@/lib/downloadUiHelpers";
+import { FolderOpen, AlertCircle, AlertTriangle, Check } from "lucide-react";
+import { type DetectedChecksum, type SystemDrive, parseContentDispositionFilename, isPublicHttpUrl, isSafeHttpUrl, sanitizeHeaderLines } from "@/lib/utils";
+import { formatBytes, revealDownloadInFolder } from "@/lib/downloadUiHelpers";
+import { formatInvokeError } from "@/lib/diagnostics";
 import { loadSystemDrives } from "@/lib/drivePicker";
-import { fetchPublicUrl } from "@/lib/platform";
+import { resolveTargetDownloadDir } from "@/lib/folderRouting";
+import { applyFilenameTemplate } from "@/lib/filenameTemplate";
+import { findDuplicateDownload } from "@/lib/duplicateDetection";
+import { fetchPublicUrl, isTauri } from "@/lib/platform";
 import { type YtDlpFormat } from "@/lib/ytdlpClient";
 import {
   mergeFormatHeaders,
@@ -26,6 +30,9 @@ import {
   resolveInitialDownloadSelection,
   getInitialFilename,
   buildFormatAudioSelection,
+  buildSelectedSubtitleInputs,
+  canEmbedSubtitles,
+  isManifestDownloadFormat,
   syncFilenameExtension,
 } from "./confirm-download/confirmDownloadHelpers";
 import { ConfirmDownloadMediaOptions } from "./confirm-download/confirm-download-media-options";
@@ -39,8 +46,23 @@ export {
   reconcileSelectedAudioUrls,
   resolveInitialDownloadSelection,
   getInitialFilename,
+  buildSelectedSubtitleInputs,
+  canEmbedSubtitles,
+  isManifestDownloadFormat,
   syncFilenameExtension,
 } from "./confirm-download/confirmDownloadHelpers";
+
+export function resolveEffectiveReplaceGid(
+  stagedReplaceGid?: string,
+  replaceTargetGid?: string | null,
+  duplicateMatchGid?: string
+): string | undefined {
+  if (stagedReplaceGid) return stagedReplaceGid;
+  if (replaceTargetGid && duplicateMatchGid && replaceTargetGid === duplicateMatchGid) {
+    return replaceTargetGid;
+  }
+  return undefined;
+}
 
 interface ConfirmDownloadDialogContentProps {
   stagedDownload: StagedDownload;
@@ -52,6 +74,15 @@ function ConfirmDownloadDialogContent({ stagedDownload, onClose }: ConfirmDownlo
   const addDownload = useAppStore((state) => state.addDownload);
   const deleteDownload = useAppStore((state) => state.deleteDownload);
   const defaultDownloadDir = useAppStore((state) => state.defaultDownloadDir);
+  const autoRouteByCategory = useAppStore((state) => state.autoRouteByCategory);
+  const categoryFolders = useAppStore((state) => state.categoryFolders);
+  const folderRules = useAppStore((state) => state.folderRules);
+  const filenameTemplate = useAppStore((state) => state.filenameTemplate);
+  const activeDownloads = useAppStore((state) => state.active);
+  const completedDownloads = useAppStore((state) => state.completed);
+  const failedDownloads = useAppStore((state) => state.failed);
+  const downloadMetadata = useAppStore((state) => state.downloadMetadata);
+  const pendingMuxes = useAppStore((state) => state.pendingMuxes);
 
   const { selectedFormatId: initialFormatId, displaySize: initialSize } = resolveInitialDownloadSelection(stagedDownload);
   const initialName = getInitialFilename(stagedDownload);
@@ -60,11 +91,34 @@ function ConfirmDownloadDialogContent({ stagedDownload, onClose }: ConfirmDownlo
       ? stagedDownload.checksum
       : undefined;
 
-  const [saveDir, setSaveDir] = useState<string>("");
+  const [manualSaveDir, setManualSaveDir] = useState<string | null>(null);
   const [drives, setDrives] = useState<SystemDrive[]>([]);
   const [rawFilename, setRawFilename] = useState<string>(initialName);
-  const [displayFilename, setDisplayFilename] = useState<string>(initialName);
+  const saveDir =
+    manualSaveDir ??
+    resolveTargetDownloadDir({
+      url: stagedDownload.sourceUrl || stagedDownload.url,
+      filename: rawFilename,
+      autoRouteByCategory,
+      categoryFolders,
+      folderRules,
+      defaultDownloadDir,
+    });
+  const [displayFilename, setDisplayFilename] = useState<string>(() => {
+    const initialFormat = stagedDownload.mediaFormats?.[0];
+    const initialResolution = initialFormat?.height ? `${initialFormat.height}p` : initialFormat?.resolution;
+    return filenameTemplate && filenameTemplate.trim()
+      ? applyFilenameTemplate(filenameTemplate, {
+          filename: initialName,
+          url: stagedDownload.url,
+          sourceUrl: stagedDownload.sourceUrl,
+          resolution: initialResolution,
+        })
+      : initialName;
+  });
   const [isUserEditedFilename, setIsUserEditedFilename] = useState(false);
+  const [duplicateDismissed, setDuplicateDismissed] = useState(false);
+  const [replaceTargetGid, setReplaceTargetGid] = useState<string | null>(null);
   const [displaySize, setDisplaySize] = useState<string>(initialSize);
   const [selectedFormatId, setSelectedFormatId] = useState<string>(initialFormatId);
   const [isSubmitting, setIsSubmitting] = useState(false);
@@ -73,6 +127,10 @@ function ConfirmDownloadDialogContent({ stagedDownload, onClose }: ConfirmDownlo
   const [selectedAudioUrls, setSelectedAudioUrls] = useState<string[]>(() =>
     getDefaultSelectedAudioUrls(stagedDownload.mediaFormats?.[0])
   );
+  const [selectedSubtitleLangs, setSelectedSubtitleLangs] = useState<string[]>([]);
+  const [subtitleMode, setSubtitleMode] = useState<SubtitleMode>("sidecar");
+  const [embedChapters, setEmbedChapters] = useState(false);
+  const [embedThumbnail, setEmbedThumbnail] = useState(false);
 
   useEffect(() => {
     let active = true;
@@ -130,24 +188,101 @@ function ConfirmDownloadDialogContent({ stagedDownload, onClose }: ConfirmDownlo
     };
   }, [stagedDownload.url, stagedDownload.fileSize, stagedDownload.mediaFormats]);
 
+  const selectedFormat = stagedDownload.mediaFormats?.find(f => f.format_id === selectedFormatId);
+  const selectedResolution = selectedFormat?.height
+    ? `${selectedFormat.height}p`
+    : selectedFormat?.resolution;
+  const effectiveCandidateSize = selectedFormat
+    ? computeFormatTotalBytes(selectedFormat, selectedAudioUrls) || selectedFormat.fileSize || stagedDownload.fileSize
+    : stagedDownload.fileSize;
+
+  const duplicateMatch = useMemo(() => {
+    return findDuplicateDownload(
+      {
+        url: selectedFormat?.url || stagedDownload.url,
+        sourceUrl: stagedDownload.sourceUrl,
+        filename: displayFilename,
+        fileSize: effectiveCandidateSize,
+        replaceGid: stagedDownload.replaceGid,
+      },
+      {
+        active: activeDownloads || [],
+        completed: completedDownloads || [],
+        failed: failedDownloads || [],
+        downloadMetadata: downloadMetadata || {},
+        pendingMuxes,
+      }
+    );
+  }, [
+    selectedFormat?.url,
+    stagedDownload.url,
+    stagedDownload.sourceUrl,
+    stagedDownload.replaceGid,
+    displayFilename,
+    effectiveCandidateSize,
+    activeDownloads,
+    completedDownloads,
+    failedDownloads,
+    downloadMetadata,
+    pendingMuxes,
+  ]);
+  const effectiveReplaceGid = resolveEffectiveReplaceGid(
+    stagedDownload.replaceGid,
+    replaceTargetGid,
+    duplicateMatch?.download.gid
+  );
+  const isReplacingCurrent = Boolean(
+    duplicateMatch && replaceTargetGid === duplicateMatch.download.gid
+  );
+
   useEffect(() => {
     let active = true;
     const { getUniqueFilename } = useAppStore.getState();
     if (rawFilename && !isUserEditedFilename) {
-      getUniqueFilename(rawFilename, saveDir || undefined).then((uniqueName: string) => {
+      const candidateName =
+        filenameTemplate && filenameTemplate.trim()
+          ? applyFilenameTemplate(filenameTemplate, {
+              filename: rawFilename,
+              url: selectedFormat?.url || stagedDownload.url,
+              sourceUrl: stagedDownload.sourceUrl,
+              resolution: selectedResolution,
+            })
+          : rawFilename;
+      getUniqueFilename(candidateName, saveDir || undefined).then((uniqueName: string) => {
         if (active) setDisplayFilename(uniqueName);
       }).catch(() => {
-        if (active) setDisplayFilename(rawFilename);
+        if (active) setDisplayFilename(candidateName);
       });
     }
     return () => { active = false; };
-  }, [rawFilename, saveDir, isUserEditedFilename]);
-
-  const selectedFormat = stagedDownload.mediaFormats?.find(f => f.format_id === selectedFormatId);
+  }, [
+    rawFilename,
+    saveDir,
+    isUserEditedFilename,
+    filenameTemplate,
+    selectedFormat?.url,
+    selectedResolution,
+    stagedDownload.url,
+    stagedDownload.sourceUrl,
+  ]);
   const availableAudioTracks = selectedFormat?.audioTracks || [];
+  const availableSubtitles = stagedDownload.subtitles || [];
+  const isManifestFormat = isManifestDownloadFormat(selectedFormat);
+  const subtitleEmbedAllowed = canEmbedSubtitles(selectedFormat);
+  const effectiveSubtitleMode: SubtitleMode = subtitleEmbedAllowed ? subtitleMode : "sidecar";
+  const showEmbedChapters = isManifestFormat && Boolean(stagedDownload.hasChapters);
+  const showEmbedThumbnail =
+    isManifestFormat &&
+    Boolean(stagedDownload.thumbnail && isSafeHttpUrl(stagedDownload.thumbnail));
   const allAudioSelected =
     availableAudioTracks.length > 0 &&
     availableAudioTracks.every((track) => selectedAudioUrls.includes(track.url));
+
+  const handleToggleSubtitle = (lang: string) => {
+    setSelectedSubtitleLangs((prev) =>
+      prev.includes(lang) ? prev.filter((item) => item !== lang) : [...prev, lang]
+    );
+  };
 
   const updateAudioSelection = (nextUrls: string[], formatOverride?: YtDlpFormat) => {
     setSelectedAudioUrls(nextUrls);
@@ -214,7 +349,7 @@ function ConfirmDownloadDialogContent({ stagedDownload, onClose }: ConfirmDownlo
         defaultPath,
       });
       if (selectedPath && typeof selectedPath === 'string') {
-        setSaveDir(selectedPath);
+        setManualSaveDir(selectedPath);
       }
     } catch (e) {
       console.error("Failed to open dialog", e);
@@ -228,7 +363,8 @@ function ConfirmDownloadDialogContent({ stagedDownload, onClose }: ConfirmDownlo
 
     const currentFormat = stagedDownload.mediaFormats?.find(f => f.format_id === selectedFormatId);
     const urlToDownload = currentFormat?.url || stagedDownload.url;
-    const finalDir = saveDir || "";
+    const clearedExplicitly = manualSaveDir !== null && manualSaveDir.trim() === "";
+    const finalDir = clearedExplicitly ? "" : saveDir || "";
 
     isSubmittingRef.current = true;
     setIsSubmitting(true);
@@ -240,6 +376,23 @@ function ConfirmDownloadDialogContent({ stagedDownload, onClose }: ConfirmDownlo
           currentFormat,
           selectedAudioUrls
         );
+        const selectedSubtitles = buildSelectedSubtitleInputs(
+          availableSubtitles,
+          selectedSubtitleLangs
+        );
+        const addOptions: AddDownloadOptions = {
+          ...(currentFormat.format_id ? { formatId: currentFormat.format_id } : {}),
+          ...(currentFormat.streamProtocol
+            ? { streamProtocol: currentFormat.streamProtocol }
+            : {}),
+          ...(selectedSubtitles.length > 0
+            ? { subtitles: selectedSubtitles, subtitleMode: effectiveSubtitleMode }
+            : {}),
+          ...(showEmbedChapters && embedChapters ? { embedChapters: true } : {}),
+          ...(showEmbedThumbnail && embedThumbnail ? { embedThumbnail: true } : {}),
+          ...(clearedExplicitly ? { skipAutoRoute: true } : {}),
+          skipFilenameTemplate: true,
+        };
         await addDownload(
           urlToDownload,
           headers,
@@ -249,9 +402,14 @@ function ConfirmDownloadDialogContent({ stagedDownload, onClose }: ConfirmDownlo
           detectedChecksum,
           stagedDownload.sourceUrl,
           computedBytes || currentFormat.fileSize || stagedDownload.fileSize,
-          audioInputs
+          audioInputs,
+          addOptions
         );
       } else {
+        const plainOptions: AddDownloadOptions = {
+          ...(clearedExplicitly ? { skipAutoRoute: true } : {}),
+          skipFilenameTemplate: true,
+        };
         await addDownload(
           urlToDownload,
           sanitizeHeaderLines(stagedDownload.headers || []),
@@ -260,12 +418,14 @@ function ConfirmDownloadDialogContent({ stagedDownload, onClose }: ConfirmDownlo
           undefined,
           detectedChecksum,
           stagedDownload.sourceUrl,
-          stagedDownload.fileSize
+          stagedDownload.fileSize,
+          undefined,
+          plainOptions
         );
       }
-      if (stagedDownload.replaceGid) {
+      if (effectiveReplaceGid) {
         try {
-          await deleteDownload(stagedDownload.replaceGid, false);
+          await deleteDownload(effectiveReplaceGid, false);
         } catch (delErr) {
           console.warn("Failed to remove replaced download entry:", delErr);
         }
@@ -279,7 +439,7 @@ function ConfirmDownloadDialogContent({ stagedDownload, onClose }: ConfirmDownlo
         }
       }
     } catch (err) {
-      setSubmitError(err instanceof Error ? err.message : "Failed to start download.");
+      setSubmitError(formatInvokeError(err, "Failed to start download."));
     } finally {
       isSubmittingRef.current = false;
       setIsSubmitting(false);
@@ -307,6 +467,70 @@ function ConfirmDownloadDialogContent({ stagedDownload, onClose }: ConfirmDownlo
       </DialogHeader>
 
       <div className="grid gap-3 min-w-0">
+        {duplicateMatch && !duplicateDismissed && (
+          <div
+            role="alert"
+            className="rounded-lg border border-amber-500/40 bg-amber-500/10 p-2.5 space-y-2 text-xs"
+          >
+            <div className="flex items-start gap-2 text-amber-700 dark:text-amber-300">
+              <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+              <div className="space-y-0.5 min-w-0">
+                <p className="font-semibold">Duplicate Detected</p>
+                <p className="text-[11px] opacity-90">
+                  Matches an existing {duplicateMatch.status} download by{" "}
+                  {duplicateMatch.matchReason === "url" ? "URL" : "name and size"}.
+                  {isReplacingCurrent
+                    ? " Will remove the previous list entry on confirm (the previous file stays on disk)."
+                    : " Replace List Entry removes only the old entry; the previous file stays on disk."}
+                </p>
+              </div>
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={() => {
+                  setReplaceTargetGid(null);
+                  setDuplicateDismissed(true);
+                }}
+                className="h-6 px-2 text-[11px]"
+              >
+                Download Anyway (Rename)
+              </Button>
+              <Button
+                type="button"
+                variant={isReplacingCurrent ? "default" : "outline"}
+                size="sm"
+                onClick={() =>
+                  setReplaceTargetGid((prev) =>
+                    prev === duplicateMatch.download.gid ? null : duplicateMatch.download.gid
+                  )
+                }
+                className="h-6 px-2 text-[11px]"
+              >
+                Replace List Entry
+              </Button>
+              {duplicateMatch.filePath && isTauri() && (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  onClick={() =>
+                    void revealDownloadInFolder(
+                      duplicateMatch.filePath,
+                      duplicateMatch.download.dir
+                    )
+                  }
+                  className="h-6 px-2 text-[11px]"
+                >
+                  Reveal Existing
+                </Button>
+              )}
+            </div>
+          </div>
+        )}
+
         <div className="space-y-1">
           <div className="flex items-center justify-between">
             <Label htmlFor="staged-filename" className="text-muted-foreground text-xs font-medium uppercase tracking-wide">
@@ -337,6 +561,18 @@ function ConfirmDownloadDialogContent({ stagedDownload, onClose }: ConfirmDownlo
           onFormatChange={handleFormatChange}
           onToggleAudioTrack={handleToggleAudioTrack}
           onToggleAllAudioTracks={handleToggleAllAudioTracks}
+          availableSubtitles={availableSubtitles}
+          selectedSubtitleLangs={selectedSubtitleLangs}
+          subtitleMode={effectiveSubtitleMode}
+          canEmbedSubtitles={subtitleEmbedAllowed}
+          onToggleSubtitle={handleToggleSubtitle}
+          onSubtitleModeChange={setSubtitleMode}
+          showEmbedChapters={showEmbedChapters}
+          embedChapters={embedChapters}
+          onToggleEmbedChapters={setEmbedChapters}
+          showEmbedThumbnail={showEmbedThumbnail}
+          embedThumbnail={embedThumbnail}
+          onToggleEmbedThumbnail={setEmbedThumbnail}
         />
 
         <div className="space-y-1">
@@ -347,7 +583,9 @@ function ConfirmDownloadDialogContent({ stagedDownload, onClose }: ConfirmDownlo
             <Input
               id="staged-savedir"
               value={saveDir}
-              onChange={(e) => setSaveDir(e.target.value)}
+              onChange={(e) => {
+                setManualSaveDir(e.target.value);
+              }}
               placeholder="Default Downloads Folder"
               className="bg-background border-border text-foreground text-sm h-9"
             />
@@ -360,7 +598,9 @@ function ConfirmDownloadDialogContent({ stagedDownload, onClose }: ConfirmDownlo
             drives={drives}
             selectedPath={saveDir}
             fallbackDefaultDir={defaultDownloadDir}
-            onSelect={(targetPath) => setSaveDir(targetPath)}
+            onSelect={(targetPath) => {
+              setManualSaveDir(targetPath);
+            }}
           />
         </div>
       </div>
