@@ -128,7 +128,7 @@ The browser extension source resides in the `extension/` directory.
 
 ### Connecting the Extension with PDM
 1. Start the PDM desktop application — Native Messaging manifests for `com.purrfectsoftwareltd.pdm` are registered automatically over the local `0600` single-instance Unix socket (no localhost TCP port or pairing token required).
-2. Packaged extension IDs (`jhkmpggcjoeiamjmefgeimckfjbiahdk` for Chromium and `pdm-extension@purrfecthq.com` for Firefox) are built in automatically. Check live connection status under **Settings → Extension** (`Browser Extension`).
+2. Packaged extension IDs (`jhkmpggcjoeiamjmefgeimckfjbiahdk` for Chromium and `pdm-extension@purrfecthq.com` for Firefox) are built in automatically. Check live connection status under **Settings → Extension** (`Browser Companion Extension`).
 
 ---
 

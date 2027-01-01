@@ -70,8 +70,8 @@ jobs:
                   } else if (entry.isFile() && entry.name.endsWith(".html")) {
                     const before = fs.readFileSync(full, "utf8");
                     const after = before
-                      .replace(/v\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?/g, tag)
-                      .replace(/<span class="brand-sub">v\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?<\/span>/g, `<span class="brand-sub">${base}</span>`);
+                      .replace(/v\d+\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?/g, tag)
+                      .replace(/<span class="brand-sub">v\d+\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?<\/span>/g, `<span class="brand-sub">${base}</span>`);
                     if (after !== before) {
                       fs.writeFileSync(full, after, "utf8");
                       updated++;

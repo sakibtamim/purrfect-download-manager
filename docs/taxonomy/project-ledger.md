@@ -41,6 +41,6 @@ Shipped **32 atomic, independently reviewed commits** (`develop..HEAD`) with **z
 - **3.5-A (`1bb2e19`, `7209c67`)**: Sidecar watchdog, proxy shutdown, platform safety, `aria2` lifecycle events, poll recovery, iframe race fix.
 - **3.5-B (`7b569ff`, `e7baa10`)**: Removed unused Tauri JS plugins/`shell:allow-open`, dead code, debug logs, orphan scripts, and duplicate helpers.
 - **3.5-C (`20e939b`, `7d2ca5d`)**: Header declutter, table overflow fix, trap toggle/settings disclosures, standardized terminology, jargon removal.
-- **3.5-D**: Synced `README.md`, `site/` docs, `.agents/rules/security-standards.md`, and cleanroom specs (`protocol: 2`, `running`, `download_batch.urls`, GID `1..=64` hex); added `pnpm package:extension` to `ci.yml`; hardened `pages.yml` version regex replacement.
-- **3.5-E**: Planned modularization & final gate.
+- **3.5-D (`b5b0d23`)**: Synced `README.md`, `site/` docs, `.agents/rules/security-standards.md`, and cleanroom specs (`protocol: 2`, `running`, `download_batch.urls`, GID `1..=64` hex); added `pnpm package:extension` to `ci.yml`; hardened `pages.yml` version regex replacement.
+- **3.5-E (`5cbeda4`, `ec625f9`)**: Modularized Rust (`diagnostics`, `sidecars`, `range_proxy`), split `ytdlpClient` pure parsers/types from IPC client, and passed full-branch verification.
 - **Empirical Baseline**: `515` Vitest tests (`52` files), `159` Rust unit tests, zero `clippy` warnings.
