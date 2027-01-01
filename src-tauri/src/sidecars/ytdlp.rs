@@ -124,6 +124,8 @@ pub(crate) fn build_ytdlp_extract_args_with_options(
     options: &YtdlpExtractOptions<'_>,
 ) -> Vec<String> {
     let mut args = vec![
+        "--ignore-config".to_string(),
+        "--no-exec".to_string(),
         "-f".to_string(),
         "bestvideo+bestaudio/best".to_string(),
         "-J".to_string(),
@@ -176,6 +178,7 @@ pub(crate) fn build_ytdlp_playlist_args_with_options(
 ) -> Result<Vec<String>, String> {
     let cap = validate_playlist_max_items(max_items)?;
     let mut args = vec![
+        "--ignore-config".to_string(),
         "--flat-playlist".to_string(),
         "--dump-single-json".to_string(),
         "--no-warnings".to_string(),
@@ -248,6 +251,10 @@ pub(crate) fn build_ytdlp_download_args_with_options(
     options: &YtdlpDownloadOptions<'_>,
 ) -> Vec<String> {
     let mut args = vec![
+        "--ignore-config".to_string(),
+        "--no-exec".to_string(),
+        "--windows-filenames".to_string(),
+        "--no-overwrites".to_string(),
         "-N".to_string(),
         "16".to_string(),
         "--no-playlist".to_string(),

@@ -1134,3 +1134,64 @@ fn test_wait_for_signal_or_deadline() {
         Duration::from_millis(1)
     ));
 }
+
+#[test]
+fn test_ytdlp_all_builders_enforce_ignore_config_first_and_no_exec() {
+    let proxy_cfg = Path::new("/tmp/pdm-proxy.conf");
+    let extract_opts = YtdlpExtractOptions {
+        proxy_config_path: Some(proxy_cfg),
+        ..Default::default()
+    };
+    let extract_args =
+        build_ytdlp_extract_args_with_options("https://example.com/v", false, &extract_opts);
+    assert_eq!(
+        extract_args.first().map(String::as_str),
+        Some("--ignore-config")
+    );
+    assert!(extract_args.iter().any(|a| a == "--no-exec"));
+    let cfg_pos = extract_args
+        .iter()
+        .position(|a| a == "--config-location")
+        .unwrap();
+    assert!(0 < cfg_pos);
+
+    let playlist_args = build_ytdlp_playlist_args_with_options(
+        "https://example.com/list",
+        Some(10),
+        false,
+        &extract_opts,
+    )
+    .expect("playlist args");
+    assert_eq!(
+        playlist_args.first().map(String::as_str),
+        Some("--ignore-config")
+    );
+    assert!(playlist_args.iter().any(|a| a == "--no-exec"));
+    let pl_cfg_pos = playlist_args
+        .iter()
+        .position(|a| a == "--config-location")
+        .unwrap();
+    assert!(0 < pl_cfg_pos);
+
+    let dl_opts = YtdlpDownloadOptions {
+        proxy_config_path: Some(proxy_cfg),
+        ..Default::default()
+    };
+    let dl_args = build_ytdlp_download_args_with_options(
+        "https://example.com/v.mp4",
+        Path::new("/tmp/dl"),
+        "out.mp4",
+        Some("137"),
+        false,
+        &dl_opts,
+    );
+    assert_eq!(dl_args.first().map(String::as_str), Some("--ignore-config"));
+    assert!(dl_args.iter().any(|a| a == "--no-exec"));
+    assert!(dl_args.iter().any(|a| a == "--windows-filenames"));
+    assert!(dl_args.iter().any(|a| a == "--no-overwrites"));
+    let dl_cfg_pos = dl_args
+        .iter()
+        .position(|a| a == "--config-location")
+        .unwrap();
+    assert!(0 < dl_cfg_pos);
+}

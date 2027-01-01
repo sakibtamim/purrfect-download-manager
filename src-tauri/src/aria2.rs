@@ -541,6 +541,43 @@ fn cleanup_stale_aria2_rpc_confs(dir: &std::path::Path, current_pid: u32) {
     }
 }
 
+fn build_aria2_args(
+    aria2_port: u16,
+    current_pid: u32,
+    session_file: &Path,
+    rpc_conf_path: &Path,
+    download_dir: Option<&Path>,
+) -> Vec<String> {
+    let mut aria2_args: Vec<String> = vec![
+        "--enable-rpc".to_string(),
+        "--rpc-listen-all=false".to_string(),
+        format!("--rpc-listen-port={}", aria2_port),
+        "--check-certificate=true".to_string(),
+        "--follow-torrent=false".to_string(),
+        "--follow-metalink=false".to_string(),
+        // Avoid Btrfs COW/zstd extent flush bugs (aria2 errorCode 17 / SIGABRT on Pause)
+        // by delegating allocation and write caching to the OS kernel page cache.
+        "--file-allocation=none".to_string(),
+        "--save-session-interval=10".to_string(),
+        "--continue=true".to_string(),
+        "--split=32".to_string(),
+        "--max-connection-per-server=16".to_string(),
+        "--min-split-size=1M".to_string(),
+        "--disk-cache=0".to_string(),
+        "--piece-length=1M".to_string(),
+        "--stream-piece-selector=inorder".to_string(),
+        format!("--stop-with-process={}", current_pid),
+        format!("--save-session={}", session_file.to_string_lossy()),
+        format!("--input-file={}", session_file.to_string_lossy()),
+        format!("--conf-path={}", rpc_conf_path.to_string_lossy()),
+        "--user-agent=Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36".to_string(),
+    ];
+    if let Some(d) = download_dir {
+        aria2_args.push(format!("--dir={}", d.to_string_lossy()));
+    }
+    aria2_args
+}
+
 pub(crate) fn start_aria2_daemon(
     app: &tauri::AppHandle,
     error_state: &Aria2ErrorState,
@@ -564,14 +601,11 @@ pub(crate) fn start_aria2_daemon(
         }
     };
 
-    let port_arg = format!("--rpc-listen-port={}", aria2_port);
-
-    let dir_arg = app
+    let download_dir = app
         .path()
         .download_dir()
         .ok()
-        .filter(|d| !d.as_os_str().is_empty())
-        .map(|d| format!("--dir={}", d.to_string_lossy()));
+        .filter(|d| !d.as_os_str().is_empty());
 
     let app_local_data_dir = app.path().app_local_data_dir().map_err(|err| {
         log::error!("Failed to resolve app_local_data_dir: {}", err);
@@ -601,8 +635,6 @@ pub(crate) fn start_aria2_daemon(
     } else {
         ensure_file_mode_0600(&session_file);
     }
-    let session_arg = format!("--save-session={}", session_file.to_string_lossy());
-    let input_file_arg = format!("--input-file={}", session_file.to_string_lossy());
 
     // Keep rpc-secret off process argv by writing it to a 0600 temp conf file.
     let current_pid = std::process::id();
@@ -620,35 +652,14 @@ pub(crate) fn start_aria2_daemon(
     if let Ok(mut guard) = conf_cleanup.lock() {
         *guard = Some(rpc_conf_path.clone());
     }
-    let conf_arg = format!("--conf-path={}", rpc_conf_path.to_string_lossy());
 
-    let stop_with_process_arg = format!("--stop-with-process={}", current_pid);
-
-    let mut aria2_args: Vec<String> = vec![
-        "--enable-rpc".to_string(),
-        "--rpc-listen-all=false".to_string(),
-        port_arg,
-        "--check-certificate=true".to_string(),
-        // Avoid Btrfs COW/zstd extent flush bugs (aria2 errorCode 17 / SIGABRT on Pause)
-        // by delegating allocation and write caching to the OS kernel page cache.
-        "--file-allocation=none".to_string(),
-        "--save-session-interval=10".to_string(),
-        "--continue=true".to_string(),
-        "--split=32".to_string(),
-        "--max-connection-per-server=16".to_string(),
-        "--min-split-size=1M".to_string(),
-        "--disk-cache=0".to_string(),
-        "--piece-length=1M".to_string(),
-        "--stream-piece-selector=inorder".to_string(),
-        stop_with_process_arg,
-        session_arg,
-        input_file_arg,
-        conf_arg,
-        "--user-agent=Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36".to_string(),
-    ];
-    if let Some(d) = dir_arg {
-        aria2_args.push(d);
-    }
+    let aria2_args = build_aria2_args(
+        aria2_port,
+        current_pid,
+        &session_file,
+        &rpc_conf_path,
+        download_dir.as_deref(),
+    );
 
     let binary_choice = select_aria2_binary();
     if let Some(log_buf) = app.try_state::<crate::diagnostics::DiagnosticsLogBuffer>() {
@@ -1150,5 +1161,21 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(temp_dir);
+    }
+
+    #[test]
+    fn test_build_aria2_args_disables_torrent_and_metalink_following() {
+        let args = build_aria2_args(
+            6801,
+            1234,
+            Path::new("/tmp/session.txt"),
+            Path::new("/tmp/aria2-rpc-1234.conf"),
+            Some(Path::new("/tmp/downloads")),
+        );
+        assert!(args.iter().any(|a| a == "--follow-torrent=false"));
+        assert!(args.iter().any(|a| a == "--follow-metalink=false"));
+        assert!(args.iter().any(|a| a == "--check-certificate=true"));
+        assert!(args.iter().any(|a| a == "--rpc-listen-all=false"));
+        assert!(args.iter().any(|a| a == "--dir=/tmp/downloads"));
     }
 }
