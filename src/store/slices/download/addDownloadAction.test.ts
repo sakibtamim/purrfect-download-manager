@@ -11,6 +11,7 @@ vi.mock('@tauri-apps/api/core', () => ({
 vi.mock('@/lib/aria2Client', () => ({
   aria2Client: {
     addUri: vi.fn().mockResolvedValue('gid-1'),
+    addDownloadGuarded: vi.fn().mockResolvedValue('gid-1'),
     getGlobalOption: vi.fn().mockResolvedValue({ dir: '/tmp' }),
   },
 }));
@@ -25,13 +26,8 @@ describe('addDownloadAction - fail-closed proxy resolution', () => {
     delete (globalThis as unknown as { window?: unknown }).window;
   });
 
-  it('rejects download and does not call aria2Client.addUri when resolve_aria2_proxy_options fails', async () => {
-    vi.mocked(coreApi.invoke).mockImplementation(async (cmd) => {
-      if (cmd === 'resolve_aria2_proxy_options') {
-        throw new Error('Proxy forwarder failed');
-      }
-      return undefined;
-    });
+  it('rejects download when addDownloadGuarded fails closed (e.g. proxy or SSRF error)', async () => {
+    vi.mocked(aria2Client.addDownloadGuarded).mockRejectedValueOnce(new Error('Proxy forwarder failed'));
 
     const ctx = {
       set: vi.fn(),
@@ -86,6 +82,12 @@ describe('addDownloadAction - fail-closed proxy resolution', () => {
       resolveUniqueFilename: vi.fn(async (name: string) => ({ uniqueName: name })),
     } as unknown as DownloadSliceContext;
 
+    const capturedCalls: Array<{ url: string; dir?: string; out?: string }> = [];
+    vi.mocked(aria2Client.addDownloadGuarded).mockImplementationOnce(async (params) => {
+      capturedCalls.push({ url: params.url, dir: params.dir, out: params.out });
+      return 'gid-skip-route';
+    });
+
     const addDownload = createAddDownloadAction(ctx);
     await addDownload(
       'https://example.com/archive.zip',
@@ -100,10 +102,13 @@ describe('addDownloadAction - fail-closed proxy resolution', () => {
       { skipAutoRoute: true }
     );
 
-    expect(aria2Client.addUri).toHaveBeenCalledWith(
-      ['https://example.com/archive.zip'],
-      expect.objectContaining({ dir: '/downloads/default' })
-    );
+    expect(capturedCalls).toEqual([
+      {
+        url: 'https://example.com/archive.zip',
+        dir: '/downloads/default',
+        out: 'archive.zip',
+      },
+    ]);
   });
 
   it('re-evaluates target directory after HEAD resolves Content-Disposition filename', async () => {
@@ -147,12 +152,21 @@ describe('addDownloadAction - fail-closed proxy resolution', () => {
       resolveUniqueFilename: vi.fn(async (name: string) => ({ uniqueName: name })),
     } as unknown as DownloadSliceContext;
 
+    const capturedCalls: Array<{ url: string; dir?: string; out?: string }> = [];
+    vi.mocked(aria2Client.addDownloadGuarded).mockImplementationOnce(async (params) => {
+      capturedCalls.push({ url: params.url, dir: params.dir, out: params.out });
+      return 'gid-head-route';
+    });
+
     const addDownload = createAddDownloadAction(ctx);
     await addDownload('https://example.com/download?id=42', []);
 
-    expect(aria2Client.addUri).toHaveBeenCalledWith(
-      ['https://example.com/download?id=42'],
-      expect.objectContaining({ dir: '/downloads/tarballs', out: 'installer.tar.gz' })
-    );
+    expect(capturedCalls).toEqual([
+      {
+        url: 'https://example.com/download?id=42',
+        dir: '/downloads/tarballs',
+        out: 'installer.tar.gz',
+      },
+    ]);
   });
 });

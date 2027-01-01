@@ -274,7 +274,7 @@ describe('Persistent completed download rehydration across app restarts', () => 
     const cachedMissing = await metaStore.get<{ fileMissing?: boolean }>('missing-1');
     expect(cachedMissing?.fileMissing).toBe(true);
 
-    const addSpy = vi.spyOn(aria2Client, 'addUri').mockResolvedValue('new-gid-99');
+    const addSpy = vi.spyOn(aria2Client, 'addDownloadGuarded').mockResolvedValue('new-gid-99');
     await useTestStore.getState().redownload('missing-1');
     expect(addSpy).toHaveBeenCalled();
     expect(await metaStore.get('missing-1')).toBeNull();
@@ -356,13 +356,13 @@ describe('Persistent completed download rehydration across app restarts', () => 
     const useTestStore = createDownloadTestStore();
     await useTestStore.getState().fetchDownloads();
 
-    const addSpy = vi.spyOn(aria2Client, 'addUri').mockResolvedValue('new-gid-101');
+    const addSpy = vi.spyOn(aria2Client, 'addDownloadGuarded').mockResolvedValue('new-gid-101');
     await useTestStore.getState().redownload('corrupt-or-webpage-gid');
 
     expect(addSpy).toHaveBeenCalledWith(
-      ['http://new.circleftp.net/download/movie.mkv'],
       expect.objectContaining({
-        header: expect.arrayContaining([
+        url: 'http://new.circleftp.net/download/movie.mkv',
+        headers: expect.arrayContaining([
           'Cookie: session=secret123',
           'Referer: http://new.circleftp.net/content/106296',
         ]),
@@ -406,7 +406,7 @@ describe('Persistent completed download rehydration across app restarts', () => 
 
   it('addDownload stores downloadUrl and headers in metaStore', async () => {
     const metaStore = await getMetaStore();
-    vi.spyOn(aria2Client, 'addUri').mockResolvedValue('new-gid-meta-check');
+    vi.spyOn(aria2Client, 'addDownloadGuarded').mockResolvedValue('new-gid-meta-check');
 
     const useTestStore = createDownloadTestStore();
     await useTestStore.getState().addDownload(

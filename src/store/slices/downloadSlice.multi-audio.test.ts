@@ -163,8 +163,8 @@ describe('multi-audio stream muxing, language metadata, and lifecycle', () => {
     });
 
     const addUriCalls: Array<{ uris: string[]; options?: Record<string, unknown> }> = [];
-    vi.spyOn(aria2Client, 'addUri').mockImplementation(async (uris, options) => {
-      addUriCalls.push({ uris, options: options as Record<string, unknown> });
+    vi.spyOn(aria2Client, 'addDownloadGuarded').mockImplementation(async (params) => {
+      addUriCalls.push({ uris: [params.url], options: { out: params.out, dir: params.dir } });
       return `gid-${addUriCalls.length}`;
     });
 
