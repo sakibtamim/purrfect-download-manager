@@ -138,7 +138,6 @@ export function createAddDownloadAction(ctx: DownloadSliceContext) {
     }
 
     const extraOptions: Record<string, string> = {
-      'check-certificate': 'true',
       split: String(split),
       'max-connection-per-server': String(maxConnectionPerServer),
       'min-split-size': minSplitSize,
@@ -341,7 +340,6 @@ export function createAddDownloadAction(ctx: DownloadSliceContext) {
                 headers: subHeaders,
                 dir: targetDir || undefined,
                 out: subFilename,
-                extraOptions: { 'check-certificate': 'true' },
               });
               const iso = sub.iso639_2 ? toIso639_2(sub.iso639_2) : toIso639_2(sub.lang);
               subtitleTracksMeta.push({
@@ -397,7 +395,6 @@ export function createAddDownloadAction(ctx: DownloadSliceContext) {
                 headers: subHeaders,
                 dir: targetDir || undefined,
                 out: subFilename,
-                extraOptions: { 'check-certificate': 'true' },
               });
             } catch (subErr) {
               console.warn(`Failed to enqueue sidecar subtitle (${sub.lang}):`, subErr);
@@ -653,7 +650,6 @@ export function createAddDownloadAction(ctx: DownloadSliceContext) {
                 headers: subHeaders,
                 dir: targetDir || undefined,
                 out: subFilename,
-                extraOptions: { 'check-certificate': 'true' },
               });
             } catch (subErr) {
               console.warn(`Failed to enqueue sidecar subtitle (${sub.lang}):`, subErr);

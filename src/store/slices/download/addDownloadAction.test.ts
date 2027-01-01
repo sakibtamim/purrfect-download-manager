@@ -82,9 +82,19 @@ describe('addDownloadAction - fail-closed proxy resolution', () => {
       resolveUniqueFilename: vi.fn(async (name: string) => ({ uniqueName: name })),
     } as unknown as DownloadSliceContext;
 
-    const capturedCalls: Array<{ url: string; dir?: string; out?: string }> = [];
+    const capturedCalls: Array<{
+      url: string;
+      dir?: string;
+      out?: string;
+      extraOptions?: Record<string, string>;
+    }> = [];
     vi.mocked(aria2Client.addDownloadGuarded).mockImplementationOnce(async (params) => {
-      capturedCalls.push({ url: params.url, dir: params.dir, out: params.out });
+      capturedCalls.push({
+        url: params.url,
+        dir: params.dir,
+        out: params.out,
+        extraOptions: params.extraOptions,
+      });
       return 'gid-skip-route';
     });
 
@@ -102,13 +112,24 @@ describe('addDownloadAction - fail-closed proxy resolution', () => {
       { skipAutoRoute: true }
     );
 
-    expect(capturedCalls).toEqual([
-      {
-        url: 'https://example.com/archive.zip',
-        dir: '/downloads/default',
-        out: 'archive.zip',
-      },
+    const allowedKeys = new Set([
+      'split',
+      'max-connection-per-server',
+      'min-split-size',
+      'stream-piece-selector',
+      'max-download-limit',
+      'continue',
+      'auto-file-renaming',
+      'allow-overwrite',
     ]);
+    expect(capturedCalls).toHaveLength(1);
+    expect(capturedCalls[0].url).toBe('https://example.com/archive.zip');
+    expect(capturedCalls[0].dir).toBe('/downloads/default');
+    expect(capturedCalls[0].out).toBe('archive.zip');
+    expect(Object.keys(capturedCalls[0].extraOptions ?? {})).not.toContain('check-certificate');
+    expect(
+      Object.keys(capturedCalls[0].extraOptions ?? {}).every((k) => allowedKeys.has(k))
+    ).toBe(true);
   });
 
   it('re-evaluates target directory after HEAD resolves Content-Disposition filename', async () => {
