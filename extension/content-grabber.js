@@ -149,92 +149,97 @@
     return rawUrl.replace(/[.,;:!?)'"\]]+$/, "");
   }
 
-  function isElementVisible(el) {
-    if (!el) return false;
-    if (el.hidden) return false;
-    if (typeof el.getAttribute === "function" && el.getAttribute("aria-hidden") === "true") {
-      return false;
-    }
-    if (typeof el.checkVisibility === "function") {
-      try {
-        if (!el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })) return false;
-      } catch {
-        // ignore unsupported option errors
-      }
-    }
-    if (el.style && typeof el.style === "object") {
-      if (
-        el.style.display === "none" ||
-        el.style.visibility === "hidden" ||
-        el.style.visibility === "collapse" ||
-        el.style.opacity === "0"
-      ) {
-        return false;
-      }
-    }
-    if (typeof window !== "undefined" && typeof window.getComputedStyle === "function") {
-      try {
-        const style = window.getComputedStyle(el);
-        if (style) {
-          if (
-            style.display === "none" ||
-            style.visibility === "hidden" ||
-            style.visibility === "collapse" ||
-            parseFloat(style.opacity) === 0
-          ) {
+  const FORMAT_AND_BIDI_REGEX = /[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff\p{Cf}]+/gu;
+  const isElementVisible =
+    typeof contentApi.isElementVisible === "function"
+      ? contentApi.isElementVisible
+      : (el) => {
+          if (!el || el.hidden) return false;
+          if (typeof el.getAttribute === "function" && el.getAttribute("aria-hidden") === "true") {
             return false;
           }
-        }
-      } catch {
-        // ignore
-      }
+          if (typeof el.checkVisibility === "function") {
+            try {
+              if (!el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })) return false;
+            } catch { /* ignore */ }
+          }
+          if (el.style && typeof el.style === "object") {
+            if (
+              el.style.display === "none" ||
+              el.style.visibility === "hidden" ||
+              el.style.visibility === "collapse" ||
+              el.style.opacity === "0"
+            ) {
+              return false;
+            }
+          }
+          if (typeof window !== "undefined" && typeof window.getComputedStyle === "function") {
+            try {
+              const s = window.getComputedStyle(el);
+              if (
+                s &&
+                (s.display === "none" ||
+                  s.visibility === "hidden" ||
+                  s.visibility === "collapse" ||
+                  parseFloat(s.opacity) === 0)
+              ) {
+                return false;
+              }
+            } catch { /* ignore */ }
+          }
+          if (typeof el.getBoundingClientRect === "function") {
+            try {
+              const r = el.getBoundingClientRect();
+              if (r && typeof r.width === "number" && typeof r.height === "number" && r.width <= 0 && r.height <= 0) {
+                return false;
+              }
+            } catch { /* ignore */ }
+          }
+          return true;
+        };
+
+  function collectExtRiskReasons(rawCandidate, targetSet) {
+    if (!rawCandidate || typeof rawCandidate !== "string") return;
+    const base = (rawCandidate.split(/[/\\]/).pop() || "")
+      .split(/[?#]/)[0]
+      .replace(FORMAT_AND_BIDI_REGEX, "")
+      .trim()
+      .replace(/[.\s]+$/, "")
+      .toLowerCase();
+    const parts = base.split(".").filter(Boolean);
+    if (parts.length < 2) return;
+    const lastExt = parts[parts.length - 1];
+    const prevExt = parts.length >= 3 ? parts[parts.length - 2] : "";
+    let matched = false;
+    if (RISKY_EXECUTABLE_EXTS.has(lastExt)) {
+      targetSet.add("executable");
+      matched = true;
+    } else if (RISKY_SCRIPT_EXTS.has(lastExt)) {
+      targetSet.add("script");
+      matched = true;
+    } else if (RISKY_SHORTCUT_EXTS.has(lastExt)) {
+      targetSet.add("shortcut");
+      matched = true;
+    } else if (RISKY_DISK_OR_DOC_EXTS.has(lastExt)) {
+      targetSet.add("disk-image-or-macro");
+      matched = true;
     }
-    if (typeof el.getBoundingClientRect === "function") {
-      try {
-        const rect = el.getBoundingClientRect();
-        if (
-          rect &&
-          typeof rect.width === "number" &&
-          typeof rect.height === "number" &&
-          rect.width <= 0 &&
-          rect.height <= 0
-        ) {
-          return false;
-        }
-      } catch {
-        // ignore
-      }
+    if (matched && prevExt && DECOY_EXTS.has(prevExt)) {
+      targetSet.add("double-extension");
     }
-    return true;
   }
 
   function classifyRiskyUrl(rawUrl, filenameHint) {
-    const candidate =
-      (typeof filenameHint === "string" && filenameHint.trim()) ||
-      extractFilenameFromUrl(rawUrl) ||
-      "";
-    const base = (candidate.split(/[/\\]/).pop() || "").split(/[?#]/)[0].trim().toLowerCase();
-    const parts = base.split(".").filter(Boolean);
-    const reasons = [];
-    if (parts.length >= 2) {
-      const lastExt = parts[parts.length - 1];
-      const prevExt = parts.length >= 3 ? parts[parts.length - 2] : "";
-      const isRisky =
-        RISKY_EXECUTABLE_EXTS.has(lastExt) ||
-        RISKY_SCRIPT_EXTS.has(lastExt) ||
-        RISKY_SHORTCUT_EXTS.has(lastExt) ||
-        RISKY_DISK_OR_DOC_EXTS.has(lastExt);
-      if (isRisky) {
-        if (RISKY_EXECUTABLE_EXTS.has(lastExt)) reasons.push("executable");
-        else if (RISKY_SCRIPT_EXTS.has(lastExt)) reasons.push("script");
-        else if (RISKY_SHORTCUT_EXTS.has(lastExt)) reasons.push("shortcut");
-        else reasons.push("disk-image-or-macro");
-        if (prevExt && DECOY_EXTS.has(prevExt)) {
-          reasons.push("double-extension");
-        }
-      }
+    const reasons = new Set();
+    if (filenameHint && typeof filenameHint === "string") {
+      collectExtRiskReasons(filenameHint, reasons);
     }
-    return { risky: reasons.length > 0, riskReasons: reasons };
+    const urlFilename = extractFilenameFromUrl(rawUrl);
+    if (urlFilename) {
+      collectExtRiskReasons(urlFilename, reasons);
+    }
+    const list = Array.from(reasons);
+    return { risky: list.length > 0, riskReasons: list };
   }
 
   function addUniqueUrl(list, seen, rawUrl, filenameHint) {
@@ -791,6 +796,9 @@
     }
     for (const source of document.querySelectorAll("source[src]")) {
       if (items.length >= MAX_EXTRACTED_URLS) break;
+      const parentMedia =
+        typeof source.closest === "function" ? source.closest("video, audio") : source.parentElement;
+      if (parentMedia && !isElementVisible(parentMedia)) continue;
       const typeAttr = (source.getAttribute("type") || "").toLowerCase();
       const hint = typeAttr.startsWith("video/")
         ? "video"

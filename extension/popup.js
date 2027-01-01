@@ -307,7 +307,12 @@ document.addEventListener("DOMContentLoaded", async () => {
     for (const candidate of [...sniffed, ...scannedItems]) {
       if (!candidate || !candidate.url || seen.has(candidate.url)) continue;
       seen.add(candidate.url);
-      items.push({ url: candidate.url, filename: candidate.filename || "" });
+      const entry = { url: candidate.url, filename: candidate.filename || "" };
+      if (candidate.risky) entry.risky = true;
+      if (Array.isArray(candidate.riskReasons) && candidate.riskReasons.length > 0) {
+        entry.riskReasons = candidate.riskReasons;
+      }
+      items.push(entry);
     }
     if (items.length === 0) {
       grabLinksBtn.disabled = false;
@@ -318,7 +323,8 @@ document.addEventListener("DOMContentLoaded", async () => {
 
     const batchRes = await sendRuntimeMessage({
       type: "DOWNLOAD_BATCH",
-      urls: items.map((item) => ({ url: item.url, filename: item.filename })),
+      tabId: activeTab.id,
+      urls: items,
       referrer: scanRes.pageUrl || activeTab.url || "",
       pageUrl: scanRes.pageUrl || activeTab.url || "",
     });

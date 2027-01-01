@@ -317,10 +317,20 @@
     selectionTimer = setTimeout(evaluateSelection, SELECTION_DEBOUNCE_MS);
   }
 
+  let lastTrustedInteractionAt = 0;
+
+  document.addEventListener(
+    "pointerdown",
+    (event) => {
+      if (event && event.isTrusted) lastTrustedInteractionAt = Date.now();
+    },
+    true
+  );
   document.addEventListener(
     "mouseup",
     (event) => {
       if (!event || !event.isTrusted) return;
+      lastTrustedInteractionAt = Date.now();
       scheduleSelectionCheck();
     },
     true
@@ -329,11 +339,25 @@
     "keyup",
     (event) => {
       if (!event || !event.isTrusted) return;
+      lastTrustedInteractionAt = Date.now();
       scheduleSelectionCheck();
     },
     true
   );
-  document.addEventListener("selectionchange", scheduleSelectionCheck);
+  document.addEventListener("selectionchange", () => {
+    const userActive =
+      (typeof navigator !== "undefined" && Boolean(navigator.userActivation?.isActive)) ||
+      Date.now() - lastTrustedInteractionAt < 1500;
+    if (!userActive) {
+      const sel = typeof window.getSelection === "function" ? window.getSelection() : null;
+      if (!sel || sel.isCollapsed || sel.rangeCount === 0) {
+        overlay.resetDismissedSelection();
+        overlay.hideSelectionChip();
+      }
+      return;
+    }
+    scheduleSelectionCheck();
+  });
 
   function evaluatePointerAt(x, y) {
     if (!mediaOverlayEnabled || isCurrentHostMuted()) return;
@@ -462,6 +486,7 @@
     "click",
     (event) => {
       if (!event || !event.isTrusted) return;
+      lastTrustedInteractionAt = Date.now();
       const { chipHost, mediaHost } = overlay.getHosts();
       if (overlay.isDropdownOpen() && event.target !== mediaHost) {
         overlay.closeDropdown();

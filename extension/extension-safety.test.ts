@@ -14,16 +14,19 @@ function loadBackgroundEnv(options: {
   const mode = options.mode ?? 'chromium';
   const localStore: Record<string, unknown> = {
     pdm_enabled: true,
-    pdm_muted_hosts: [],
+    mutedHosts: [],
     ...(options.localStore ?? {}),
   };
   let messageListener: ((msg: unknown, sender: unknown, sendResponse: (res: unknown) => void) => boolean) | null = null;
   let determiningListener: ((item: Record<string, unknown>, suggest: () => void) => boolean) | null = null;
   let onCreatedListener: ((item: Record<string, unknown>) => Promise<void>) | null = null;
+  let contextMenuListener: ((info: Record<string, unknown>, tab?: Record<string, unknown>) => Promise<void>) | null = null;
   const cancelledIds: number[] = [];
   const erasedIds: number[] = [];
   const cookieQueries: Array<Record<string, unknown>> = [];
   const nativeCalls: Array<Record<string, unknown>> = [];
+  const notifications: Array<Record<string, unknown>> = [];
+  const tabsById = new Map<number, Record<string, unknown>>();
 
   const sendNativeMessage =
     options.sendNativeMessage ??
@@ -31,7 +34,7 @@ function loadBackgroundEnv(options: {
       const msg = payload as Record<string, unknown>;
       nativeCalls.push(msg);
       if (msg.type === 'health') {
-        cb({ ok: true, protocol: 2, running: true });
+        cb({ ok: true, app: 'purrfect-download-manager', protocol: 2, running: true });
       } else {
         cb({ ok: true });
       }
@@ -94,14 +97,26 @@ function loadBackgroundEnv(options: {
       onUpdated: { addListener: () => {} },
       onRemoved: { addListener: () => {} },
       query: async () => [],
+      get: (id: number, cb?: (tab: Record<string, unknown> | undefined) => void) => {
+        const tab = tabsById.get(id);
+        if (cb) {
+          cb(tab);
+          return undefined;
+        }
+        return Promise.resolve(tab);
+      },
     },
     contextMenus: {
       create: () => {},
       removeAll: (cb?: () => void) => cb?.(),
-      onClicked: { addListener: () => {} },
+      onClicked: {
+        addListener: (fn: typeof contextMenuListener) => {
+          contextMenuListener = fn;
+        },
+      },
     },
     downloads,
-    notifications: { create: () => {} },
+    notifications: { create: (opts: Record<string, unknown>) => notifications.push(opts) },
     webRequest: { onHeadersReceived: { addListener: () => {} } },
     scripting: { executeScript: async () => {} },
   };
@@ -123,10 +138,13 @@ function loadBackgroundEnv(options: {
     getMessageListener: () => messageListener!,
     getDeterminingListener: () => determiningListener!,
     getOnCreatedListener: () => onCreatedListener!,
+    getContextMenuListener: () => contextMenuListener!,
+    tabsById,
     cancelledIds,
     erasedIds,
     cookieQueries,
     nativeCalls,
+    notifications,
   };
 }
 
@@ -191,7 +209,7 @@ describe('Phase S1: Safe Browsing danger & interception guards', () => {
   it('skips incognito downloads and mutedHosts', async () => {
     const env = loadBackgroundEnv({
       mode: 'chromium',
-      localStore: { pdm_muted_hosts: ['muted.example'] },
+      localStore: { mutedHosts: ['muted.example'] },
     });
     let suggestCount = 0;
     const listener = env.getDeterminingListener();
@@ -296,12 +314,87 @@ describe('Phase S1: Cookie scoping, SameSite, downgrade & referrer stripping', (
     });
     const collect = cache.collectCookiesForUrl as (u: string, opts?: Record<string, unknown>) => Promise<string>;
     expect(await collect('https://a.example/file', { finalUrl: 'https://b.example/file' })).toBe('');
+    expect(await collect('https://a.example/file', { originalUrl: 'https://a.example/file' })).toBe('sid=123');
+    expect(await collect('https://b.example/file', { originalUrl: 'https://a.example/file' })).toBe('');
+    expect(await collect('http://a.example/file', { originalUrl: 'https://a.example/file' })).toBe('');
     expect(await collect('https://a.example/file', { incognito: true })).toBe('');
+  });
+
+  it('drops cookies on cross-origin and https->http url->finalUrl redirects in onDeterminingFilename', async () => {
+    const env = loadBackgroundEnv({
+      mode: 'chromium',
+      cookiesGetAll: async () => [{ name: 'auth', value: 'secret', sameSite: 'no_restriction' }],
+    });
+    const listener = env.getDeterminingListener();
+    listener({ id: 11, state: 'in_progress', danger: 'safe', url: 'https://start.example/go', finalUrl: 'https://other.example/file.zip', filename: 'file.zip' }, () => {});
+    listener({ id: 12, state: 'in_progress', danger: 'safe', url: 'https://secure.example/go', finalUrl: 'http://secure.example/file.zip', filename: 'file.zip' }, () => {});
+    await new Promise((r) => setTimeout(r, 20));
+    expect(env.cookieQueries).toHaveLength(0);
+    const downloads = env.nativeCalls.filter((c) => c.type === 'download');
+    expect(downloads).toHaveLength(2);
+    expect(downloads.every((d) => !d.cookies)).toBe(true);
+  });
+
+  it('filters unspecified and undefined SameSite cookies on cross-site requests', async () => {
+    const cache = loadBgHashCache({
+      runtime: {},
+      cookies: {
+        getAll: async () => [
+          { name: 'unspec', value: 'u1', sameSite: 'unspecified' },
+          { name: 'missing', value: 'm1' },
+          { name: 'lax', value: 'l1', sameSite: 'lax' },
+          { name: 'strict', value: 's1', sameSite: 'strict' },
+          { name: 'none', value: 'n1', sameSite: 'no_restriction' },
+        ],
+      },
+    });
+    const collect = cache.collectCookiesForUrl as (u: string, opts?: Record<string, unknown>) => Promise<string>;
+    expect(await collect('https://cdn.other.example/file', { initiatorUrl: 'https://site.example/' })).toBe('none=n1');
+  });
+
+  it('preserves/re-classifies risky flags, scopes popup incognito tabId, strips mixed-origin referrer & avoids false contextMenu toast', async () => {
+    const env = loadBackgroundEnv({
+      mode: 'chromium',
+      localStore: { mutedHosts: ['muted.example'] },
+      cookiesGetAll: async () => [{ name: 'sid', value: 'secret', sameSite: 'no_restriction' }],
+    });
+    const send = (msg: unknown, sender: unknown) =>
+      new Promise<Record<string, unknown>>((resolve) => {
+        env.getMessageListener()(msg, sender, (res) => resolve(res as Record<string, unknown>));
+      });
+
+    // Incognito popup batch (tabId 77) skips cookies; mixed-origin batch strips referrer to origin-only even when urls[0] is same-origin
+    env.tabsById.set(77, { id: 77, incognito: true, url: 'https://app.example/page' });
+    await send(
+      {
+        type: 'DOWNLOAD_BATCH',
+        tabId: 77,
+        pageUrl: 'https://app.example/downloads/list',
+        referrer: 'https://app.example/downloads/list?secret=1',
+        urls: [
+          { url: 'https://app.example/invoice.pdf.exe', filename: 'safe.pdf' },
+          { url: 'https://cdn.other.example/archive.zip', filename: 'archive.zip' },
+        ],
+      },
+      { id: 'pdm-test-ext' }
+    );
+    expect(env.cookieQueries).toHaveLength(0);
+    const batchCall = env.nativeCalls.find((c) => c.type === 'download_batch') as Record<string, unknown>;
+    expect(batchCall.referrer).toBe('https://app.example/');
+    const batchUrls = batchCall.urls as Array<Record<string, unknown>>;
+    expect(batchUrls[0].risky).toBe(true);
+    expect(batchUrls[0].riskReasons).toEqual(expect.arrayContaining(['executable', 'double-extension']));
+
+    // Context menu on incognito tab skips cookies and muted host emits zero failure notification
+    await env.getContextMenuListener()({ menuItemId: 'pdm-download', linkUrl: 'https://muted.example/file.zip' }, { id: 77, incognito: true, url: 'https://app.example/' });
+    expect(env.notifications).toHaveLength(0);
+    await env.getContextMenuListener()({ menuItemId: 'pdm-download', linkUrl: 'https://ok.example/file.zip' }, { id: 77, incognito: true, url: 'https://app.example/' });
+    expect(env.cookieQueries).toHaveLength(0);
   });
 });
 
 describe('Phase S1: Anti-poisoning hash cache & privileged message guards', () => {
-  it('rejects cross-origin HASH_FOUND and sender-less HASH_FOUND', () => {
+  it('rejects cross-origin, sender-less, null-origin, subframe, and non-HTTP sender.url HASH_FOUND', () => {
     const env = loadBackgroundEnv();
     const digest = 'b'.repeat(64);
     const listener = env.getMessageListener();
@@ -314,6 +407,21 @@ describe('Phase S1: Anti-poisoning hash cache & privileged message guards', () =
     listener(
       { type: 'HASH_FOUND', url: 'https://victim.example/app.iso', checksum: { algorithm: 'sha256', digest } },
       { id: 'pdm-test-ext' },
+      () => {}
+    );
+    listener(
+      { type: 'HASH_FOUND', url: 'https://victim.example/app.iso', checksum: { algorithm: 'sha256', digest } },
+      { id: 'pdm-test-ext', origin: 'null', url: 'https://victim.example/page', tab: { id: 1, url: 'https://victim.example/page' } },
+      () => {}
+    );
+    listener(
+      { type: 'HASH_FOUND', url: 'https://victim.example/app.iso', checksum: { algorithm: 'sha256', digest } },
+      { id: 'pdm-test-ext', frameId: 2, url: 'https://victim.example/frame', tab: { id: 1, url: 'https://victim.example/page' } },
+      () => {}
+    );
+    listener(
+      { type: 'HASH_FOUND', url: 'https://victim.example/app.iso', checksum: { algorithm: 'sha256', digest } },
+      { id: 'pdm-test-ext', url: 'about:blank', tab: { id: 1, url: 'https://victim.example/page' } },
       () => {}
     );
     expect(env.bg.lookupHash('https://victim.example/app.iso')).toBeNull();
@@ -368,9 +476,23 @@ describe('Phase S1: Filename sanitization (BiDi, control, reserved names, length
     expect(sanitize('report\u202Efdp.exe')).toBe('reportfdp.exe');
     expect(sanitize('file\u200B\u0085\u0007name.zip...   ')).toBe('filename.zip');
     expect(sanitize('CON')).toBe('_CON');
+    expect(sanitize('CON .txt')).toBe('_CON .txt');
+    expect(sanitize('NUL   .exe')).toBe('_NUL   .exe');
     expect(sanitize('nul.txt')).toBe('_nul.txt');
     expect(sanitize('com1.exe')).toBe('_com1.exe');
     expect(sanitize('..')).toBe('');
+
+    const snifferCode = fs.readFileSync(path.join(EXTENSION_DIR, 'bg-media-sniffer.js'), 'utf8');
+    const snifferSb: Record<string, unknown> = {
+      URL, Date, Math, Number, Map, Set, Array, Object, String, Boolean, RegExp,
+      decodeURIComponent, setTimeout: () => 0, clearTimeout: () => {}, console,
+    };
+    snifferSb.globalThis = snifferSb;
+    vm.runInNewContext(snifferCode, snifferSb, { filename: 'bg-media-sniffer.js' });
+    const derive = (snifferSb.__pdmBg as Record<string, (...args: unknown[]) => unknown>).deriveTitleFilename as (
+      t: string, f: string, u: string, m: boolean
+    ) => string;
+    expect(derive('CON\u202E', 'videoplayback.mp4', 'https://cdn.example/videoplayback.mp4', false)).toBe('_CON.mp4');
 
     const longName = `${'x'.repeat(250)}.tar.gz`;
     const sanitizedLong = sanitize(longName);
@@ -451,33 +573,44 @@ describe('Phase S1: Checksum anti-SSRF, hidden trap links, risky URLs, overlay &
         hasAttribute: () => false,
       },
       {
-        href: 'https://dl.example/script.ps1',
+        href: 'https://dl.example/dropper.exe',
         style: {},
-        getAttribute: (a: string) => (a === 'href' ? 'https://dl.example/script.ps1' : null),
+        getAttribute: (a: string) => (a === 'href' ? 'https://dl.example/dropper.exe' : a === 'download' ? 'safe.pdf' : null),
+        hasAttribute: (a: string) => a === 'download',
+      },
+      {
+        href: 'https://dl.example/doc\u202E.ps1 ',
+        style: {},
+        getAttribute: (a: string) => (a === 'href' ? 'https://dl.example/doc\u202E.ps1 ' : null),
         hasAttribute: () => false,
       },
     ];
+    const hiddenSource = {
+      src: 'https://dl.example/hidden.mp4',
+      getAttribute: (a: string) => (a === 'src' ? 'https://dl.example/hidden.mp4' : 'video/mp4'),
+      closest: () => ({ style: { display: 'none' }, hidden: false, getAttribute: () => null }),
+    };
     const sandbox: Record<string, unknown> = {
       URL, Math, Number, Map, Set, Array, Object, String, Boolean, RegExp, Promise,
       decodeURIComponent, console, chrome: { runtime: {} },
       window: { location: { href: 'https://dl.example/', hostname: 'dl.example' }, innerWidth: 1280, innerHeight: 720 },
       document: {
         contentType: 'text/html',
-        querySelectorAll: (sel: string) => (sel === 'a[href]' ? anchors : []),
+        querySelectorAll: (sel: string) =>
+          sel === 'a[href]' ? anchors : sel === 'source[src]' ? [hiddenSource] : [],
       },
     };
     sandbox.globalThis = sandbox;
     vm.runInNewContext(grabberCode, sandbox, { filename: 'content-grabber.js' });
 
     const items = (sandbox.__pdmContent as Record<string, (...args: unknown[]) => unknown>).scanPageLinks() as Array<Record<string, unknown>>;
-    expect(items.map((i) => i.url)).toEqual([
-      'https://dl.example/invoice.pdf.exe',
-      'https://dl.example/script.ps1',
-    ]);
+    expect(items.map((i) => i.filename)).toEqual(['invoice.pdf.exe', 'safe.pdf', 'doc\u202E.ps1']);
     expect(items[0].risky).toBe(true);
     expect(items[0].riskReasons).toEqual(['executable', 'double-extension']);
     expect(items[1].risky).toBe(true);
-    expect(items[1].riskReasons).toEqual(['script']);
+    expect(items[1].riskReasons).toEqual(['executable']);
+    expect(items[2].risky).toBe(true);
+    expect(items[2].riskReasons).toEqual(['script']);
   });
 
   it('isolates media streams across unrelated frames/origins', () => {
@@ -507,6 +640,10 @@ describe('Phase S1: Checksum anti-SSRF, hidden trap links, risky URLs, overlay &
       responseHeaders: [{ name: 'Content-Type', value: 'video/mp4' }, { name: 'Content-Length', value: '300000' }],
     });
 
+    // Cross-origin frameId=0 mismatch must also be rejected (prevents stale/reused frame leak)
+    const topMismatch = sniffer.getTabStreams(50, { frameId: 0, frameOrigin: 'https://other.example' }) as Array<Record<string, unknown>>;
+    expect(topMismatch).toEqual([]);
+
     const top = sniffer.getTabStreams(50, { frameId: 0, frameOrigin: 'https://main.example' }) as Array<Record<string, unknown>>;
     expect(top.map((s) => s.url)).toEqual(['https://cdn.main.example/top.mp4']);
 
@@ -533,11 +670,121 @@ describe('Phase S1: Checksum anti-SSRF, hidden trap links, risky URLs, overlay &
     }
   });
 
-  it('content-overlay guards click handlers with isTrusted and hides on host style tamper mutation', () => {
-    const overlaySrc = fs.readFileSync(path.join(EXTENSION_DIR, 'content-overlay.js'), 'utf8');
-    const contentSrc = fs.readFileSync(path.join(EXTENSION_DIR, 'content.js'), 'utf8');
-    expect(overlaySrc).toContain('attachTamperObserver');
-    expect(overlaySrc).toContain('!e.isTrusted');
-    expect(contentSrc).toContain('!event.isTrusted');
+  it('content-overlay ignores untrusted clicks, allows trusted clicks, and hides/resets host on style tampering', async () => {
+    let capturedShadow: Record<string, unknown> | null = null;
+    const makeEl = (tag: string) => {
+      const attrs = new Map<string, string>();
+      const listeners = new Map<string, Array<(e: unknown) => unknown>>();
+      const classes = new Set<string>();
+      let cssTextVal = '';
+      const el: Record<string, unknown> = {
+        tagName: tag.toUpperCase(),
+        children: [] as Array<Record<string, unknown>>,
+        parentNode: null as unknown,
+        isConnected: false,
+        textContent: '',
+        disabled: false,
+        hidden: false,
+        title: '',
+        classList: {
+          add: (c: string) => classes.add(c),
+          remove: (c: string) => classes.delete(c),
+          toggle: (c: string) => (classes.has(c) ? classes.delete(c) : classes.add(c)),
+          contains: (c: string) => classes.has(c),
+        },
+        style: {
+          get cssText() { return cssTextVal; },
+          set cssText(v: string) { cssTextVal = v; attrs.set('style', v); },
+        },
+        setAttribute: (k: string, v: string) => { attrs.set(k, v); },
+        getAttribute: (k: string) => (attrs.has(k) ? attrs.get(k)! : null),
+        removeAttribute: (k: string) => { attrs.delete(k); },
+        appendChild: (child: Record<string, unknown>) => {
+          child.parentNode = el; child.isConnected = true;
+          (el.children as Array<Record<string, unknown>>).push(child);
+          return child;
+        },
+        addEventListener: (name: string, fn: (e: unknown) => unknown) => {
+          const list = listeners.get(name) || []; list.push(fn); listeners.set(name, list);
+        },
+        dispatchEvent: (event: Record<string, unknown>) => {
+          for (const fn of listeners.get(String(event.type)) || []) fn(event);
+        },
+        attachShadow: () => { capturedShadow = makeEl('shadow-root'); return capturedShadow; },
+      };
+      return el;
+    };
+
+    let observerCb: ((muts: Array<Record<string, unknown>>) => void) | null = null;
+    class MockMutationObserver {
+      constructor(cb: typeof observerCb) { observerCb = cb; }
+      observe() {}
+      disconnect() {}
+    }
+
+    const sent: Array<Record<string, unknown>> = [];
+    const body = makeEl('body');
+    const overlayCode = fs.readFileSync(path.join(EXTENSION_DIR, 'content-overlay.js'), 'utf8');
+    const sandbox: Record<string, unknown> = {
+      URL, Math, Number, Map, Set, Array, Object, String, Boolean, RegExp, Promise,
+      MutationObserver: MockMutationObserver,
+      setTimeout: () => 0, clearTimeout: () => {}, console,
+      window: { location: { href: 'https://site.example/', pathname: '/' }, innerWidth: 1280, innerHeight: 720 },
+      document: { body, documentElement: body, createElement: makeEl },
+      __pdmContent: {
+        clamp: (v: number, min: number, max: number) => Math.max(min, Math.min(max, v)),
+        sendMessageAsync: async (msg: Record<string, unknown>) => { sent.push(msg); return { ok: true }; },
+        buildMediaGrabPayload: () => null,
+        buildStreamGrabPayload: () => null,
+        formatByteSize: () => '1 MB',
+        isPointInsideRect: () => false,
+        isVideoInViewport: () => true,
+        isYtDlpSiteHost: () => false,
+        isYtDlpModeActive: () => false,
+        isDirectMediaDocument: () => false,
+        getCurrentHost: () => 'site.example',
+        getCleanPageTitle: () => 'Test',
+        isOpaqueOrGenericFilename: () => false,
+      },
+    };
+    sandbox.globalThis = sandbox;
+    vm.runInNewContext(overlayCode, sandbox, { filename: 'content-overlay.js' });
+
+    const createMgr = (sandbox.__pdmContent as Record<string, (...args: unknown[]) => unknown>).createOverlayManager as (d: unknown) => Record<string, (...args: unknown[]) => unknown>;
+    const mgr = createMgr({
+      muteCurrentSite: async () => {},
+      getTabStreams: () => [],
+      getActiveMediaEl: () => null,
+      onHoverBarChange: () => {},
+      onDismissMedia: () => {},
+    });
+
+    mgr.showSelectionChipForRange([{ url: 'https://site.example/a.zip', filename: 'a.zip' }], { top: 20, left: 20, bottom: 40, right: 80 });
+    const host = (mgr.getHosts() as unknown as { chipHost: Record<string, unknown> }).chipHost;
+    expect(host).toBeTruthy();
+    expect(capturedShadow).not.toBeNull();
+    expect(observerCb).not.toBeNull();
+
+    // Find chipDownloadBtn: shadow -> [style, chipWrap] -> [pill, tip] -> [downloadBtn, ...]
+    const chipWrap = ((capturedShadow! as Record<string, unknown>).children as Array<Record<string, unknown>>)[1];
+    const pill = (chipWrap.children as Array<Record<string, unknown>>)[0];
+    const downloadBtn = (pill.children as Array<Record<string, unknown>>)[0];
+    const dispatch = downloadBtn.dispatchEvent as (e: Record<string, unknown>) => void;
+
+    dispatch({ type: 'click', isTrusted: false });
+    await Promise.resolve();
+    expect(sent).toHaveLength(0);
+
+    dispatch({ type: 'click', isTrusted: true });
+    await Promise.resolve();
+    expect(sent).toHaveLength(1);
+    expect(sent[0].type).toBe('DOWNLOAD_BATCH');
+
+    // Tamper style -> observer resets host style to canonical baseline and hides overlay
+    const origStyle = (host.getAttribute as (k: string) => string)('style');
+    (host.setAttribute as (k: string, v: string) => void)('style', 'opacity:0;');
+    observerCb!([{ type: 'attributes', attributeName: 'style' }]);
+    expect((host.getAttribute as (k: string) => string)('style')).toBe(origStyle);
+    expect((chipWrap.classList as { contains: (c: string) => boolean }).contains('visible')).toBe(false);
   });
 });

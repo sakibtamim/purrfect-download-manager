@@ -258,7 +258,7 @@
       .replace(/[.\s]+$/, "");
     if (!cleaned || cleaned === "." || cleaned === "..") return "";
     if (cleaned.length > 200) cleaned = cleaned.slice(0, 200).replace(/[.\s]+$/, "");
-    if (/^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\..*)?$/i.test(cleaned)) {
+    if (/^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\s*\..*)?$/i.test(cleaned)) {
       cleaned = `_${cleaned}`.slice(0, 200);
     }
     return cleaned;
@@ -428,7 +428,8 @@
     const urlPath = getUrlPathname(targetUrl);
     const extFromUrl = (urlPath.match(MEDIA_EXT_REGEX) || [])[0] || "";
     const ext = extFromCurrent || extFromUrl || (isManifest ? ".m3u8" : ".mp4");
-    return cleanTitle.toLowerCase().endsWith(ext.toLowerCase()) ? cleanTitle : `${cleanTitle}${ext}`;
+    const out = cleanTitle.toLowerCase().endsWith(ext.toLowerCase()) ? cleanTitle : `${cleanTitle}${ext}`;
+    return sanitizeCleanName(out);
   }
 
   async function mergeCookiesForUrls(targetUrl, _pageUrl, collectCookiesFn) {
@@ -514,6 +515,7 @@
     for (const entry of bucket.streams.values()) {
       if (filterFrameId !== null) {
         const entryFrameId = typeof entry.frameId === "number" ? entry.frameId : 0;
+        if (filterOrigin && entry.origin && entry.origin !== filterOrigin) continue;
         if (filterFrameId === 0) {
           if (entryFrameId !== 0) continue;
         } else {
@@ -660,7 +662,7 @@
     const entryOrigin =
       getOriginSafe(details.documentUrl) ||
       getOriginSafe(details.initiator) ||
-      getOriginSafe(bucket.url) ||
+      (entryFrameId === 0 ? getOriginSafe(bucket.url) : "") ||
       "";
     const entry = {
       url: mergeKey === normalized.url ? normalized.url : (size >= (existing?.size || 0) ? normalized.url : existing.url),

@@ -176,6 +176,7 @@ async function buildEnrichedDownloadPayload(downloadItem) {
   await (typeof hydrateSniffedHashes === "function" ? hydrateSniffedHashes() : Promise.resolve());
   const effectiveUrl = getEffectiveDownloadUrl(downloadItem) || downloadItem.url;
   const cookieString = await collectCookiesForUrl(effectiveUrl, {
+    originalUrl: downloadItem.url,
     storeId: downloadItem.cookieStoreId,
     partitionKey: downloadItem.partitionKey,
     incognito: downloadItem.incognito === true,
@@ -240,6 +241,33 @@ function resolveTrustedPageContext(message, sender) {
   return { pageUrl, referrer: baseUrl || pageUrl };
 }
 
+function getTabById(tabId) {
+  return new Promise((resolve) => {
+    const tabsApi = typeof chrome !== "undefined" ? chrome.tabs : null;
+    if (!tabsApi || typeof tabsApi.get !== "function" || typeof tabId !== "number" || tabId < 0) {
+      resolve(null);
+      return;
+    }
+    try {
+      const maybePromise = tabsApi.get(tabId, (tab) => {
+        if (chrome.runtime?.lastError) {
+          resolve(null);
+          return;
+        }
+        resolve(tab || null);
+      });
+      if (maybePromise && typeof maybePromise.then === "function") {
+        maybePromise.then(
+          (tab) => resolve(tab || null),
+          () => resolve(null)
+        );
+      }
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
 async function handleDownloadBatch(message, sender) {
   await ensureStateLoaded();
   const urls = normalizeBatchUrls(message.urls);
@@ -249,9 +277,20 @@ async function handleDownloadBatch(message, sender) {
 
   const { pageUrl, referrer } = resolveTrustedPageContext(message, sender);
   const pageOrigin = getUrlOrigin(pageUrl);
-  const storeId = sender?.tab?.cookieStoreId;
-  const partitionKey = sender?.partitionKey || sender?.tab?.partitionKey;
-  const incognito = Boolean(sender?.tab?.incognito);
+  let storeId = sender?.tab?.cookieStoreId;
+  let partitionKey = sender?.partitionKey || sender?.tab?.partitionKey;
+  let incognito = Boolean(sender?.tab?.incognito);
+  let failClosedNoCookies = false;
+  if (!sender?.tab && typeof message.tabId === "number") {
+    const tabInfo = await getTabById(message.tabId);
+    if (!tabInfo) {
+      failClosedNoCookies = true;
+    } else {
+      incognito = Boolean(tabInfo.incognito);
+      storeId = tabInfo.cookieStoreId;
+      partitionKey = tabInfo.partitionKey || partitionKey;
+    }
+  }
   const urlCookies = new Map();
   const urlsWithCookies = [];
   let allMatchPageOrigin = Boolean(pageOrigin);
@@ -261,7 +300,7 @@ async function handleDownloadBatch(message, sender) {
     if (!pageOrigin || itemOrigin !== pageOrigin) allMatchPageOrigin = false;
     if (isHttpsDowngrade(referrer, item.url)) hasDowngrade = true;
     let itemCookies = "";
-    if (!incognito || storeId) {
+    if (!failClosedNoCookies && (!incognito || storeId)) {
       if (!urlCookies.has(item.url)) {
         urlCookies.set(
           item.url,
@@ -281,11 +320,12 @@ async function handleDownloadBatch(message, sender) {
     urlsWithCookies.length > 0 &&
     urlsWithCookies.every((entry) => (entry.cookies || "") === (urlsWithCookies[0].cookies || ""));
   const cookies = allMatchPageOrigin && allSameCookies ? (urlsWithCookies[0].cookies || "") : "";
+  const refOrigin = getUrlOrigin(referrer);
   const safeReferrer = hasDowngrade
     ? ""
     : allMatchPageOrigin
       ? referrer
-      : sanitizeReferrer(referrer, urlsWithCookies[0].url);
+      : (refOrigin ? `${refOrigin}/` : "");
   const body = { urls: urlsWithCookies, referrer: safeReferrer, cookies, userAgent: getUserAgent(), pageUrl };
 
   return sendNativeBatch(body, urlsWithCookies.length);
@@ -363,12 +403,12 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message.type === "HASH_FOUND") {
     if (!isHttpUrl(message.url) || !isValidChecksum(message.checksum)) return false;
     if (message.filename !== undefined && typeof message.filename !== "string") return false;
-    const senderUrl =
-      sender.url && isHttpUrl(sender.url)
-        ? sender.url
-        : sender.tab?.url && isHttpUrl(sender.tab.url)
-          ? sender.tab.url
-          : "";
+    if (sender.origin === "null") return false;
+    if (typeof sender.frameId === "number" && sender.frameId !== 0) return false;
+    const hasSenderUrl = typeof sender.url === "string" && sender.url.trim().length > 0;
+    const senderUrl = hasSenderUrl
+      ? sender.url
+      : (sender.tab?.url && isHttpUrl(sender.tab.url) ? sender.tab.url : "");
     const senderOrigin = getUrlOrigin(senderUrl);
     const messageOrigin = getUrlOrigin(message.url);
     if (!senderOrigin || !messageOrigin || messageOrigin !== senderOrigin) return false;
@@ -607,7 +647,10 @@ if (chrome.contextMenus?.onClicked) {
       referrer: tab?.url || "",
       filename: "",
       fileSize: 0,
+      incognito: Boolean(tab?.incognito),
+      cookieStoreId: tab?.cookieStoreId,
+      partitionKey: tab?.partitionKey,
     });
-    if (!result.ok) notifyDownloadFailure(result);
+    if (!result.ok && result.reason !== "skipped_unsafe") notifyDownloadFailure(result);
   });
 }

@@ -9,7 +9,32 @@
   const SESSION_HASHES_KEY = "pdm_sniffed_hashes";
   const SESSION_PERSIST_DEBOUNCE_MS = 150;
 
-  const WINDOWS_RESERVED_NAME_REGEX = /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\..*)?$/i;
+  const WINDOWS_RESERVED_NAME_REGEX = /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\s*\..*)?$/i;
+  const ALLOWED_RISK_REASONS = new Set([
+    "executable",
+    "script",
+    "shortcut",
+    "disk-image-or-macro",
+    "double-extension",
+  ]);
+  const RISKY_EXECUTABLE_EXTS = new Set([
+    "exe", "msi", "msix", "msp", "com", "scr", "pif", "apk", "dmg", "pkg", "deb", "rpm",
+    "appimage", "run", "bin",
+  ]);
+  const RISKY_SCRIPT_EXTS = new Set([
+    "bat", "cmd", "ps1", "psm1", "vbs", "vbe", "js", "jse", "wsf", "wsh", "hta",
+    "sh", "bash", "zsh", "csh", "py", "rb", "pl",
+  ]);
+  const RISKY_SHORTCUT_EXTS = new Set([
+    "lnk", "url", "desktop", "webloc", "applescript", "scpt", "reg", "inf",
+  ]);
+  const RISKY_DISK_OR_DOC_EXTS = new Set([
+    "iso", "img", "vhd", "vhdx", "vmdk", "docm", "xlsm", "pptm", "chm", "jar",
+  ]);
+  const DECOY_EXTS = new Set([
+    "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "rtf", "jpg", "jpeg",
+    "png", "gif", "webp", "svg", "mp3", "mp4", "avi", "mkv", "zip", "rar", "7z",
+  ]);
   const TWO_PART_PUBLIC_SUFFIXES = new Set([
     "co.uk", "org.uk", "gov.uk", "ac.uk", "me.uk", "net.uk",
     "com.au", "net.au", "org.au", "edu.au", "gov.au",
@@ -273,6 +298,53 @@
     return cleaned;
   }
 
+  function extractExtReasons(rawCandidate, targetSet) {
+    if (!rawCandidate || typeof rawCandidate !== "string") return;
+    const base = (rawCandidate.split(/[/\\]/).pop() || "")
+      .split(/[?#]/)[0]
+      .replace(FORMAT_AND_BIDI_REGEX, "")
+      .trim()
+      .replace(/[.\s]+$/, "")
+      .toLowerCase();
+    const parts = base.split(".").filter(Boolean);
+    if (parts.length < 2) return;
+    const lastExt = parts[parts.length - 1];
+    const prevExt = parts.length >= 3 ? parts[parts.length - 2] : "";
+    let matched = false;
+    if (RISKY_EXECUTABLE_EXTS.has(lastExt)) {
+      targetSet.add("executable");
+      matched = true;
+    } else if (RISKY_SCRIPT_EXTS.has(lastExt)) {
+      targetSet.add("script");
+      matched = true;
+    } else if (RISKY_SHORTCUT_EXTS.has(lastExt)) {
+      targetSet.add("shortcut");
+      matched = true;
+    } else if (RISKY_DISK_OR_DOC_EXTS.has(lastExt)) {
+      targetSet.add("disk-image-or-macro");
+      matched = true;
+    }
+    if (matched && prevExt && DECOY_EXTS.has(prevExt)) {
+      targetSet.add("double-extension");
+    }
+  }
+
+  function classifyRiskReasons(rawUrl, filenameHint) {
+    const reasons = new Set();
+    if (filenameHint) extractExtReasons(filenameHint, reasons);
+    if (rawUrl) {
+      try {
+        const seg = new URL(rawUrl).pathname.split("/").pop() || "";
+        let decoded = seg;
+        try { decoded = decodeURIComponent(seg); } catch { /* keep raw */ }
+        extractExtReasons(decoded, reasons);
+      } catch {
+        extractExtReasons(rawUrl, reasons);
+      }
+    }
+    return Array.from(reasons);
+  }
+
   function normalizeBatchUrls(rawUrls) {
     if (!Array.isArray(rawUrls)) return [];
     const seen = new Set();
@@ -296,6 +368,17 @@
       const rawFilename = typeof item === "object" && item !== null ? item.filename : "";
       const cleanName = sanitizeFilename(rawFilename);
       if (cleanName) entry.filename = cleanName;
+
+      const reasonSet = new Set(classifyRiskReasons(cleanUrl, cleanName));
+      if (typeof item === "object" && item !== null && Array.isArray(item.riskReasons)) {
+        for (const r of item.riskReasons) {
+          if (typeof r === "string" && ALLOWED_RISK_REASONS.has(r)) reasonSet.add(r);
+        }
+      }
+      if (reasonSet.size > 0) {
+        entry.risky = true;
+        entry.riskReasons = Array.from(reasonSet);
+      }
       normalized.push(entry);
     }
 
@@ -487,14 +570,10 @@
       }
     }
 
-    // Restrict referrer fallback strictly to same-origin matches
+    // Restrict referrer fallback strictly to targetOrigin matches
     if (referrerParts) {
       const targetOrigin = finalParts?.origin || downloadParts?.origin || "";
-      const downloadOrigin = downloadParts?.origin || "";
-      if (
-        (targetOrigin && referrerParts.origin === targetOrigin) ||
-        (downloadOrigin && referrerParts.origin === downloadOrigin)
-      ) {
+      if (targetOrigin && referrerParts.origin === targetOrigin) {
         const exactRef = getHashEntry(referrerParts.urlKey);
         if (exactRef) return exactRef;
         const pathRef = getHashEntry(referrerParts.pathKey);
@@ -510,6 +589,10 @@
     const opts = options && typeof options === "object" ? options : {};
     // Never read default-store cookies for incognito tabs/downloads
     if (opts.incognito === true && !opts.storeId) return "";
+    if (opts.originalUrl && isHttpUrl(opts.originalUrl)) {
+      if (isHttpsDowngrade(opts.originalUrl, url)) return "";
+      if (getUrlOrigin(opts.originalUrl) !== getUrlOrigin(url)) return "";
+    }
     if (opts.finalUrl && isHttpUrl(opts.finalUrl)) {
       if (isHttpsDowngrade(url, opts.finalUrl)) return "";
       if (getUrlOrigin(url) !== getUrlOrigin(opts.finalUrl)) return "";
@@ -550,7 +633,7 @@
         ? cookies.filter((c) => {
             if (!c) return false;
             const ss = typeof c.sameSite === "string" ? c.sameSite.toLowerCase() : "";
-            return ss !== "strict" && ss !== "lax";
+            return ss === "no_restriction" || ss === "none";
           })
         : cookies;
       if (filtered.length === 0) return "";

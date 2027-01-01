@@ -82,13 +82,38 @@
     );
   }
 
+  const HOST_BASE_STYLE =
+    "all:initial;position:fixed;top:0;left:0;z-index:2147483647;pointer-events:none;";
+
+  function resetHostStyle(host) {
+    if (!host) return;
+    if (host.style) host.style.cssText = HOST_BASE_STYLE;
+    if (typeof host.removeAttribute === "function") host.removeAttribute("class");
+  }
+
+  function isHostStyleTampered(host) {
+    if (!host || typeof window === "undefined" || typeof window.getComputedStyle !== "function") {
+      return false;
+    }
+    try {
+      const s = window.getComputedStyle(host);
+      if (!s) return false;
+      if (s.opacity !== undefined && s.opacity !== "" && parseFloat(s.opacity) < 1) return true;
+      if (s.transform && s.transform !== "none") return true;
+      if (s.clipPath && s.clipPath !== "none") return true;
+      if (s.filter && s.filter !== "none") return true;
+    } catch {
+      // ignore
+    }
+    return false;
+  }
+
   function createOverlayHost(name, cssText) {
     const mountTarget = getOverlayMountTarget();
     if (!mountTarget || typeof document.createElement !== "function") return null;
     const host = document.createElement("div");
     host.setAttribute("data-pdm-overlay", name);
-    host.style.cssText =
-      "all:initial;position:fixed;top:0;left:0;z-index:2147483647;pointer-events:none;";
+    resetHostStyle(host);
     if (typeof host.attachShadow !== "function") return null;
     const root = host.attachShadow({ mode: "closed" });
     const style = document.createElement("style");
@@ -150,7 +175,6 @@
     let dropdownOpen = false;
 
     const getSelectionKey = (urls) => urls.map((u) => u.url).join("|");
-    const TAMPERED_STYLE_REGEX = /\b(?:opacity|transform|clip-path|filter|visibility|display|z-index)\s*:/i;
 
     function detachTamperObserver(kind) {
       if (kind === "chip" && chipTamperObserver) {
@@ -165,15 +189,24 @@
     function attachTamperObserver(host, kind, onTamper) {
       if (!host || typeof MutationObserver !== "function") return;
       detachTamperObserver(kind);
-      const baselineStyle = host.getAttribute("style") || "";
+      resetHostStyle(host);
+      const canonicalStyle =
+        typeof host.getAttribute === "function"
+          ? host.getAttribute("style") || HOST_BASE_STYLE
+          : HOST_BASE_STYLE;
       const observer = new MutationObserver((mutations) => {
         for (const mutation of mutations) {
           if (mutation.type !== "attributes") continue;
-          const currentStyle = host.getAttribute("style") || "";
-          const styleChanged = mutation.attributeName === "style" && currentStyle !== baselineStyle;
-          const classChanged = mutation.attributeName === "class" && Boolean(host.getAttribute("class"));
-          if (styleChanged || classChanged || (styleChanged && TAMPERED_STYLE_REGEX.test(currentStyle))) {
+          const currentStyle =
+            typeof host.getAttribute === "function" ? host.getAttribute("style") || "" : "";
+          const styleChanged = mutation.attributeName === "style" && currentStyle !== canonicalStyle;
+          const classChanged =
+            mutation.attributeName === "class" &&
+            typeof host.getAttribute === "function" &&
+            Boolean(host.getAttribute("class"));
+          if (styleChanged || classChanged) {
             detachTamperObserver(kind);
+            resetHostStyle(host);
             onTamper();
             return;
           }
@@ -353,6 +386,11 @@
 
       chipContainer.style.top = `${Math.round(top)}px`;
       chipContainer.style.left = `${Math.round(left)}px`;
+      resetHostStyle(chipHost);
+      if (isHostStyleTampered(chipHost)) {
+        hideSelectionChip();
+        return;
+      }
       chipContainer.classList.add("visible");
       attachTamperObserver(chipHost, "chip", hideSelectionChip);
     }
@@ -680,6 +718,11 @@
       if (!ensureMediaPill()) return false;
       renderStreamDropdown();
       if (!positionMediaBar(rect)) {
+        hideMediaPill();
+        return false;
+      }
+      resetHostStyle(mediaHost);
+      if (isHostStyleTampered(mediaHost)) {
         hideMediaPill();
         return false;
       }

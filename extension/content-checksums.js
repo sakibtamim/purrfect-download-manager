@@ -444,6 +444,7 @@
     extractFilenameFromUrl,
     resolveHttpUrl,
     isHttpUrl,
+    isElementVisible: isLinkVisible,
     findChecksumForLink,
     sendHash,
     scanForChecksumFiles,
