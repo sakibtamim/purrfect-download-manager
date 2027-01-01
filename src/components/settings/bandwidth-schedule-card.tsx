@@ -99,8 +99,9 @@ export function BandwidthScheduleCard() {
     setError("");
     try {
       await setBandwidthSchedule(nextStored);
+      const hadDraft = editedDraft !== null;
       setEditedDraft((prev) => (prev ? { ...prev, enabled: checked } : null));
-      setSavedNotice(true);
+      if (!hadDraft) setSavedNotice(true);
     } catch (err) {
       setError(formatInvokeError(err, "Failed to update bandwidth scheduler."));
     } finally {

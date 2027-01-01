@@ -26,6 +26,8 @@ const {
   deriveTitleFilename,
   mergeCookiesForUrls,
   getTabStreams,
+  hydrateTabBuckets,
+  hydrateSniffedHashes,
   injectContentScriptsIntoOpenTabs,
   startMediaSniffer,
 } = globalThis.__pdmBg;
@@ -59,6 +61,7 @@ function hydrateState() {
 
 async function ensureStateLoaded() {
   if (!storageHydrated) await hydrateState();
+  await (typeof hydrateSniffedHashes === "function" ? hydrateSniffedHashes() : Promise.resolve());
 }
 
 hydrateState();
@@ -128,6 +131,7 @@ async function getConnectionStatus() {
 }
 
 async function buildEnrichedDownloadPayload(downloadItem) {
+  await (typeof hydrateSniffedHashes === "function" ? hydrateSniffedHashes() : Promise.resolve());
   const cookieString = await collectCookiesForUrl(downloadItem.url);
   const cleanFilename = sanitizeFilename(downloadItem.filename);
   const matchedHash = lookupHash(
@@ -306,9 +310,15 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     const tabId = sender.tab
       ? sender.tab.id
       : (typeof message.tabId === "number" ? message.tabId : undefined);
-    const streams = typeof tabId === "number" && tabId >= 0 ? getTabStreams(tabId) : [];
-    sendResponse({ ok: true, streams });
-    return false;
+    return respondAsync(
+      (typeof hydrateTabBuckets === "function" ? hydrateTabBuckets() : Promise.resolve()).then(
+        () => ({
+          ok: true,
+          streams: typeof tabId === "number" && tabId >= 0 ? getTabStreams(tabId) : [],
+        })
+      ),
+      "Streams failed"
+    );
   }
   if (message.type === "DOWNLOAD_BATCH") {
     return respondAsync(handleDownloadBatch(message, sender), "Batch failed");

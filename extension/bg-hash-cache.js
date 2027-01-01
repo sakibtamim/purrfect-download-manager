@@ -94,14 +94,16 @@
           if (!Array.isArray(item) || item.length !== 2) continue;
           const [key, entry] = item;
           if (typeof key !== "string" || !key || !entry || typeof entry !== "object") continue;
-          if (typeof entry.expiresAt !== "number" || now > entry.expiresAt) continue;
+          if (typeof entry.expiresAt !== "number" || !Number.isFinite(entry.expiresAt) || now > entry.expiresAt) continue;
           if (!isValidChecksum(entry.checksum)) continue;
+          const rawSource = typeof entry.checksum.source === "string" ? entry.checksum.source.trim().slice(0, 32) : "";
+          const ts = entry.checksum.timestamp;
           hydrated.set(key, {
             checksum: {
               algorithm: entry.checksum.algorithm.toLowerCase(),
               digest: entry.checksum.digest.trim().toLowerCase(),
-              source: typeof entry.checksum.source === "string" ? entry.checksum.source.slice(0, 32) : "dom",
-              timestamp: typeof entry.checksum.timestamp === "number" ? entry.checksum.timestamp : now,
+              source: rawSource || "dom",
+              timestamp: typeof ts === "number" && Number.isFinite(ts) && ts >= 0 ? ts : now,
             },
             expiresAt: entry.expiresAt,
           });
@@ -109,7 +111,7 @@
 
         // Merge live entries captured before hydration resolved so nothing new is overwritten.
         for (const [key, entry] of sniffedHashes) {
-          if (!entry || now > entry.expiresAt) continue;
+          if (!entry || typeof entry.expiresAt !== "number" || !Number.isFinite(entry.expiresAt) || now > entry.expiresAt) continue;
           hydrated.delete(key);
           hydrated.set(key, entry);
         }
@@ -267,10 +269,11 @@
   }
 
   function normalizeChecksum(checksum) {
+    const rawSource = typeof checksum.source === "string" ? checksum.source.trim().slice(0, 32) : "";
     return {
       algorithm: checksum.algorithm.toLowerCase(),
       digest: checksum.digest.trim().toLowerCase(),
-      source: typeof checksum.source === "string" ? checksum.source.slice(0, 32) : "dom",
+      source: rawSource || "dom",
       timestamp: Date.now(),
     };
   }

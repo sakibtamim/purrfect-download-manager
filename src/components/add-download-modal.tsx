@@ -114,10 +114,12 @@ export function AddDownloadModal() {
   };
 
   const handleImportFile = async () => {
+    if (busyRef.current) return;
     if (!isTauri()) {
       setFormError("Queue file import is only available in the desktop app.");
       return;
     }
+    busyRef.current = true;
     setIsImporting(true);
     setFormError("");
     try {
@@ -139,6 +141,7 @@ export function AddDownloadModal() {
     } catch (error) {
       setFormError(error instanceof Error ? error.message : String(error));
     } finally {
+      busyRef.current = false;
       setIsImporting(false);
     }
   };

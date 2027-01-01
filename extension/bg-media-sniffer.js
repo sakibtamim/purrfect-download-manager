@@ -498,8 +498,11 @@
       clearTimeout(timer);
       pushTimers.delete(tabId);
     }
-    if (!hydrationDone) clearedDuringHydration.add(tabId);
-    if (tabBuckets.delete(tabId)) {
+    const deleted = tabBuckets.delete(tabId);
+    if (!hydrationDone) {
+      clearedDuringHydration.add(tabId);
+      schedulePersistBuckets();
+    } else if (deleted) {
       schedulePersistBuckets();
     }
   }
@@ -676,12 +679,29 @@
 
     if (chrome.tabs?.onUpdated?.addListener) {
       chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
-        if (!changeInfo || typeof changeInfo.url !== "string") return;
+        if (!changeInfo) return;
+        const hasUrl = typeof changeInfo.url === "string";
+        const isLoading = changeInfo.status === "loading";
+        if (!hydrationDone && (hasUrl || isLoading)) {
+          clearedDuringHydration.add(tabId);
+          const bucket = tabBuckets.get(tabId);
+          if (bucket) {
+            if (hasUrl) {
+              resetBucketForUrl(tabId, bucket, stripUrlHash(changeInfo.url));
+            } else {
+              resetBucketForUrl(tabId, bucket, "");
+            }
+          } else {
+            schedulePersistBuckets();
+          }
+          return;
+        }
+        if (!hasUrl) return;
         const nextBase = stripUrlHash(changeInfo.url);
         const bucket = tabBuckets.get(tabId);
         if (!bucket) return;
         if (!bucket.url) {
-          if (changeInfo.status === "loading") {
+          if (isLoading) {
             resetBucketForUrl(tabId, bucket, nextBase);
           } else {
             bucket.url = nextBase;

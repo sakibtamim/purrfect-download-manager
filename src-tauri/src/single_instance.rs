@@ -201,8 +201,13 @@ fn is_safe_temp_dir(path: &std::path::Path) -> bool {
 
 #[cfg(unix)]
 fn ensure_private_app_dir_0700(dir: &std::path::Path) -> bool {
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
-    if fs::create_dir_all(dir).is_err() {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+    if fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
+        .is_err()
+    {
         return false;
     }
     let Ok(meta) = fs::symlink_metadata(dir) else {
@@ -224,11 +229,11 @@ fn resolve_single_instance_socket_path_from_env(
     home: Option<std::path::PathBuf>,
     temp_dir: std::path::PathBuf,
     uid: u32,
-) -> std::path::PathBuf {
+) -> Result<std::path::PathBuf, String> {
     if let Some(runtime_dir) = xdg_runtime_dir.filter(|p| !p.as_os_str().is_empty() && p.is_dir()) {
         let candidate = runtime_dir.join("com.purrfectsoftwareltd.pdm.sock");
         if fits_unix_socket_path(&candidate) {
-            return candidate;
+            return Ok(candidate);
         }
     }
 
@@ -236,7 +241,7 @@ fn resolve_single_instance_socket_path_from_env(
         let app_dir = data_home.join("com.purrfectsoftwareltd.pdm");
         let candidate = app_dir.join("pdm.sock");
         if fits_unix_socket_path(&candidate) && ensure_private_app_dir_0700(&app_dir) {
-            return candidate;
+            return Ok(candidate);
         }
     }
 
@@ -244,7 +249,7 @@ fn resolve_single_instance_socket_path_from_env(
         let app_dir = home_dir.join(".local/share/com.purrfectsoftwareltd.pdm");
         let candidate = app_dir.join("pdm.sock");
         if fits_unix_socket_path(&candidate) && ensure_private_app_dir_0700(&app_dir) {
-            return candidate;
+            return Ok(candidate);
         }
     }
 
@@ -254,22 +259,34 @@ fn resolve_single_instance_socket_path_from_env(
         && is_safe_temp_dir(&temp_dir)
         && ensure_private_app_dir_0700(&private_temp_dir)
     {
-        return temp_candidate;
+        return Ok(temp_candidate);
     }
 
     let tmp_root = std::path::Path::new("/tmp");
     let private_tmp_dir = tmp_root.join(format!("pdm-ipc-{}", uid));
-    if is_safe_temp_dir(tmp_root) && ensure_private_app_dir_0700(&private_tmp_dir) {
-        return private_tmp_dir.join("pdm.sock");
+    let tmp_candidate = private_tmp_dir.join("pdm.sock");
+    if fits_unix_socket_path(&tmp_candidate)
+        && is_safe_temp_dir(tmp_root)
+        && ensure_private_app_dir_0700(&private_tmp_dir)
+    {
+        return Ok(tmp_candidate);
     }
 
-    let var_tmp_dir = std::path::PathBuf::from(format!("/var/tmp/pdm-ipc-{}", uid));
-    let _ = ensure_private_app_dir_0700(&var_tmp_dir);
-    var_tmp_dir.join("pdm.sock")
+    let var_tmp_root = std::path::Path::new("/var/tmp");
+    let var_tmp_dir = var_tmp_root.join(format!("pdm-ipc-{}", uid));
+    let var_tmp_candidate = var_tmp_dir.join("pdm.sock");
+    if fits_unix_socket_path(&var_tmp_candidate)
+        && is_safe_temp_dir(var_tmp_root)
+        && ensure_private_app_dir_0700(&var_tmp_dir)
+    {
+        return Ok(var_tmp_candidate);
+    }
+
+    Err("Failed to resolve a safe private single-instance IPC socket directory".to_string())
 }
 
 #[cfg(unix)]
-pub(crate) fn resolve_single_instance_socket_path() -> std::path::PathBuf {
+pub(crate) fn resolve_single_instance_socket_path() -> Result<std::path::PathBuf, String> {
     resolve_single_instance_socket_path_from_env(
         std::env::var_os("XDG_RUNTIME_DIR").map(std::path::PathBuf::from),
         std::env::var_os("XDG_DATA_HOME").map(std::path::PathBuf::from),
@@ -623,7 +640,7 @@ pub(crate) fn send_ipc_line_to_path(
 
 #[cfg(unix)]
 pub(crate) fn send_ipc_line(line: &str) -> Result<Option<String>, String> {
-    let socket_path = resolve_single_instance_socket_path();
+    let socket_path = resolve_single_instance_socket_path()?;
     send_ipc_line_to_path(&socket_path, line)
 }
 
@@ -681,8 +698,8 @@ fn verify_peer_uid(stream: &std::os::unix::net::UnixStream) -> bool {
 #[cfg(all(unix, not(target_os = "linux")))]
 fn verify_peer_uid(stream: &std::os::unix::net::UnixStream) -> bool {
     use std::os::unix::io::AsRawFd;
-    let mut uid: libc::uid_t = u32::MAX;
-    let mut gid: libc::gid_t = u32::MAX;
+    let mut uid: libc::uid_t = libc::uid_t::MAX;
+    let mut gid: libc::gid_t = libc::gid_t::MAX;
     let rc = unsafe { libc::getpeereid(stream.as_raw_fd(), &mut uid, &mut gid) };
     if rc != 0 {
         return false;
@@ -799,7 +816,23 @@ pub(crate) enum SingleInstanceStartup {
 pub(crate) fn init_single_instance(
     initial_cli_command: SingleInstanceCommand,
 ) -> SingleInstanceStartup {
-    let socket_path = resolve_single_instance_socket_path();
+    let socket_path = match resolve_single_instance_socket_path() {
+        Ok(path) => path,
+        Err(err) => {
+            log::warn!(
+                "Single-instance guard unavailable, continuing startup: {}",
+                err
+            );
+            eprintln!(
+                "Single-instance guard unavailable, continuing startup: {}",
+                err
+            );
+            return SingleInstanceStartup::Primary {
+                rx: None,
+                cleanup_guard: None,
+            };
+        }
+    };
     match acquire_or_forward_single_instance(&socket_path, initial_cli_command) {
         Ok(SingleInstanceAcquireResult::ForwardedToExisting) => {
             SingleInstanceStartup::ExitAlreadyRunning
@@ -934,7 +967,8 @@ mod tests {
             Some(home_dir.clone()),
             temp_dir.clone(),
             1000,
-        );
+        )
+        .unwrap();
         assert_eq!(p1, runtime_dir.join("com.purrfectsoftwareltd.pdm.sock"));
 
         let p2 = resolve_single_instance_socket_path_from_env(
@@ -943,11 +977,13 @@ mod tests {
             Some(home_dir.clone()),
             temp_dir.clone(),
             1000,
-        );
+        )
+        .unwrap();
         assert_eq!(p2, data_home.join("com.purrfectsoftwareltd.pdm/pdm.sock"));
 
         let p3 =
-            resolve_single_instance_socket_path_from_env(None, None, None, temp_dir.clone(), 1042);
+            resolve_single_instance_socket_path_from_env(None, None, None, temp_dir.clone(), 1042)
+                .unwrap();
         assert_eq!(p3, temp_dir.join("pdm-ipc-1042/pdm.sock"));
         {
             use std::os::unix::fs::PermissionsExt;
@@ -966,8 +1002,16 @@ mod tests {
         fs::create_dir_all(&sym_target).unwrap();
         let sym_ipc = sym_temp.join("pdm-ipc-1042");
         std::os::unix::fs::symlink(&sym_target, &sym_ipc).unwrap();
-        let p4 = resolve_single_instance_socket_path_from_env(None, None, None, sym_temp, 1042);
+        let p4 =
+            resolve_single_instance_socket_path_from_env(None, None, None, sym_temp, 1042).unwrap();
         assert_ne!(p4.parent().unwrap(), sym_ipc.as_path());
+        if let Some(parent) = p4.parent() {
+            if parent == std::path::Path::new("/tmp/pdm-ipc-1042")
+                || parent == std::path::Path::new("/var/tmp/pdm-ipc-1042")
+            {
+                let _ = fs::remove_dir_all(parent);
+            }
+        }
 
         let _ = fs::remove_dir_all(temp_dir);
     }
@@ -1182,7 +1226,8 @@ mod tests {
             None,
             temp_dir.clone(),
             1000,
-        );
+        )
+        .unwrap();
         assert!(fits_unix_socket_path(&resolved));
         assert!(resolved.starts_with(&temp_dir));
 

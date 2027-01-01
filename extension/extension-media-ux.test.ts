@@ -783,4 +783,187 @@ describe('MV3 session persistence for hash cache and iframe mute host', () => {
     expect(blankIframeRes.ok).toBe(true);
     expect(blankIframeRes.host).toBe('parent.site');
   });
+
+  it('cold-start GET_TAB_MEDIA_STREAMS awaits hydrateTabBuckets before replying', async () => {
+    let messageListener: ((msg: unknown, sender: unknown, sendResponse: (res: unknown) => void) => unknown) | null = null;
+    let resolveSessionGet: ((val: Record<string, unknown>) => void) | null = null;
+    const sessionGetPromise = new Promise<Record<string, unknown>>((resolve) => {
+      resolveSessionGet = resolve;
+    });
+
+    const chromeMock = {
+      runtime: {
+        id: 'pdm-test-ext',
+        onMessage: { addListener: (fn: typeof messageListener) => { messageListener = fn; } },
+        onInstalled: { addListener: () => {} },
+        onStartup: { addListener: () => {} },
+      },
+      storage: {
+        local: { get: async () => ({}), set: async () => {} },
+        session: {
+          get: () => sessionGetPromise,
+          set: async () => {},
+        },
+        onChanged: { addListener: () => {} },
+      },
+      tabs: { onUpdated: { addListener: () => {} }, onRemoved: { addListener: () => {} }, query: async () => [] },
+      contextMenus: { create: () => {}, removeAll: (cb?: () => void) => cb?.(), onClicked: { addListener: () => {} } },
+      downloads: { onDeterminingFilename: { addListener: () => {} } },
+      notifications: { create: () => {} },
+      webRequest: { onHeadersReceived: { addListener: () => {} } },
+      scripting: { executeScript: async () => {} },
+    };
+
+    const sandbox: Record<string, unknown> = {
+      URL, Date, Math, Number, Map, Set, Array, Object, String, Boolean, RegExp, Promise,
+      decodeURIComponent, setTimeout: () => 0, clearTimeout: () => {}, console,
+      chrome: chromeMock, navigator: { userAgent: 'Mozilla/5.0 PDMTest' },
+    };
+    sandbox.globalThis = sandbox;
+
+    for (const file of ['bg-hash-cache.js', 'bg-transport.js', 'bg-media-sniffer.js', 'background.js']) {
+      const code = fs.readFileSync(path.join(EXTENSION_DIR, file), 'utf8');
+      vm.runInNewContext(code, sandbox, { filename: file });
+    }
+
+    const responsePromise = new Promise<Record<string, unknown>>((resolve) => {
+      const ret = messageListener!(
+        { type: 'GET_TAB_MEDIA_STREAMS', tabId: 7 },
+        { id: 'pdm-test-ext' },
+        (res) => resolve(res as Record<string, unknown>)
+      );
+      expect(ret).toBe(true);
+    });
+
+    resolveSessionGet!({
+      pdm_sniffer_tab_buckets: [[7, {
+        url: 'https://example.com/watch',
+        streams: [['https://cdn.example/video.mp4', {
+          url: 'https://cdn.example/video.mp4',
+          basePath: 'https://cdn.example/video.mp4',
+          pathname: '/video.mp4',
+          filename: 'video.mp4',
+          kind: 'video',
+          label: 'MP4',
+          contentType: 'video/mp4',
+          size: 123456,
+          isManifest: false,
+          updatedAt: Date.now(),
+        }]],
+      }]],
+    });
+
+    const res = await responsePromise;
+    expect(res.ok).toBe(true);
+    expect(res.streams).toHaveLength(1);
+    expect((res.streams as Array<Record<string, unknown>>)[0].filename).toBe('video.mp4');
+  });
+
+  it('clearTabStreams before hydration completes persists deletion so closed tabs do not resurrect', async () => {
+    let resolveSessionGet: ((val: Record<string, unknown>) => void) | null = null;
+    const sessionGetPromise = new Promise<Record<string, unknown>>((resolve) => {
+      resolveSessionGet = resolve;
+    });
+    const sessionSets: Array<Record<string, unknown>> = [];
+    const scheduledCallbacks: Array<() => void> = [];
+
+    const chromeMock = {
+      runtime: {},
+      storage: {
+        session: {
+          get: () => sessionGetPromise,
+          set: async (items: Record<string, unknown>) => { sessionSets.push(items); },
+        },
+      },
+      tabs: { onUpdated: { addListener: () => {} }, onRemoved: { addListener: () => {} } },
+      webRequest: { onHeadersReceived: { addListener: () => {} } },
+    };
+
+    const code = fs.readFileSync(path.join(EXTENSION_DIR, 'bg-media-sniffer.js'), 'utf8');
+    const sandbox: Record<string, unknown> = {
+      URL, Date, Math, Number, Map, Set, Array, Object, String, Boolean, RegExp, Promise,
+      decodeURIComponent,
+      setTimeout: (fn: () => void) => { scheduledCallbacks.push(fn); return scheduledCallbacks.length; },
+      clearTimeout: () => {},
+      console,
+      chrome: chromeMock,
+    };
+    sandbox.globalThis = sandbox;
+    vm.runInNewContext(code, sandbox, { filename: 'bg-media-sniffer.js' });
+    const sniffer = sandbox.__pdmBg as Record<string, (...args: unknown[]) => unknown>;
+
+    // Clear tab 5 while hydration is still pending and tabBuckets does not yet contain 5.
+    sniffer.clearTabStreams(5);
+    expect(scheduledCallbacks.length).toBeGreaterThan(0);
+
+    resolveSessionGet!({
+      pdm_sniffer_tab_buckets: [[5, {
+        url: 'https://example.com/closed',
+        streams: [['https://cdn.example/closed.mp4', {
+          url: 'https://cdn.example/closed.mp4',
+          basePath: 'https://cdn.example/closed.mp4',
+          pathname: '/closed.mp4',
+          filename: 'closed.mp4',
+          kind: 'video',
+          label: 'MP4',
+          contentType: 'video/mp4',
+          size: 200000,
+          isManifest: false,
+          updatedAt: Date.now(),
+        }]],
+      }]],
+    });
+
+    await sniffer.hydrateTabBuckets();
+    expect(sniffer.getTabStreams(5)).toEqual([]);
+
+    for (const cb of scheduledCallbacks) cb();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(sessionSets.length).toBeGreaterThan(0);
+    expect(sessionSets[sessionSets.length - 1].pdm_sniffer_tab_buckets).toEqual([]);
+  });
+
+  it('bg-hash-cache rejects NaN expiresAt and defaults empty source to "dom"', async () => {
+    const validSha256 = 'a'.repeat(64);
+    const future = Date.now() + 60_000;
+    const chromeMock = {
+      runtime: {},
+      storage: {
+        session: {
+          get: async () => ({
+            pdm_sniffed_hashes: [
+              ['url:https://example.com/nan.iso', {
+                checksum: { algorithm: 'sha256', digest: validSha256, source: 'dom', timestamp: Date.now() },
+                expiresAt: Number.NaN,
+              }],
+              ['url:https://example.com/empty-src.iso', {
+                checksum: { algorithm: 'sha256', digest: validSha256, source: '   ', timestamp: -5 },
+                expiresAt: future,
+              }],
+            ],
+          }),
+          set: async () => {},
+        },
+      },
+    };
+
+    const code = fs.readFileSync(path.join(EXTENSION_DIR, 'bg-hash-cache.js'), 'utf8');
+    const sandbox: Record<string, unknown> = {
+      URL, Date, Math, Number, Map, Set, Array, Object, String, Boolean, RegExp, Promise,
+      decodeURIComponent, setTimeout: () => 0, clearTimeout: () => {}, console,
+      chrome: chromeMock,
+    };
+    sandbox.globalThis = sandbox;
+    vm.runInNewContext(code, sandbox, { filename: 'bg-hash-cache.js' });
+    const cache = sandbox.__pdmBg as Record<string, (...args: unknown[]) => unknown>;
+
+    await cache.hydrateSniffedHashes();
+    expect(cache.lookupHash('https://example.com/nan.iso')).toBeNull();
+    const valid = cache.lookupHash('https://example.com/empty-src.iso') as Record<string, unknown> | null;
+    expect(valid).not.toBeNull();
+    expect(valid?.source).toBe('dom');
+    expect(typeof valid?.timestamp).toBe('number');
+    expect((valid?.timestamp as number) >= 0).toBe(true);
+  });
 });

@@ -716,6 +716,9 @@ fn is_allowed_sidecar_fragment_suffix(suffix: &str) -> bool {
     parts.iter().all(|part| {
         let lower = part.to_ascii_lowercase();
         ALLOWED_SIDECAR_FRAGMENT_EXTS.contains(&lower.as_str())
+            || lower.strip_prefix("part-frag").is_some_and(|digits| {
+                !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+            })
     })
 }
 
@@ -2116,6 +2119,21 @@ mod tests {
         ));
         assert!(is_matching_sidecar_fragment(
             "video.f140.M4A.PART",
+            "video.mp4",
+            "video"
+        ));
+        assert!(is_matching_sidecar_fragment(
+            "video.f137.mp4.part-Frag1",
+            "video.mp4",
+            "video"
+        ));
+        assert!(is_matching_sidecar_fragment(
+            "video.f137.mp4.part-Frag1.part",
+            "video.mp4",
+            "video"
+        ));
+        assert!(!is_matching_sidecar_fragment(
+            "video.f137.mp4.part-FragX",
             "video.mp4",
             "video"
         ));

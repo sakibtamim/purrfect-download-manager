@@ -167,8 +167,9 @@ export function ProxyRoutingCard() {
     setError("");
     try {
       await setProxyConfig(nextStored);
+      const hadDraft = editedDraft !== null;
       setEditedDraft((prev) => (prev ? { ...prev, enabled: checked } : null));
-      setSavedNotice(true);
+      if (!hadDraft) setSavedNotice(true);
     } catch (err) {
       setError(formatInvokeError(err, "Failed to update proxy routing."));
     } finally {
