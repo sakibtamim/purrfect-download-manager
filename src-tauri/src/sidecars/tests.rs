@@ -67,6 +67,48 @@ fn test_sidecar_filename_and_format_id_sanitization() {
 }
 
 #[test]
+fn test_build_ytdlp_proxy_env_sets_all_vars_and_clears_no_proxy() {
+    let env = build_ytdlp_proxy_env("http://127.0.0.1:43210", "tok-secret-123");
+    let expected = "http://pdm:tok-secret-123@127.0.0.1:43210";
+    for key in [
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+    ] {
+        let pair = env.iter().find(|(k, _)| k == key);
+        assert_eq!(pair.map(|(_, v)| v.as_str()), Some(expected));
+    }
+    for key in ["NO_PROXY", "no_proxy"] {
+        let pair = env.iter().find(|(k, _)| k == key);
+        assert_eq!(pair.map(|(_, v)| v.as_str()), Some(""));
+    }
+
+    // Ensure token never appears in CLI args for extract/playlist/download builders
+    let extract_args = build_ytdlp_extract_args_with_options(
+        "https://example.com/watch?v=1",
+        false,
+        &YtdlpExtractOptions::default(),
+    );
+    assert!(!extract_args
+        .iter()
+        .any(|a| a.contains("tok-secret-123") || a == "--proxy"));
+    let dl_args = build_ytdlp_download_args_with_options(
+        "https://example.com/video.m3u8",
+        Path::new("/tmp"),
+        "video.mp4",
+        None,
+        false,
+        &YtdlpDownloadOptions::default(),
+    );
+    assert!(!dl_args
+        .iter()
+        .any(|a| a.contains("tok-secret-123") || a == "--proxy"));
+}
+
+#[test]
 fn test_temp_proxy_config_file_permissions_and_drop() {
     let proxy = crate::proxy::ResolvedProxy {
         id: "test-p".to_string(),

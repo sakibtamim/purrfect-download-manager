@@ -59,9 +59,40 @@ pub(crate) use ytdlp::{
     YtdlpDownloadOptions, YtdlpExtractOptions, YTDLP_MANAGED_BIN_NAME,
 };
 use ytdlp::{
-    concise_stderr, has_node_on_path, has_system_ffmpeg_and_ffprobe, run_sidecar_streaming,
-    run_ytdlp_with_fallback,
+    build_ytdlp_proxy_env, concise_stderr, has_node_on_path, has_system_ffmpeg_and_ffprobe,
+    run_sidecar_streaming, run_ytdlp_with_fallback,
 };
+
+async fn resolve_ytdlp_egress_proxy(
+    app: &tauri::AppHandle,
+    proxy_state: &Arc<crate::proxy::ProxyRouterState>,
+    resolved_proxy: Option<&crate::proxy::ResolvedProxy>,
+) -> Result<(Vec<(String, String)>, Option<TempProxyConfigFile>), String> {
+    if let Some(p) = resolved_proxy {
+        if p.protocol == crate::proxy::ProxyProtocol::Https {
+            let host = p.host.clone();
+            let port = p.port;
+            let allow_local = p.allow_local_proxy;
+            tauri::async_runtime::spawn_blocking(move || {
+                crate::proxy::resolve_checked_upstream_addrs(&host, port, allow_local)
+            })
+            .await
+            .map_err(|e| format!("Proxy DNS validation task failed: {}", e))??;
+            return Ok((
+                Vec::new(),
+                Some(TempProxyConfigFile::create_for_proxy(Some(app), p)?),
+            ));
+        }
+    }
+    let state_arc = Arc::clone(proxy_state);
+    let proxy_owned = resolved_proxy.cloned();
+    let (proxy_url, token) = tauri::async_runtime::spawn_blocking(move || {
+        state_arc.ensure_aria2_egress_proxy(proxy_owned.as_ref())
+    })
+    .await
+    .map_err(|e| format!("Egress proxy startup task failed: {}", e))??;
+    Ok((build_ytdlp_proxy_env(&proxy_url, &token), None))
+}
 
 const MAX_TASK_ID_LEN: usize = 64;
 const MAX_FORMAT_ID_LEN: usize = 64;
@@ -344,20 +375,8 @@ pub async fn ytdlp_extract_info(
     } else {
         parsed_syntax
     };
-    let proxy_config_file = match resolved_proxy.as_ref() {
-        Some(p) => {
-            let host = p.host.clone();
-            let port = p.port;
-            let allow_local = p.allow_local_proxy;
-            tauri::async_runtime::spawn_blocking(move || {
-                crate::proxy::resolve_checked_upstream_addrs(&host, port, allow_local)
-            })
-            .await
-            .map_err(|e| format!("Proxy DNS validation task failed: {}", e))??;
-            Some(TempProxyConfigFile::create_for_proxy(Some(&app), p)?)
-        }
-        None => None,
-    };
+    let (proxy_env, proxy_config_file) =
+        resolve_ytdlp_egress_proxy(&app, proxy_state.inner(), resolved_proxy.as_ref()).await?;
     let cookie_file = match cookies.as_deref() {
         Some(raw) => match format_netscape_cookies(raw, &parsed)? {
             Some(jar) => Some(TempCookieFile::create_for_app(&app, jar.as_bytes())?),
@@ -372,7 +391,7 @@ pub async fn ytdlp_extract_info(
         referrer: referrer.as_deref(),
     };
     let args = build_ytdlp_extract_args_with_options(parsed.as_str(), has_node_on_path(), &options);
-    let output = run_ytdlp_with_fallback(&app, &args, None).await;
+    let output = run_ytdlp_with_fallback(&app, &args, &proxy_env, None).await;
     drop(cookie_file);
     drop(proxy_config_file);
     Ok(output
@@ -399,20 +418,8 @@ pub async fn ytdlp_extract_playlist(
     } else {
         parsed_syntax
     };
-    let proxy_config_file = match resolved_proxy.as_ref() {
-        Some(p) => {
-            let host = p.host.clone();
-            let port = p.port;
-            let allow_local = p.allow_local_proxy;
-            tauri::async_runtime::spawn_blocking(move || {
-                crate::proxy::resolve_checked_upstream_addrs(&host, port, allow_local)
-            })
-            .await
-            .map_err(|e| format!("Proxy DNS validation task failed: {}", e))??;
-            Some(TempProxyConfigFile::create_for_proxy(Some(&app), p)?)
-        }
-        None => None,
-    };
+    let (proxy_env, proxy_config_file) =
+        resolve_ytdlp_egress_proxy(&app, proxy_state.inner(), resolved_proxy.as_ref()).await?;
     let cookie_file = match cookies.as_deref() {
         Some(raw) => match format_netscape_cookies(raw, &parsed)? {
             Some(jar) => Some(TempCookieFile::create_for_app(&app, jar.as_bytes())?),
@@ -432,7 +439,7 @@ pub async fn ytdlp_extract_playlist(
         has_node_on_path(),
         &options,
     )?;
-    let output = run_ytdlp_with_fallback(&app, &args, None).await;
+    let output = run_ytdlp_with_fallback(&app, &args, &proxy_env, None).await;
     drop(cookie_file);
     drop(proxy_config_file);
     Ok(output
@@ -490,19 +497,10 @@ pub async fn ytdlp_download_media_stream(
             .await
             .map_err(|e| format!("DNS validation task failed: {}", e))??;
     }
-    let proxy_config_file = match resolved_proxy.as_ref() {
-        Some(p) => {
-            let host = p.host.clone();
-            let port = p.port;
-            let allow_local = p.allow_local_proxy;
-            tauri::async_runtime::spawn_blocking(move || {
-                crate::proxy::resolve_checked_upstream_addrs(&host, port, allow_local)
-            })
-            .await
-            .map_err(|e| format!("Proxy DNS validation task failed: {}", e))??;
-            Some(TempProxyConfigFile::create_for_proxy(Some(&app), p)?)
-        }
-        None => None,
+    let (proxy_env, proxy_config_file) = if using_range_proxy {
+        (Vec::new(), None)
+    } else {
+        resolve_ytdlp_egress_proxy(&app, proxy_state.inner(), resolved_proxy.as_ref()).await?
     };
     let allowed_roots = crate::fs_ops::resolve_allowed_download_roots(&app);
     let resolved_output_dir = match output_dir
@@ -581,6 +579,7 @@ pub async fn ytdlp_download_media_stream(
     let res = run_ytdlp_with_fallback(
         &app,
         &args,
+        &proxy_env,
         Some((
             &validated_task_id,
             "ytdlp-download-progress",

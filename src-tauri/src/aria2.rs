@@ -569,6 +569,9 @@ fn validate_guarded_extra_option(key: &str, val: &str) -> Result<String, String>
 
 fn is_sensitive_session_header_line(line: &str) -> bool {
     let lower = line.trim_start().to_ascii_lowercase();
+    if lower.starts_with("all-proxy-passwd=") || lower.starts_with("all-proxy-user=") {
+        return true;
+    }
     let Some(rest) = lower.strip_prefix("header=") else {
         return false;
     };
@@ -911,24 +914,19 @@ pub async fn add_download_guarded(
         let proxy_arc = Arc::clone(proxy_state.inner());
         let target_for_proxy = final_url.to_string();
         let proxy_opts = tauri::async_runtime::spawn_blocking(move || {
-            let Some(proxy) = proxy_arc.resolve_for_url(&target_for_proxy)? else {
-                return Ok::<_, String>(None);
-            };
-            let (proxy_url, forwarder_token) = proxy_arc.ensure_aria2_forwarder(&proxy)?;
-            let mut map = Vec::new();
-            map.push(("all-proxy".to_string(), proxy_url));
-            if let Some(token) = forwarder_token {
-                map.push(("all-proxy-user".to_string(), "pdm".to_string()));
-                map.push(("all-proxy-passwd".to_string(), token));
-            }
-            Ok(Some(map))
+            let proxy = proxy_arc.resolve_for_url(&target_for_proxy)?;
+            let (proxy_url, forwarder_token) =
+                proxy_arc.ensure_aria2_egress_proxy(proxy.as_ref())?;
+            Ok::<_, String>(vec![
+                ("all-proxy".to_string(), proxy_url),
+                ("all-proxy-user".to_string(), "pdm".to_string()),
+                ("all-proxy-passwd".to_string(), forwarder_token),
+            ])
         })
         .await
         .map_err(|e| format!("Proxy resolution task failed: {}", e))??;
-        if let Some(pairs) = proxy_opts {
-            for (k, v) in pairs {
-                rpc_opts.insert(k, serde_json::Value::String(v));
-            }
+        for (k, v) in proxy_opts {
+            rpc_opts.insert(k, serde_json::Value::String(v));
         }
     }
 
@@ -1705,7 +1703,7 @@ mod tests {
         let session_path = temp_dir.join("session.txt");
         fs::write(
             &session_path,
-            "https://example.com/file.zip\n  out=file.zip\n  header=Cookie: sid=secret\n  header=Authorization: Bearer tok\n  header=User-Agent: PDM\n",
+            "https://example.com/file.zip\n  out=file.zip\n  header=Cookie: sid=secret\n  header=Authorization: Bearer tok\n  all-proxy-user=pdm\n  all-proxy-passwd=ephemeral-token\n  header=User-Agent: PDM\n",
         )
         .unwrap();
 
@@ -1713,6 +1711,8 @@ mod tests {
         let after = fs::read_to_string(&session_path).unwrap();
         assert!(!after.contains("sid=secret"));
         assert!(!after.contains("Bearer tok"));
+        assert!(!after.contains("ephemeral-token"));
+        assert!(!after.contains("all-proxy-user="));
         assert!(after.contains("header=User-Agent: PDM"));
         assert!(after.contains("out=file.zip"));
 
