@@ -21,6 +21,15 @@ import {
 import { ytdlpClient } from "@/lib/ytdlpClient";
 import type { BatchDownloadItem, StagedDownload } from "@/store/types";
 import { AddDownloadModal } from "@/components/add-download-modal";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import { Button } from "@/components/ui/button";
 
 export function handleAria2ErrorEvent(message: string): void {
   useAppStore.getState().setEngineStatus("error", message);
@@ -219,6 +228,7 @@ async function notifyGrabMediaError(body: string): Promise<void> {
 export interface HandleBrowserGrabMediaOptions {
   inFlightUrls?: Set<string>;
   onExtractionStateChange?: (extracting: boolean) => void;
+  onConfirmUntrustedGrab?: (payload: Record<string, unknown>, targetUrl: string) => void;
 }
 
 /**
@@ -256,6 +266,12 @@ export async function handleBrowserGrabMediaPayload(
 
   if (shouldExtract) {
     const targetUrl = urlIsMediaPage ? safeUrl : pageIsMediaHost ? safePageUrl! : safeUrl;
+    const isAllowlistedHost = isMediaPageUrl(targetUrl);
+    const hasCookies = typeof payload.cookies === "string" && payload.cookies.trim().length > 0;
+    if (!isAllowlistedHost && hasCookies && options?.onConfirmUntrustedGrab) {
+      options.onConfirmUntrustedGrab(payload, targetUrl);
+      return;
+    }
     if (options?.inFlightUrls?.has(targetUrl)) {
       return;
     }
@@ -332,6 +348,10 @@ export function AppInitializer() {
   const pathname = usePathname();
   const setSelectedDownload = useAppStore((state) => state.setSelectedDownload);
   const [extractingMediaCount, setExtractingMediaCount] = useState(0);
+  const [pendingUntrustedGrab, setPendingUntrustedGrab] = useState<{
+    payload: Record<string, unknown>;
+    targetUrl: string;
+  } | null>(null);
 
   useEffect(() => {
     setSelectedDownload(null);
@@ -437,6 +457,10 @@ export function AppInitializer() {
             ? payload.fileSize
             : undefined;
 
+        const validRiskReasons = Array.isArray(payload.riskReasons)
+          ? payload.riskReasons.filter((r): r is string => typeof r === "string")
+          : undefined;
+
         void stageDownload({
           url: safeUrl,
           sourceUrl: safeReferrer || safeUrl,
@@ -444,6 +468,8 @@ export function AppInitializer() {
           filename: typeof payload.filename === "string" ? payload.filename : undefined,
           fileSize: validFileSize,
           checksum: parsePayloadChecksum(payload.checksum),
+          risky: typeof payload.risky === "boolean" ? payload.risky : undefined,
+          riskReasons: validRiskReasons,
         });
       };
 
@@ -461,10 +487,16 @@ export function AppInitializer() {
           if (!item || typeof item !== "object") continue;
           const rec = item as Record<string, unknown>;
           if (typeof rec.url !== "string" || !isSafeHttpUrl(rec.url)) continue;
+          const itemRiskReasons = Array.isArray(rec.riskReasons)
+            ? rec.riskReasons.filter((r): r is string => typeof r === "string")
+            : undefined;
           urls.push({
             url: rec.url.trim(),
             filename: typeof rec.filename === "string" ? rec.filename : undefined,
             cookies: typeof rec.cookies === "string" ? rec.cookies : undefined,
+            checksum: parsePayloadChecksum(rec.checksum),
+            risky: typeof rec.risky === "boolean" ? rec.risky : undefined,
+            riskReasons: itemRiskReasons,
           });
         }
         if (urls.length === 0) return;
@@ -485,6 +517,10 @@ export function AppInitializer() {
           onExtractionStateChange: (extracting) => {
             if (!isRunning) return;
             setExtractingMediaCount((count) => Math.max(0, count + (extracting ? 1 : -1)));
+          },
+          onConfirmUntrustedGrab: (payload, targetUrl) => {
+            if (!isRunning) return;
+            setPendingUntrustedGrab({ payload, targetUrl });
           },
         });
       };
@@ -597,9 +633,49 @@ export function AppInitializer() {
     };
   }, []);
 
+  const handleConfirmUntrustedGrab = (includeCookies: boolean) => {
+    const pending = pendingUntrustedGrab;
+    setPendingUntrustedGrab(null);
+    if (!pending) return;
+    const nextPayload = includeCookies
+      ? pending.payload
+      : { ...pending.payload, cookies: undefined };
+    void handleBrowserGrabMediaPayload(nextPayload, stageDownload, {
+      onExtractionStateChange: (extracting) => {
+        setExtractingMediaCount((count) => Math.max(0, count + (extracting ? 1 : -1)));
+      },
+    });
+  };
+
   return (
     <>
       <AddDownloadModal />
+      {pendingUntrustedGrab && (
+        <Dialog open onOpenChange={(open) => !open && setPendingUntrustedGrab(null)}>
+          <DialogContent className="sm:max-w-[440px] bg-card border-border text-foreground p-5 gap-3">
+            <DialogHeader>
+              <DialogTitle className="text-base font-semibold">Confirm Media Extraction</DialogTitle>
+              <DialogDescription className="text-xs text-muted-foreground">
+                This request asks yt-dlp to extract media from a non-allowlisted site using your browser cookies.
+              </DialogDescription>
+            </DialogHeader>
+            <p className="text-[11px] font-mono break-all rounded-md border border-border bg-muted/40 p-2">
+              {pendingUntrustedGrab.targetUrl}
+            </p>
+            <DialogFooter className="flex flex-wrap items-center justify-end gap-2 pt-2">
+              <Button variant="ghost" size="sm" onClick={() => setPendingUntrustedGrab(null)}>
+                Cancel
+              </Button>
+              <Button variant="outline" size="sm" onClick={() => handleConfirmUntrustedGrab(false)}>
+                Extract Without Cookies
+              </Button>
+              <Button size="sm" onClick={() => handleConfirmUntrustedGrab(true)}>
+                Allow &amp; Extract
+              </Button>
+            </DialogFooter>
+          </DialogContent>
+        </Dialog>
+      )}
       {extractingMediaCount > 0 && (
         <div
           role="status"

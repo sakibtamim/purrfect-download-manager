@@ -175,11 +175,110 @@ const SENSITIVE_HOME_DOTDIRS: &[&str] = &[
 ];
 
 const BLOCKED_OPEN_EXTENSIONS: &[&str] = &[
-    "exe", "bat", "cmd", "com", "msi", "scr", "pif", "ps1", "vbs", "vbe", "js", "jse", "wsf",
-    "wsh", "sh", "bash", "zsh", "ksh", "csh", "desktop", "appimage", "run", "py", "rb", "pl",
-    "php", "jar", "deb", "rpm", "dmg", "pkg", "hta", "lnk", "reg", "msc", "cpl", "html", "htm",
-    "svg", "command", "scpt",
+    "exe",
+    "bat",
+    "cmd",
+    "com",
+    "msi",
+    "msix",
+    "appx",
+    "scr",
+    "pif",
+    "ps1",
+    "vbs",
+    "vbe",
+    "js",
+    "jse",
+    "wsf",
+    "wsh",
+    "sh",
+    "bash",
+    "zsh",
+    "ksh",
+    "csh",
+    "desktop",
+    "appimage",
+    "run",
+    "py",
+    "rb",
+    "pl",
+    "php",
+    "jar",
+    "deb",
+    "rpm",
+    "dmg",
+    "pkg",
+    "hta",
+    "lnk",
+    "reg",
+    "msc",
+    "cpl",
+    "html",
+    "htm",
+    "svg",
+    "command",
+    "scpt",
+    "iso",
+    "img",
+    "vhd",
+    "vhdx",
+    "url",
+    "docm",
+    "xlsm",
+    "pptm",
+    "chm",
+    "webloc",
+    "applescript",
+    "flatpakref",
 ];
+
+fn is_dangerous_magic_bytes(head: &[u8]) -> Option<&'static str> {
+    if head.starts_with(b"\x7fELF") {
+        return Some("ELF executable");
+    }
+    if head.starts_with(b"#!") {
+        return Some("shebang script");
+    }
+    if head.starts_with(b"MZ") {
+        return Some("Windows PE executable");
+    }
+    // Trim optional UTF-8 BOM and leading ASCII whitespace before checking [Desktop Entry]
+    let trimmed = head.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(head);
+    let trimmed = trimmed
+        .iter()
+        .position(|b| !b.is_ascii_whitespace())
+        .map(|idx| &trimmed[idx..])
+        .unwrap_or(&[]);
+    if trimmed.starts_with(b"[Desktop Entry]") {
+        return Some("desktop entry");
+    }
+    None
+}
+
+fn sniff_file_dangerous_payload(path: &std::path::Path) -> Result<Option<&'static str>, String> {
+    use std::io::Read;
+    let mut open_opts = std::fs::OpenOptions::new();
+    open_opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open_opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let mut file = open_opts
+        .open(path)
+        .map_err(|e| format!("Failed to inspect file header: {}", e))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("Failed to stat file header: {}", e))?;
+    if !meta.is_file() {
+        return Err("Permission denied: Target path is not a regular file".to_string());
+    }
+    let mut head = [0u8; 64];
+    let n = file
+        .read(&mut head)
+        .map_err(|e| format!("Failed to read file header: {}", e))?;
+    Ok(is_dangerous_magic_bytes(&head[..n]))
+}
 
 #[cfg(unix)]
 const SAFE_MEDIA_EXTENSIONS: &[&str] = &[
@@ -340,7 +439,7 @@ fn collect_configured_routing_dirs(
     }
 }
 
-fn validate_download_folder_with_home(
+pub(crate) fn validate_download_folder_with_home(
     raw_path: &str,
     home_dir: Option<&std::path::Path>,
     app_dirs: &[std::path::PathBuf],
@@ -532,6 +631,13 @@ fn validate_open_file_path(
                 );
             }
         }
+    }
+
+    if let Some(kind) = sniff_file_dangerous_payload(&canonical)? {
+        return Err(format!(
+            "Permission denied: Refusing to open file containing {} payload",
+            kind
+        ));
     }
 
     Ok(canonical)
@@ -1059,7 +1165,7 @@ fn is_path_inside_dir(path: &std::path::Path, dir: &std::path::Path) -> bool {
     path == canon_dir || path.starts_with(&canon_dir)
 }
 
-fn collect_app_data_dirs(app: &tauri::AppHandle) -> Vec<std::path::PathBuf> {
+pub(crate) fn collect_app_data_dirs(app: &tauri::AppHandle) -> Vec<std::path::PathBuf> {
     let mut dirs = Vec::new();
     for candidate in [
         app.path().app_local_data_dir().ok(),
@@ -1385,6 +1491,51 @@ pub async fn export_queue_file(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_is_dangerous_magic_bytes_and_expanded_blocked_extensions() {
+        assert_eq!(
+            is_dangerous_magic_bytes(b"\x7fELF\x02\x01"),
+            Some("ELF executable")
+        );
+        assert_eq!(
+            is_dangerous_magic_bytes(b"#!/bin/sh\n"),
+            Some("shebang script")
+        );
+        assert_eq!(
+            is_dangerous_magic_bytes(b"MZ\x90\x00"),
+            Some("Windows PE executable")
+        );
+        assert_eq!(
+            is_dangerous_magic_bytes(b"\xEF\xBB\xBF\n  [Desktop Entry]\n"),
+            Some("desktop entry")
+        );
+        assert_eq!(is_dangerous_magic_bytes(b"%PDF-1.7\n"), None);
+        assert_eq!(is_dangerous_magic_bytes(b"\x89PNG\r\n\x1a\n"), None);
+
+        for ext in [
+            "iso",
+            "img",
+            "vhd",
+            "vhdx",
+            "url",
+            "docm",
+            "xlsm",
+            "pptm",
+            "msix",
+            "appx",
+            "chm",
+            "webloc",
+            "applescript",
+            "flatpakref",
+        ] {
+            assert!(
+                BLOCKED_OPEN_EXTENSIONS.contains(&ext),
+                "expected '.{}' to be in BLOCKED_OPEN_EXTENSIONS",
+                ext
+            );
+        }
+    }
     use crate::desktop::{format_desktop_exec_arg, resolve_safe_downloads_folder};
     use std::fs;
 

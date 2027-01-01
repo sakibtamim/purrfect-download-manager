@@ -41,6 +41,8 @@ export interface StagedDownload {
   hasChapters?: boolean;
   thumbnail?: string;
   checksum?: DetectedChecksum;
+  risky?: boolean;
+  riskReasons?: string[];
   /**
    * When set (e.g. redownloading a YouTube/stream item), the previous entry is deleted
    * only after the user confirms the replacement download.
@@ -91,6 +93,9 @@ export interface BatchDownloadItem {
   url: string;
   filename?: string;
   cookies?: string;
+  checksum?: DetectedChecksum;
+  risky?: boolean;
+  riskReasons?: string[];
 }
 
 export interface BatchDownloadPayload {
