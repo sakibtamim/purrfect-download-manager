@@ -1,7 +1,7 @@
 "use client";
 
 import { useState, useEffect, useMemo } from "react";
-import { FolderOpen, AlertCircle, CheckSquare, Square } from "lucide-react";
+import { FolderOpen, AlertCircle, AlertTriangle, CheckSquare, Square } from "lucide-react";
 import { useAppStore } from "@/store";
 import { formatInvokeError } from "@/lib/diagnostics";
 import type { BatchDownloadPayload } from "@/store/types";
@@ -20,6 +20,7 @@ import { Badge } from "@/components/ui/badge";
 import { DriveQuickPicker } from "@/components/drive-quick-picker";
 import { loadSystemDrives, pickDownloadDirectory } from "@/lib/drivePicker";
 import {
+  assessDownloadRisk,
   decodeFilename,
   isSafeHttpUrl,
   sanitizeHeaderLines,
@@ -88,16 +89,25 @@ function BatchDownloadDialogContent({ payload, onClose }: BatchDownloadDialogCon
     () =>
       payload.urls
         .filter((entry) => entry && typeof entry.url === "string" && isSafeHttpUrl(entry.url))
-        .map((entry, idx) => ({
-          id: `${idx}-${entry.url}`,
-          url: entry.url.trim(),
-          filename: deriveBatchFilename(entry.url.trim(), entry.filename),
-          cookies: typeof entry.cookies === "string" ? entry.cookies : undefined,
-        })),
+        .map((entry, idx) => {
+          const url = entry.url.trim();
+          const filename = deriveBatchFilename(url, entry.filename);
+          const risk = assessDownloadRisk(url, filename, entry.riskReasons, entry.risky);
+          return {
+            id: `${idx}-${entry.url}`,
+            url,
+            filename,
+            cookies: typeof entry.cookies === "string" ? entry.cookies : undefined,
+            checksum: entry.checksum,
+            risky: risk.risky,
+            riskReasons: risk.reasons,
+          };
+        }),
     [payload.urls]
   );
 
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set(items.map((i) => i.id)));
+  const [riskAcknowledged, setRiskAcknowledged] = useState(false);
   const [saveDir, setSaveDir] = useState<string>("");
   const [drives, setDrives] = useState<SystemDrive[]>([]);
   const [isSubmitting, setIsSubmitting] = useState(false);
@@ -119,6 +129,10 @@ function BatchDownloadDialogContent({ payload, onClose }: BatchDownloadDialogCon
 
   const selectedCount = selectedIds.size;
   const allSelected = items.length > 0 && selectedCount === items.length;
+  const selectedRiskyCount = useMemo(
+    () => items.filter((item) => selectedIds.has(item.id) && item.risky).length,
+    [items, selectedIds]
+  );
 
   const toggleItem = (id: string) => {
     setSelectedIds((prev) => {
@@ -151,7 +165,13 @@ function BatchDownloadDialogContent({ payload, onClose }: BatchDownloadDialogCon
 
   const handleConfirm = async () => {
     const selectedItems = items.filter((item) => selectedIds.has(item.id));
-    if (selectedItems.length === 0 || isSubmitting) return;
+    if (
+      selectedItems.length === 0 ||
+      isSubmitting ||
+      (selectedRiskyCount > 0 && !riskAcknowledged)
+    ) {
+      return;
+    }
 
     setIsSubmitting(true);
     setErrors([]);
@@ -171,7 +191,7 @@ function BatchDownloadDialogContent({ payload, onClose }: BatchDownloadDialogCon
           saveDir || undefined,
           item.filename,
           undefined,
-          undefined,
+          item.checksum,
           sourceUrl,
           undefined,
           undefined,
@@ -254,12 +274,29 @@ function BatchDownloadDialogContent({ payload, onClose }: BatchDownloadDialogCon
                     className="mt-0.5 h-3.5 w-3.5 rounded border-border accent-primary cursor-pointer shrink-0"
                   />
                   <div className="min-w-0 flex-1">
-                    <p className="font-medium text-foreground truncate" title={item.filename}>
-                      {item.filename}
-                    </p>
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <p className="font-medium text-foreground truncate" title={item.filename}>
+                        {item.filename}
+                      </p>
+                      {item.risky && (
+                        <Badge
+                          variant="outline"
+                          className="text-[10px] py-0 px-1.5 shrink-0 border-destructive/40 bg-destructive/10 text-destructive"
+                          title={item.riskReasons.join(", ")}
+                        >
+                          <AlertTriangle className="w-2.5 h-2.5 mr-0.5" />
+                          Risky
+                        </Badge>
+                      )}
+                    </div>
                     <p className="text-[10px] font-mono text-muted-foreground truncate" title={item.url}>
                       {item.url}
                     </p>
+                    {item.risky && item.riskReasons.length > 0 && (
+                      <p className="text-[10px] text-destructive/90 truncate">
+                        {item.riskReasons.join(", ")}
+                      </p>
+                    )}
                   </div>
                 </label>
               );
@@ -270,6 +307,29 @@ function BatchDownloadDialogContent({ payload, onClose }: BatchDownloadDialogCon
             </p>
           )}
         </div>
+
+        {selectedRiskyCount > 0 && (
+          <div
+            role="alert"
+            className="rounded-lg border border-destructive/50 bg-destructive/10 p-2.5 space-y-1.5 text-xs shrink-0"
+          >
+            <div className="flex items-center gap-1.5 font-semibold text-destructive">
+              <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+              <span>
+                {selectedRiskyCount} selected item(s) flagged as potentially dangerous.
+              </span>
+            </div>
+            <label className="flex items-center gap-2 text-[11px] font-medium cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={riskAcknowledged}
+                onChange={(e) => setRiskAcknowledged(e.target.checked)}
+                className="h-3.5 w-3.5 rounded border-destructive accent-destructive cursor-pointer"
+              />
+              <span>I trust these sources and want to download the flagged files.</span>
+            </label>
+          </div>
+        )}
 
         <div className="space-y-1 shrink-0">
           <Label htmlFor="batch-savedir" className="text-muted-foreground text-xs font-medium uppercase tracking-wide">
@@ -320,7 +380,11 @@ function BatchDownloadDialogContent({ payload, onClose }: BatchDownloadDialogCon
         </Button>
         <Button
           size="sm"
-          disabled={selectedCount === 0 || isSubmitting}
+          disabled={
+            selectedCount === 0 ||
+            isSubmitting ||
+            (selectedRiskyCount > 0 && !riskAcknowledged)
+          }
           onClick={() => void handleConfirm()}
           className="h-8 text-xs font-medium"
         >

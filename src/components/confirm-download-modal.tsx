@@ -11,7 +11,7 @@ import { Label } from "@/components/ui/label";
 import { Badge } from "@/components/ui/badge";
 import { DriveQuickPicker } from "@/components/drive-quick-picker";
 import { FolderOpen, AlertCircle, AlertTriangle, Check } from "lucide-react";
-import { type DetectedChecksum, type SystemDrive, parseContentDispositionFilename, isPublicHttpUrl, isSafeHttpUrl, sanitizeHeaderLines } from "@/lib/utils";
+import { assessDownloadRisk, type DetectedChecksum, type SystemDrive, parseContentDispositionFilename, isPublicHttpUrl, isSafeHttpUrl, sanitizeHeaderLines } from "@/lib/utils";
 import { formatBytes, revealDownloadInFolder } from "@/lib/downloadUiHelpers";
 import { formatInvokeError } from "@/lib/diagnostics";
 import { loadSystemDrives, pickDownloadDirectory } from "@/lib/drivePicker";
@@ -130,6 +130,7 @@ function ConfirmDownloadDialogContent({ stagedDownload, onClose }: ConfirmDownlo
   const [subtitleMode, setSubtitleMode] = useState<SubtitleMode>("sidecar");
   const [embedChapters, setEmbedChapters] = useState(false);
   const [embedThumbnail, setEmbedThumbnail] = useState(false);
+  const [riskAcknowledged, setRiskAcknowledged] = useState(false);
 
   useEffect(() => {
     let active = true;
@@ -188,6 +189,16 @@ function ConfirmDownloadDialogContent({ stagedDownload, onClose }: ConfirmDownlo
   }, [stagedDownload.url, stagedDownload.fileSize, stagedDownload.mediaFormats]);
 
   const selectedFormat = stagedDownload.mediaFormats?.find(f => f.format_id === selectedFormatId);
+  const riskAssessment = useMemo(
+    () =>
+      assessDownloadRisk(
+        selectedFormat?.url || stagedDownload.url,
+        displayFilename,
+        stagedDownload.riskReasons,
+        stagedDownload.risky
+      ),
+    [selectedFormat?.url, stagedDownload.url, displayFilename, stagedDownload.riskReasons, stagedDownload.risky]
+  );
   const selectedResolution = selectedFormat?.height
     ? `${selectedFormat.height}p`
     : selectedFormat?.resolution;
@@ -351,7 +362,11 @@ function ConfirmDownloadDialogContent({ stagedDownload, onClose }: ConfirmDownlo
   };
 
   const handleConfirm = async () => {
-    if (isSubmittingRef.current || isConfirmSubmitDisabled(isSubmitting)) {
+    if (
+      isSubmittingRef.current ||
+      isConfirmSubmitDisabled(isSubmitting) ||
+      (riskAssessment.risky && !riskAcknowledged)
+    ) {
       return;
     }
 
@@ -461,6 +476,35 @@ function ConfirmDownloadDialogContent({ stagedDownload, onClose }: ConfirmDownlo
       </DialogHeader>
 
       <div className="grid gap-3 min-w-0">
+        {riskAssessment.risky && (
+          <div
+            role="alert"
+            className="rounded-lg border border-destructive/50 bg-destructive/10 p-2.5 space-y-2 text-xs"
+          >
+            <div className="flex items-start gap-2 text-destructive">
+              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+              <div className="space-y-1 min-w-0">
+                <p className="font-semibold">Potentially Dangerous Download</p>
+                <p className="text-[11px] opacity-90">
+                  Flagged for: {riskAssessment.reasons.join(", ") || "high-risk file"}.
+                  {riskAssessment.reasons.includes("double-extension") &&
+                    " This file uses a disguised double extension."}
+                  {riskAssessment.reasons.includes("punycode-domain") &&
+                    " The domain uses punycode (xn--) characters that may spoof another site."}
+                </p>
+              </div>
+            </div>
+            <label className="flex items-center gap-2 text-[11px] font-medium cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={riskAcknowledged}
+                onChange={(e) => setRiskAcknowledged(e.target.checked)}
+                className="h-3.5 w-3.5 rounded border-destructive accent-destructive cursor-pointer"
+              />
+              <span>I trust this source and understand the risk of downloading this file.</span>
+            </label>
+          </div>
+        )}
         {duplicateMatch && !duplicateDismissed && (
           <div
             role="alert"
@@ -613,7 +657,7 @@ function ConfirmDownloadDialogContent({ stagedDownload, onClose }: ConfirmDownlo
         <Button
           size="sm"
           onClick={() => void handleConfirm()}
-          disabled={isConfirmSubmitDisabled(isSubmitting)}
+          disabled={isConfirmSubmitDisabled(isSubmitting) || (riskAssessment.risky && !riskAcknowledged)}
           className="h-8 text-xs font-medium"
         >
           {isSubmitting ? "Starting..." : "Start Download"}

@@ -254,7 +254,7 @@ describe('resolveSafeDriveDownloadPath', () => {
 describe('decodeFilename CLI/protocol hardening', () => {
   it('strips ASCII control chars and leading dashes or colons repeatedly', () => {
     expect(decodeFilename('--flag.mp4')).toBe('flag.mp4');
-    expect(decodeFilename('  -:-:concat:test.mp4')).toBe('concat:test.mp4');
+    expect(decodeFilename('  -:-:concat:test.mp4')).toBe('concattest.mp4');
     expect(decodeFilename(':leading-colon.mkv')).toBe('leading-colon.mkv');
     expect(decodeFilename('\x00\x1f--hidden\x7f.mp4')).toBe('hidden.mp4');
     expect(decodeFilename('---:::...')).toBe('Unknown');

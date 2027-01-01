@@ -743,72 +743,168 @@ fn verify_peer_uid(_stream: &std::os::unix::net::UnixStream) -> bool {
 }
 
 #[cfg(unix)]
+const MAX_IPC_WORKERS: usize = 4;
+#[cfg(unix)]
+const IPC_IO_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
+#[cfg(unix)]
+const IPC_RATE_LIMIT_PER_SEC: f64 = 5.0;
+#[cfg(unix)]
+const IPC_RATE_LIMIT_BURST: f64 = 15.0;
+
+#[cfg(unix)]
+struct TokenBucketLimiter {
+    tokens: f64,
+    capacity: f64,
+    refill_per_sec: f64,
+    last_refill: std::time::Instant,
+}
+
+#[cfg(unix)]
+impl TokenBucketLimiter {
+    fn new(refill_per_sec: f64, capacity: f64, now: std::time::Instant) -> Self {
+        Self {
+            tokens: capacity,
+            capacity,
+            refill_per_sec,
+            last_refill: now,
+        }
+    }
+
+    fn try_consume(&mut self, now: std::time::Instant) -> bool {
+        let elapsed = now
+            .saturating_duration_since(self.last_refill)
+            .as_secs_f64();
+        if elapsed > 0.0 {
+            self.tokens = (self.tokens + elapsed * self.refill_per_sec).min(self.capacity);
+            self.last_refill = now;
+        }
+        if self.tokens >= 1.0 {
+            self.tokens -= 1.0;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+#[cfg(unix)]
+fn handle_ipc_stream<F>(
+    mut stream: std::os::unix::net::UnixStream,
+    on_message: &F,
+    limiter: &std::sync::Mutex<TokenBucketLimiter>,
+) where
+    F: Fn(SingleInstanceIpcMessage) + Send + Sync + 'static,
+{
+    use std::io::{Read, Write};
+    if !verify_peer_uid(&stream) {
+        log::warn!("Rejected single-instance IPC connection from mismatched UID");
+        return;
+    }
+    let _ = stream.set_read_timeout(Some(IPC_IO_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(IPC_IO_TIMEOUT));
+
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let mut too_large = false;
+    loop {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                if let Some(pos) = chunk[..n].iter().position(|&b| b == b'\n') {
+                    if buf.len() + pos > MAX_IPC_LINE_BYTES {
+                        too_large = true;
+                    } else {
+                        buf.extend_from_slice(&chunk[..pos]);
+                    }
+                    break;
+                }
+                if buf.len() + n > MAX_IPC_LINE_BYTES {
+                    too_large = true;
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+
+    if too_large {
+        let _ = stream.write_all(b"ERR\n");
+        let _ = stream.flush();
+        return;
+    }
+
+    let raw = String::from_utf8_lossy(&buf);
+    let first_line = raw.lines().next().unwrap_or("");
+    match parse_ipc_line(first_line) {
+        Ok(None) => {
+            let _ = stream.write_all(b"PONG\n");
+        }
+        Ok(Some(msg)) => {
+            let allowed = limiter
+                .lock()
+                .map(|mut g| g.try_consume(std::time::Instant::now()))
+                .unwrap_or(true);
+            if !allowed {
+                log::warn!("Rate-limited single-instance IPC message");
+                let _ = stream.write_all(b"ERR_RATE_LIMIT\n");
+            } else {
+                on_message(msg);
+                let _ = stream.write_all(b"OK\n");
+            }
+        }
+        Err(()) => {
+            let _ = stream.write_all(b"ERR\n");
+        }
+    }
+    let _ = stream.flush();
+}
+
+#[cfg(unix)]
 pub(crate) fn spawn_single_instance_ipc_server<F>(
     listener: std::os::unix::net::UnixListener,
     on_message: F,
 ) where
-    F: Fn(SingleInstanceIpcMessage) + Send + 'static,
+    F: Fn(SingleInstanceIpcMessage) + Send + Sync + 'static,
 {
+    let (job_tx, job_rx) =
+        std::sync::mpsc::sync_channel::<std::os::unix::net::UnixStream>(MAX_IPC_WORKERS * 4);
+    let shared_rx = std::sync::Arc::new(std::sync::Mutex::new(job_rx));
+    let on_message = std::sync::Arc::new(on_message);
+    let limiter = std::sync::Arc::new(std::sync::Mutex::new(TokenBucketLimiter::new(
+        IPC_RATE_LIMIT_PER_SEC,
+        IPC_RATE_LIMIT_BURST,
+        std::time::Instant::now(),
+    )));
+
+    for idx in 0..MAX_IPC_WORKERS {
+        let rx_clone = std::sync::Arc::clone(&shared_rx);
+        let cb_clone = std::sync::Arc::clone(&on_message);
+        let lim_clone = std::sync::Arc::clone(&limiter);
+        let _ = thread::Builder::new()
+            .name(format!("pdm-ipc-worker-{}", idx))
+            .spawn(move || loop {
+                let stream = {
+                    let Ok(guard) = rx_clone.lock() else {
+                        break;
+                    };
+                    match guard.recv() {
+                        Ok(s) => s,
+                        Err(_) => break,
+                    }
+                };
+                handle_ipc_stream(stream, cb_clone.as_ref(), lim_clone.as_ref());
+            });
+    }
+
     thread::spawn(move || {
-        use std::io::{Read, Write};
         for stream in listener.incoming() {
             match stream {
-                Ok(mut stream) => {
-                    if !verify_peer_uid(&stream) {
-                        log::warn!("Rejected single-instance IPC connection from mismatched UID");
-                        continue;
+                Ok(stream) => {
+                    if let Err(std::sync::mpsc::TrySendError::Full(_)) = job_tx.try_send(stream) {
+                        log::warn!("Single-instance IPC worker pool saturated; dropping request");
                     }
-                    let timeout = Some(std::time::Duration::from_secs(2));
-                    let _ = stream.set_read_timeout(timeout);
-                    let _ = stream.set_write_timeout(timeout);
-
-                    let mut buf = Vec::new();
-                    let mut chunk = [0u8; 4096];
-                    let mut too_large = false;
-                    loop {
-                        match stream.read(&mut chunk) {
-                            Ok(0) => break,
-                            Ok(n) => {
-                                if let Some(pos) = chunk[..n].iter().position(|&b| b == b'\n') {
-                                    if buf.len() + pos > MAX_IPC_LINE_BYTES {
-                                        too_large = true;
-                                    } else {
-                                        buf.extend_from_slice(&chunk[..pos]);
-                                    }
-                                    break;
-                                }
-                                if buf.len() + n > MAX_IPC_LINE_BYTES {
-                                    too_large = true;
-                                    break;
-                                }
-                                buf.extend_from_slice(&chunk[..n]);
-                            }
-                            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                            Err(_) => break,
-                        }
-                    }
-
-                    if too_large {
-                        let _ = stream.write_all(b"ERR\n");
-                        let _ = stream.flush();
-                        continue;
-                    }
-
-                    let raw = String::from_utf8_lossy(&buf);
-                    let first_line = raw.lines().next().unwrap_or("");
-                    match parse_ipc_line(first_line) {
-                        Ok(None) => {
-                            let _ = stream.write_all(b"PONG\n");
-                        }
-                        Ok(Some(msg)) => {
-                            on_message(msg);
-                            let _ = stream.write_all(b"OK\n");
-                        }
-                        Err(()) => {
-                            let _ = stream.write_all(b"ERR\n");
-                        }
-                    }
-                    let _ = stream.flush();
                 }
                 Err(e) => {
                     log::warn!("Single-instance socket accept error: {}", e);
@@ -829,7 +925,7 @@ pub(crate) fn spawn_single_instance_server<F>(
     listener: std::os::unix::net::UnixListener,
     on_command: F,
 ) where
-    F: Fn(SingleInstanceCommand) + Send + 'static,
+    F: Fn(SingleInstanceCommand) + Send + Sync + 'static,
 {
     spawn_single_instance_ipc_server(listener, move |msg| {
         if let SingleInstanceIpcMessage::Command(cmd) = msg {
@@ -1455,5 +1551,20 @@ mod tests {
             serde_json::json!({ "pageUrl": "https://example.com/watch" })
         ));
         assert!(state.mark_ready_and_drain().unwrap().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_token_bucket_rate_limiter() {
+        let t0 = std::time::Instant::now();
+        let mut limiter = TokenBucketLimiter::new(5.0, 15.0, t0);
+        for _ in 0..15 {
+            assert!(limiter.try_consume(t0));
+        }
+        // 16th immediate event is rate-limited
+        assert!(!limiter.try_consume(t0));
+        // After 200ms at 5/sec, exactly 1 token refills
+        assert!(limiter.try_consume(t0 + std::time::Duration::from_millis(200)));
+        assert!(!limiter.try_consume(t0 + std::time::Duration::from_millis(200)));
     }
 }

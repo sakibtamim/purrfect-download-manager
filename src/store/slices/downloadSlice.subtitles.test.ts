@@ -29,6 +29,7 @@ vi.mock('@tauri-apps/plugin-store', () => ({
 vi.mock('@/lib/aria2Client', () => ({
   aria2Client: {
     addUri: vi.fn(),
+    addDownloadGuarded: vi.fn(),
     remove: vi.fn(async () => 'ok'),
     removeDownloadResult: vi.fn(async () => 'ok'),
     pause: vi.fn(async () => 'ok'),
@@ -74,7 +75,7 @@ describe('companion subtitle lifecycle regression tests', () => {
 
   it('rolls back video, audio, and earlier subtitle tasks if enqueueing a subtitle fails', async () => {
     const store = makeTestStore();
-    vi.mocked(aria2Client.addUri)
+    vi.mocked(aria2Client.addDownloadGuarded)
       .mockResolvedValueOnce('vid-1')
       .mockResolvedValueOnce('aud-1')
       .mockResolvedValueOnce('sub-1')

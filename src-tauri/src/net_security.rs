@@ -196,7 +196,7 @@ fn proxy_routing_key(proxy: Option<&crate::proxy::ResolvedProxy>) -> Option<Prox
     })
 }
 
-fn trim_referer_for_cross_origin(raw: &str) -> Option<String> {
+pub(crate) fn trim_referer_for_cross_origin(raw: &str) -> Option<String> {
     let parsed = reqwest::Url::parse(raw.trim()).ok()?;
     match parsed.scheme() {
         "http" | "https" => {}

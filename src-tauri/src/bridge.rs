@@ -6,9 +6,172 @@ const MAX_BATCH_DOWNLOAD_URLS: usize = 100;
 const MAX_URL_BYTES: usize = 8 * 1024;
 const MAX_REFERRER_BYTES: usize = 8 * 1024;
 const MAX_FILENAME_BYTES: usize = 255;
+const MAX_CANONICAL_FILENAME_CHARS: usize = 200;
 const MAX_COOKIES_BYTES: usize = 32 * 1024;
 const MAX_USER_AGENT_BYTES: usize = 1024;
 const MAX_CHECKSUM_SOURCE_BYTES: usize = 64;
+const MAX_RISK_REASONS: usize = 10;
+const ALLOWED_RISK_REASONS: &[&str] = &[
+    "executable",
+    "script",
+    "shortcut",
+    "disk-image",
+    "macro-document",
+    "double-extension",
+    "punycode-domain",
+    "archive",
+    "installer",
+    "desktop-entry",
+];
+
+/// Returns true for Unicode Cc (C0/C1 control) and Cf (format/BiDi/zero-width/BOM) characters.
+pub(crate) fn is_unicode_format_or_control(ch: char) -> bool {
+    if ch.is_control() {
+        return true;
+    }
+    let cp = ch as u32;
+    matches!(
+        cp,
+        0x00AD
+            | 0x0600..=0x0605
+            | 0x061C
+            | 0x06DD
+            | 0x070F
+            | 0x0890..=0x0891
+            | 0x08E2
+            | 0x180E
+            | 0x200B..=0x200F
+            | 0x202A..=0x202E
+            | 0x2060..=0x2064
+            | 0x2066..=0x206F
+            | 0xFEFF
+            | 0xFFF9..=0xFFFB
+            | 0x110BD
+            | 0x110CD
+            | 0x13430..=0x1343F
+            | 0x1BCA0..=0x1BCA3
+            | 0x1D173..=0x1D17A
+            | 0xE0001
+            | 0xE0020..=0xE007F
+    )
+}
+
+fn is_windows_reserved_stem(name: &str) -> bool {
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim_end_matches([' ', '.'])
+        .to_ascii_uppercase();
+    matches!(
+        stem.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+const MAX_CANONICAL_FILENAME_BYTES: usize = 255;
+
+fn truncate_to_char_and_byte_budget(s: &str, max_chars: usize, max_bytes: usize) -> String {
+    let mut out = String::new();
+    let mut byte_count = 0usize;
+    for (char_count, ch) in s.chars().enumerate() {
+        let next_bytes = ch.len_utf8();
+        if char_count + 1 > max_chars || byte_count + next_bytes > max_bytes {
+            break;
+        }
+        out.push(ch);
+        byte_count += next_bytes;
+    }
+    out
+}
+
+fn cap_filename_chars(name: &str, max_chars: usize) -> String {
+    let max_bytes = MAX_CANONICAL_FILENAME_BYTES;
+    if name.chars().count() <= max_chars && name.len() <= max_bytes {
+        return name.to_string();
+    }
+    if let Some(dot_idx) = name.rfind('.') {
+        if dot_idx > 0 {
+            let ext = &name[dot_idx..];
+            let ext_chars = ext.chars().count();
+            let ext_bytes = ext.len();
+            if ext_chars > 1 && ext_chars <= 20 && ext_chars < max_chars && ext_bytes < max_bytes {
+                let allowed_stem_chars = max_chars - ext_chars;
+                let allowed_stem_bytes = max_bytes - ext_bytes;
+                let stem = truncate_to_char_and_byte_budget(
+                    &name[..dot_idx],
+                    allowed_stem_chars,
+                    allowed_stem_bytes,
+                );
+                let trimmed_stem = stem.trim_end_matches(['.', ' ']);
+                if !trimmed_stem.is_empty() {
+                    return format!("{}{}", trimmed_stem, ext);
+                }
+            }
+        }
+    }
+    truncate_to_char_and_byte_budget(name, max_chars, max_bytes)
+        .trim_end_matches(['.', ' '])
+        .to_string()
+}
+
+/// Canonical filename sanitizer shared across Rust backend and mirrored in TypeScript (`src/lib/utils.ts`).
+pub(crate) fn sanitize_canonical_filename(raw: &str) -> Result<String, String> {
+    let mut cleaned = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        let is_disallowed_sep = matches!(ch, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|');
+        if is_unicode_format_or_control(ch) || is_disallowed_sep {
+            continue;
+        }
+        cleaned.push(ch);
+    }
+    let mut trimmed = cleaned.as_str();
+    loop {
+        let next = trimmed
+            .trim()
+            .trim_start_matches(['-', '.'])
+            .trim_end_matches(['.', ' ']);
+        if next == trimmed {
+            break;
+        }
+        trimmed = next;
+    }
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        return Err("Invalid output filename".to_string());
+    }
+    let mut safe = if is_windows_reserved_stem(trimmed) {
+        format!("_{}", trimmed)
+    } else {
+        trimmed.to_string()
+    };
+    safe = cap_filename_chars(&safe, MAX_CANONICAL_FILENAME_CHARS);
+    safe = safe.trim_end_matches(['.', ' ']).to_string();
+    if safe.is_empty() || safe == "." || safe == ".." {
+        return Err("Invalid output filename".to_string());
+    }
+    Ok(safe)
+}
 
 fn expected_checksum_hex_len(algo: &str) -> Option<usize> {
     match algo {
@@ -268,6 +431,31 @@ fn project_optional_metadata_fields(
         if !val.is_null() {
             if let Some(clean_checksum) = validate_optional_checksum(val) {
                 out.insert("checksum".to_string(), clean_checksum);
+            }
+        }
+    }
+    if let Some(val) = obj.get("risky") {
+        if let Some(flag) = val.as_bool() {
+            out.insert("risky".to_string(), Value::Bool(flag));
+        }
+    }
+    if let Some(val) = obj.get("riskReasons") {
+        if let Some(arr) = val.as_array() {
+            let mut clean_reasons: Vec<Value> = Vec::new();
+            for entry in arr.iter().take(MAX_RISK_REASONS) {
+                let Some(raw_reason) = entry.as_str() else {
+                    continue;
+                };
+                let normalized = raw_reason.trim().to_ascii_lowercase();
+                if ALLOWED_RISK_REASONS.contains(&normalized.as_str()) {
+                    let v = Value::String(normalized);
+                    if !clean_reasons.contains(&v) {
+                        clean_reasons.push(v);
+                    }
+                }
+            }
+            if !clean_reasons.is_empty() {
+                out.insert("riskReasons".to_string(), Value::Array(clean_reasons));
             }
         }
     }
@@ -590,5 +778,73 @@ mod tests {
                 "expected invalid checksum to be dropped"
             );
         }
+    }
+
+    #[test]
+    fn test_sanitize_canonical_filename_adversarial_vectors() {
+        assert_eq!(
+            sanitize_canonical_filename("report\u{202E}fdp.exe").unwrap(),
+            "reportfdp.exe"
+        );
+        assert_eq!(
+            sanitize_canonical_filename("in\u{200B}vis\u{FEFF}ible.pdf").unwrap(),
+            "invisible.pdf"
+        );
+        assert_eq!(
+            sanitize_canonical_filename("CON .txt").unwrap(),
+            "_CON .txt"
+        );
+        assert_eq!(sanitize_canonical_filename("nul").unwrap(), "_nul");
+        assert_eq!(
+            sanitize_canonical_filename("COM1.exe").unwrap(),
+            "_COM1.exe"
+        );
+        assert_eq!(sanitize_canonical_filename("..foo").unwrap(), "foo");
+        assert_eq!(sanitize_canonical_filename("-rf.sh").unwrap(), "rf.sh");
+        assert_eq!(
+            sanitize_canonical_filename("a:b*c?.exe").unwrap(),
+            "abc.exe"
+        );
+        assert_eq!(
+            sanitize_canonical_filename("trailing. . . ").unwrap(),
+            "trailing"
+        );
+        assert!(sanitize_canonical_filename("...").is_err());
+        assert!(sanitize_canonical_filename("\u{202E}\u{200B}").is_err());
+
+        let long_name = format!("{}.tar", "a".repeat(250));
+        let capped = sanitize_canonical_filename(&long_name).unwrap();
+        assert_eq!(capped.chars().count(), 200);
+        assert!(capped.ends_with(".tar"));
+
+        let cjk_long = format!("{}.mp4", "漢".repeat(120));
+        let cjk_capped = sanitize_canonical_filename(&cjk_long).unwrap();
+        assert!(cjk_capped.chars().count() <= 200);
+        assert!(cjk_capped.len() <= 255);
+        assert!(cjk_capped.ends_with(".mp4"));
+
+        let emoji_long = format!("{}.bin", "😀".repeat(80));
+        let emoji_capped = sanitize_canonical_filename(&emoji_long).unwrap();
+        assert!(emoji_capped.chars().count() <= 200);
+        assert!(emoji_capped.len() <= 255);
+        assert!(emoji_capped.ends_with(".bin"));
+    }
+
+    #[test]
+    fn test_risk_metadata_projection_allowlist() {
+        let projected = validate_batch_download_payload(&serde_json::json!({
+            "urls": [{
+                "url": "https://example.com/setup.pdf.exe",
+                "risky": true,
+                "riskReasons": ["double-extension", "EXECUTABLE", "unknown-evil", "executable"]
+            }]
+        }))
+        .unwrap();
+        let item = projected["urls"][0].as_object().unwrap();
+        assert_eq!(item.get("risky"), Some(&serde_json::json!(true)));
+        assert_eq!(
+            item.get("riskReasons"),
+            Some(&serde_json::json!(["double-extension", "executable"]))
+        );
     }
 }

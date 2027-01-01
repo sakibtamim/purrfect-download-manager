@@ -310,9 +310,9 @@ describe('Phase 2 security, concurrency, and lifecycle hardening', () => {
 
     const outNames: string[] = [];
     let addSeq = 0;
-    vi.spyOn(aria2Client, 'addUri').mockImplementation(async (_uris, options) => {
+    vi.spyOn(aria2Client, 'addDownloadGuarded').mockImplementation(async (params) => {
       addSeq++;
-      outNames.push((options as { out?: string }).out || '');
+      outNames.push(params.out || '');
       return `gid-conc-${addSeq}`;
     });
 
@@ -328,7 +328,7 @@ describe('Phase 2 security, concurrency, and lifecycle hardening', () => {
   it('persists dir in metaStore on addDownload for both single and multi-track downloads', async () => {
     const metaStore = await getMetaStore();
     let seq = 0;
-    vi.spyOn(aria2Client, 'addUri').mockImplementation(async () => `gid-dir-${++seq}`);
+    vi.spyOn(aria2Client, 'addDownloadGuarded').mockImplementation(async () => `gid-dir-${++seq}`);
 
     const useTestStore = createDownloadTestStore();
     await useTestStore.getState().addDownload(

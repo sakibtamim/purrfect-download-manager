@@ -107,7 +107,7 @@ fn open_regular_nofollow(path: &Path) -> Result<fs::File, String> {
 
     let file = fs::OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)
         .map_err(|e| format!("Failed to open download for quarantine tagging: {}", e))?;
     let meta = file.metadata().map_err(|e| {
