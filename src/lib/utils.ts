@@ -134,6 +134,146 @@ export function formatDriveSpace(bytes: number): string {
   return `${Math.round(mb)} MB free`;
 }
 
+const CANONICAL_FILENAME_MAX_CHARS = 200;
+const FORMAT_AND_CONTROL_RE = /[\p{Cf}\x00-\x1f\x7f-\x9f]/gu;
+const WINDOWS_RESERVED_STEM_RE = /^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$/i;
+const DISALLOWED_FILENAME_CHARS_RE = /[/\\:*?"<>|]/g;
+
+function capFilenamePreservingExt(name: string, maxChars: number): string {
+  const chars = Array.from(name);
+  if (chars.length <= maxChars) return name;
+  const lastDot = name.lastIndexOf('.');
+  if (lastDot > 0) {
+    const ext = name.slice(lastDot);
+    const extChars = Array.from(ext);
+    if (extChars.length > 1 && extChars.length <= 20 && extChars.length < maxChars) {
+      const allowedStem = maxChars - extChars.length;
+      const stem = Array.from(name.slice(0, lastDot)).slice(0, allowedStem).join('').replace(/[.\s]+$/, '');
+      if (stem) return `${stem}${ext}`;
+    }
+  }
+  return chars.slice(0, maxChars).join('').replace(/[.\s]+$/, '');
+}
+
+/**
+ * Canonical filename sanitizer mirroring Rust `bridge::sanitize_canonical_filename`.
+ * Strips Unicode Cc (C0/C1) and Cf (BiDi/RLO/zero-width/BOM), path/reserved symbols,
+ * leading `.`/`-`, trailing `.`/whitespace, guards Windows reserved stems, and caps length to 200 chars.
+ */
+export function sanitizeFilename(raw: string | undefined | null): string {
+  if (!raw) return 'Unknown';
+  let name = raw
+    .replace(FORMAT_AND_CONTROL_RE, '')
+    .replace(DISALLOWED_FILENAME_CHARS_RE, '');
+  let prev: string;
+  do {
+    prev = name;
+    name = name.trim().replace(/^[-.]+/, '').replace(/[.\s]+$/, '');
+  } while (name !== prev);
+  if (!name || name === '.' || name === '..') return 'Unknown';
+  const stem = name.split('.')[0].replace(/[.\s]+$/, '');
+  if (WINDOWS_RESERVED_STEM_RE.test(stem)) {
+    name = `_${name}`;
+  }
+  name = capFilenamePreservingExt(name, CANONICAL_FILENAME_MAX_CHARS).replace(/[.\s]+$/, '');
+  if (!name || name === '.' || name === '..') return 'Unknown';
+  return name;
+}
+
+const HIGH_RISK_DOWNLOAD_EXTENSIONS = new Set([
+  'exe', 'msi', 'msix', 'appx', 'bat', 'cmd', 'com', 'scr', 'pif', 'ps1', 'vbs', 'vbe',
+  'js', 'jse', 'wsf', 'wsh', 'sh', 'bash', 'zsh', 'ksh', 'csh', 'desktop', 'appimage',
+  'run', 'hta', 'lnk', 'url', 'reg', 'msc', 'cpl', 'chm', 'iso', 'img', 'vhd', 'vhdx',
+  'docm', 'xlsm', 'pptm', 'webloc', 'applescript', 'scpt', 'flatpakref', 'command',
+]);
+
+const ALLOWED_RISK_REASON_SET = new Set([
+  'executable',
+  'script',
+  'shortcut',
+  'disk-image',
+  'macro-document',
+  'double-extension',
+  'punycode-domain',
+  'archive',
+  'installer',
+  'desktop-entry',
+]);
+
+const DECOY_FIRST_EXTENSIONS = new Set([
+  'pdf', 'doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx', 'txt', 'jpg', 'jpeg', 'png', 'gif',
+  'webp', 'mp4', 'mp3', 'zip', 'rar', '7z', 'csv',
+]);
+
+export interface DownloadRiskAssessment {
+  risky: boolean;
+  reasons: string[];
+}
+
+export function assessDownloadRisk(
+  url: string,
+  filename?: string,
+  explicitReasons?: string[],
+  explicitRisky?: boolean
+): DownloadRiskAssessment {
+  const reasons = new Set<string>();
+  if (Array.isArray(explicitReasons)) {
+    for (const r of explicitReasons) {
+      if (typeof r === 'string') {
+        const norm = r.trim().toLowerCase();
+        if (ALLOWED_RISK_REASON_SET.has(norm)) reasons.add(norm);
+      }
+    }
+  }
+
+  let candidateName = (filename || '').trim();
+  try {
+    const parsed = new URL(url);
+    if (parsed.hostname.toLowerCase().includes('xn--')) {
+      reasons.add('punycode-domain');
+    }
+    if (!candidateName) {
+      candidateName = parsed.pathname.split('/').filter(Boolean).pop() || '';
+    }
+  } catch {
+    // Ignore invalid URL here; caller validates URLs separately
+  }
+
+  if (candidateName) {
+    const cleanName = candidateName.replace(FORMAT_AND_CONTROL_RE, '').replace(/[.\s]+$/, '');
+    const parts = cleanName.split('.').filter(Boolean);
+    if (parts.length >= 2) {
+      const lastExt = parts[parts.length - 1].toLowerCase();
+      if (HIGH_RISK_DOWNLOAD_EXTENSIONS.has(lastExt)) {
+        if (['bat', 'cmd', 'ps1', 'vbs', 'vbe', 'js', 'jse', 'wsf', 'wsh', 'sh', 'bash', 'zsh', 'ksh', 'csh', 'hta', 'applescript', 'scpt', 'command'].includes(lastExt)) {
+          reasons.add('script');
+        } else if (['iso', 'img', 'vhd', 'vhdx'].includes(lastExt)) {
+          reasons.add('disk-image');
+        } else if (['lnk', 'url', 'webloc', 'flatpakref'].includes(lastExt)) {
+          reasons.add('shortcut');
+        } else if (['docm', 'xlsm', 'pptm'].includes(lastExt)) {
+          reasons.add('macro-document');
+        } else if (lastExt === 'desktop') {
+          reasons.add('desktop-entry');
+        } else {
+          reasons.add('executable');
+        }
+        if (parts.length >= 3) {
+          const prevExt = parts[parts.length - 2].toLowerCase();
+          if (DECOY_FIRST_EXTENSIONS.has(prevExt)) {
+            reasons.add('double-extension');
+          }
+        }
+      }
+    }
+  }
+
+  return {
+    risky: Boolean(explicitRisky) || reasons.size > 0,
+    reasons: Array.from(reasons),
+  };
+}
+
 /**
  * Safely decodes a URL percent-encoded filename (e.g. "Last%20Man%20in%20Tower%20%282026%29.mkv" -> "Last Man in Tower (2026).mkv")
  * and extracts the base name without leading directory separators or directory traversal sequences.
@@ -150,17 +290,12 @@ export function decodeFilename(filename: string | undefined | null): string {
       break;
     }
   }
-  name = name.replace(/[\x00-\x1f\x7f]/g, '');
+  name = name.replace(FORMAT_AND_CONTROL_RE, '');
   name = name.replace(/[/\\]+$/, '');
   const segments = name.split(/[/\\]/).filter(Boolean);
   name = segments.pop() || "";
   name = name.replace(/^(\.\.[\/\\])+/, '');
-  let prev: string;
-  do {
-    prev = name;
-    name = name.trim().replace(/^[.\-:]+/, '');
-  } while (name !== prev);
-  return name.trim() || "Unknown";
+  return sanitizeFilename(name);
 }
 
 /**

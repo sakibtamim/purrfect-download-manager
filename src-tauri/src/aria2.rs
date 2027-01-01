@@ -464,6 +464,379 @@ pub fn get_aria2_error(state: tauri::State<Aria2ErrorState>) -> Option<String> {
     state.0.lock().ok().and_then(|guard| guard.clone())
 }
 
+const MAX_GUARDED_REDIRECTS: usize = 10;
+const ALLOWED_GUARDED_OPTION_KEYS: &[&str] = &[
+    "split",
+    "max-connection-per-server",
+    "min-split-size",
+    "stream-piece-selector",
+    "check-certificate",
+    "max-download-limit",
+];
+const SENSITIVE_SESSION_HEADER_PREFIXES: &[&str] = &[
+    "header=cookie:",
+    "header=authorization:",
+    "header=proxy-authorization:",
+    "header=x-api-key:",
+    "header=x-auth-token:",
+];
+
+/// Scrubs persisted sensitive auth/cookie header lines from aria2's `session.txt`.
+/// Note: aria2c 1.37 does not support excluding `header` options from `--save-session`,
+/// so `session.txt` is kept `0600` at runtime and scrubbed on startup to limit persistence.
+pub(crate) fn scrub_session_auth_headers(session_path: &Path) {
+    let Ok(raw) = fs::read_to_string(session_path) else {
+        return;
+    };
+    let mut changed = false;
+    let mut kept = Vec::new();
+    for line in raw.lines() {
+        let lower = line.trim_start().to_ascii_lowercase();
+        if SENSITIVE_SESSION_HEADER_PREFIXES
+            .iter()
+            .any(|prefix| lower.starts_with(prefix))
+        {
+            changed = true;
+            continue;
+        }
+        kept.push(line);
+    }
+    if !changed {
+        return;
+    }
+    let mut output = kept.join("\n");
+    if !output.is_empty() {
+        output.push('\n');
+    }
+    if let Err(err) = write_secure_file_0600(session_path, output.as_bytes()) {
+        log::warn!(
+            "Failed to scrub sensitive header lines from aria2 session file '{}': {}",
+            session_path.display(),
+            err
+        );
+    }
+}
+
+fn is_registered_range_proxy_url(
+    raw_url: &str,
+    range_proxy: &crate::range_proxy::RangeProxyState,
+) -> bool {
+    let Ok(parsed) = tauri_plugin_http::reqwest::Url::parse(raw_url.trim()) else {
+        return false;
+    };
+    if parsed.scheme() != "http"
+        || parsed.host_str() != Some("127.0.0.1")
+        || parsed.port() != Some(range_proxy.port())
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        return false;
+    }
+    let Some(token) = parsed.path().strip_prefix("/stream/") else {
+        return false;
+    };
+    !token.is_empty() && !token.contains('/') && range_proxy.has_target(token)
+}
+
+fn derive_guarded_out_filename(
+    out_hint: Option<&str>,
+    final_url: &tauri_plugin_http::reqwest::Url,
+) -> String {
+    if let Some(hint) = out_hint.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Ok(safe) = crate::bridge::sanitize_canonical_filename(hint) {
+            return safe;
+        }
+    }
+    if let Some(seg) = final_url
+        .path_segments()
+        .and_then(|mut s| s.next_back())
+        .filter(|s| !s.is_empty())
+    {
+        if let Ok(safe) = crate::bridge::sanitize_canonical_filename(seg) {
+            return safe;
+        }
+    }
+    "download".to_string()
+}
+
+fn parse_sanitized_header_pairs(raw_headers: &[String]) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for line in raw_headers {
+        if line.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
+            continue;
+        }
+        let Some((name, val)) = line.split_once(':') else {
+            continue;
+        };
+        let n = name.trim();
+        let v = val.trim();
+        if n.is_empty() || v.is_empty() {
+            continue;
+        }
+        out.push((n.to_string(), v.to_string()));
+    }
+    out
+}
+
+fn is_cross_origin_url(
+    a: &tauri_plugin_http::reqwest::Url,
+    b: &tauri_plugin_http::reqwest::Url,
+) -> bool {
+    a.scheme() != b.scheme()
+        || !a
+            .host_str()
+            .zip(b.host_str())
+            .is_some_and(|(ha, hb)| ha.eq_ignore_ascii_case(hb))
+        || a.port_or_known_default() != b.port_or_known_default()
+}
+
+async fn preresolve_guarded_redirects(
+    initial_url: tauri_plugin_http::reqwest::Url,
+    initial_headers: Vec<(String, String)>,
+    proxy_state: &Arc<crate::proxy::ProxyRouterState>,
+) -> Result<(tauri_plugin_http::reqwest::Url, Vec<(String, String)>), String> {
+    use tauri_plugin_http::reqwest;
+
+    let mut current_url = initial_url;
+    let mut current_headers = initial_headers;
+    let mut previous_urls: Vec<reqwest::Url> = Vec::new();
+
+    for _ in 0..MAX_GUARDED_REDIRECTS {
+        let proxy = proxy_state.resolve_for_url(current_url.as_str())?;
+        if crate::net_security::should_validate_url_dns(proxy.as_ref()) {
+            let dns_url = current_url.clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                crate::net_security::validate_public_url_dns(&dns_url)
+            })
+            .await
+            .map_err(|e| format!("DNS validation task failed: {}", e))??;
+        }
+        let client = crate::net_security::build_reqwest_client_with_proxy(
+            Duration::from_secs(8),
+            0,
+            proxy.as_ref(),
+        )?;
+        let mut req = client.head(current_url.clone());
+        for (name, val) in &current_headers {
+            if let (Ok(hn), Ok(hv)) = (
+                reqwest::header::HeaderName::from_bytes(name.as_bytes()),
+                reqwest::header::HeaderValue::from_str(val),
+            ) {
+                req = req.header(hn, hv);
+            }
+        }
+        let Ok(resp) = req.send().await else {
+            break;
+        };
+        if !matches!(
+            resp.status(),
+            reqwest::StatusCode::MOVED_PERMANENTLY
+                | reqwest::StatusCode::FOUND
+                | reqwest::StatusCode::SEE_OTHER
+                | reqwest::StatusCode::TEMPORARY_REDIRECT
+                | reqwest::StatusCode::PERMANENT_REDIRECT
+        ) {
+            break;
+        }
+        let Some(loc) = resp
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .and_then(|v| v.to_str().ok())
+        else {
+            break;
+        };
+        let next_url = current_url
+            .join(loc)
+            .map_err(|e| format!("Invalid redirect Location URL: {}", e))?;
+        let next_url = crate::net_security::validate_public_url_syntax(next_url.as_str())?;
+        previous_urls.push(current_url.clone());
+        if crate::net_security::is_redirect_scheme_downgrade(&previous_urls, &next_url) {
+            return Err("Blocked redirect scheme downgrade from https to http".to_string());
+        }
+        if is_cross_origin_url(&current_url, &next_url) {
+            current_headers.retain(|(name, _)| {
+                let lower = name.to_ascii_lowercase();
+                !crate::net_security::should_strip_auth_header_on_redirect(
+                    &lower,
+                    &current_url,
+                    &next_url,
+                )
+            });
+        }
+        current_url = next_url;
+    }
+
+    Ok((current_url, current_headers))
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn add_download_guarded(
+    app: tauri::AppHandle,
+    aria2_state: tauri::State<'_, Aria2Config>,
+    error_state: tauri::State<'_, Aria2ErrorState>,
+    proxy_state: tauri::State<'_, Arc<crate::proxy::ProxyRouterState>>,
+    range_proxy_state: tauri::State<'_, Arc<crate::range_proxy::RangeProxyState>>,
+    url: String,
+    headers: Option<Vec<String>>,
+    dir: Option<String>,
+    out: Option<String>,
+    checksum: Option<String>,
+    extra_options: Option<std::collections::HashMap<String, String>>,
+) -> Result<String, String> {
+    if let Ok(guard) = error_state.0.lock() {
+        if let Some(ref err) = *guard {
+            return Err(err.clone());
+        }
+    }
+    if aria2_state.port == 0 {
+        return Err("Download engine is unavailable (no bound port).".to_string());
+    }
+
+    let trimmed_url = url.trim();
+    let is_range_proxy = is_registered_range_proxy_url(trimmed_url, range_proxy_state.inner());
+    let header_pairs = parse_sanitized_header_pairs(headers.as_deref().unwrap_or(&[]));
+
+    let (final_url, final_headers) = if is_range_proxy {
+        let parsed = tauri_plugin_http::reqwest::Url::parse(trimmed_url)
+            .map_err(|e| format!("Invalid range proxy URL: {}", e))?;
+        (parsed, header_pairs)
+    } else {
+        let syntax_ok = crate::net_security::validate_public_url_syntax(trimmed_url)?;
+        preresolve_guarded_redirects(syntax_ok, header_pairs, proxy_state.inner()).await?
+    };
+
+    let safe_dir = match dir.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw_dir) => {
+            let home_dir = app
+                .path()
+                .home_dir()
+                .ok()
+                .and_then(|h| h.canonicalize().ok());
+            let app_dirs = crate::fs_ops::collect_app_data_dirs(&app);
+            let raw_dir_owned = raw_dir.to_string();
+            let validated = tauri::async_runtime::spawn_blocking(move || {
+                crate::fs_ops::validate_download_folder_with_home(
+                    &raw_dir_owned,
+                    home_dir.as_deref(),
+                    &app_dirs,
+                )
+            })
+            .await
+            .map_err(|e| format!("Folder validation task failed: {}", e))??;
+            Some(validated)
+        }
+        None => None,
+    };
+
+    let safe_out = derive_guarded_out_filename(out.as_deref(), &final_url);
+
+    let mut rpc_opts = serde_json::Map::new();
+    rpc_opts.insert(
+        "check-certificate".to_string(),
+        serde_json::Value::String("true".to_string()),
+    );
+    rpc_opts.insert("out".to_string(), serde_json::Value::String(safe_out));
+    if let Some(d) = safe_dir {
+        rpc_opts.insert("dir".to_string(), serde_json::Value::String(d));
+    }
+    if let Some(cs) = checksum.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        rpc_opts.insert(
+            "checksum".to_string(),
+            serde_json::Value::String(cs.to_string()),
+        );
+    }
+    if !final_headers.is_empty() {
+        let header_vals: Vec<serde_json::Value> = final_headers
+            .into_iter()
+            .map(|(k, v)| serde_json::Value::String(format!("{}: {}", k, v)))
+            .collect();
+        rpc_opts.insert("header".to_string(), serde_json::Value::Array(header_vals));
+    }
+    if let Some(extras) = extra_options {
+        for (k, v) in extras {
+            let key = k.trim();
+            if ALLOWED_GUARDED_OPTION_KEYS.contains(&key) {
+                rpc_opts.insert(key.to_string(), serde_json::Value::String(v));
+            }
+        }
+    }
+
+    if !is_range_proxy {
+        let proxy_arc = Arc::clone(proxy_state.inner());
+        let target_for_proxy = final_url.to_string();
+        let proxy_opts = tauri::async_runtime::spawn_blocking(move || {
+            let Some(proxy) = proxy_arc.resolve_for_url(&target_for_proxy)? else {
+                return Ok::<_, String>(None);
+            };
+            let (proxy_url, forwarder_token) = proxy_arc.ensure_aria2_forwarder(&proxy)?;
+            let mut map = Vec::new();
+            map.push(("all-proxy".to_string(), proxy_url));
+            if let Some(token) = forwarder_token {
+                map.push(("all-proxy-user".to_string(), "pdm".to_string()));
+                map.push(("all-proxy-passwd".to_string(), token));
+            }
+            Ok(Some(map))
+        })
+        .await
+        .map_err(|e| format!("Proxy resolution task failed: {}", e))??;
+        if let Some(pairs) = proxy_opts {
+            for (k, v) in pairs {
+                rpc_opts.insert(k, serde_json::Value::String(v));
+            }
+        }
+    }
+
+    let payload = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": "pdm-guarded-add",
+        "method": "aria2.addUri",
+        "params": [
+            format!("token:{}", aria2_state.secret),
+            [final_url.as_str()],
+            serde_json::Value::Object(rpc_opts)
+        ]
+    });
+
+    let rpc_url = format!("http://127.0.0.1:{}/jsonrpc", aria2_state.port);
+    let req_body = serde_json::to_vec(&payload)
+        .map_err(|e| format!("Failed to serialize aria2 RPC request: {}", e))?;
+    let client = tauri_plugin_http::reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .map_err(|e| format!("Failed to build local aria2 RPC client: {}", e))?;
+    let resp = client
+        .post(&rpc_url)
+        .header(
+            tauri_plugin_http::reqwest::header::CONTENT_TYPE,
+            "application/json",
+        )
+        .body(req_body)
+        .send()
+        .await
+        .map_err(|e| format!("Failed to reach download engine: {}", e))?;
+    let resp_bytes = resp
+        .bytes()
+        .await
+        .map_err(|e| format!("Failed to read aria2 RPC response: {}", e))?;
+    let body: serde_json::Value = serde_json::from_slice(&resp_bytes)
+        .map_err(|e| format!("Invalid aria2 RPC response: {}", e))?;
+    if let Some(err_msg) = body
+        .get("error")
+        .and_then(|e| e.get("message"))
+        .and_then(|m| m.as_str())
+    {
+        return Err(err_msg.to_string());
+    }
+    body.get("result")
+        .and_then(|r| r.as_str())
+        .map(str::to_string)
+        .ok_or_else(|| "aria2.addUri did not return a download GID".to_string())
+}
+
 fn find_available_port(start: u16, end: u16) -> Option<u16> {
     (start..=end).find(|&port| std::net::TcpListener::bind(("127.0.0.1", port)).is_ok())
 }
@@ -634,6 +1007,7 @@ pub(crate) fn start_aria2_daemon(
         })?;
     } else {
         ensure_file_mode_0600(&session_file);
+        scrub_session_auth_headers(&session_file);
     }
 
     // Keep rpc-secret off process argv by writing it to a 0600 temp conf file.
@@ -1177,5 +1551,42 @@ mod tests {
         assert!(args.iter().any(|a| a == "--check-certificate=true"));
         assert!(args.iter().any(|a| a == "--rpc-listen-all=false"));
         assert!(args.iter().any(|a| a == "--dir=/tmp/downloads"));
+    }
+
+    #[test]
+    fn test_scrub_session_auth_headers_strips_sensitive_lines() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("pdm_test_session_scrub_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp_dir);
+        fs::create_dir_all(&temp_dir).unwrap();
+        let session_path = temp_dir.join("session.txt");
+        fs::write(
+            &session_path,
+            "https://example.com/file.zip\n  out=file.zip\n  header=Cookie: sid=secret\n  header=Authorization: Bearer tok\n  header=User-Agent: PDM\n",
+        )
+        .unwrap();
+
+        scrub_session_auth_headers(&session_path);
+        let after = fs::read_to_string(&session_path).unwrap();
+        assert!(!after.contains("sid=secret"));
+        assert!(!after.contains("Bearer tok"));
+        assert!(after.contains("header=User-Agent: PDM"));
+        assert!(after.contains("out=file.zip"));
+
+        let _ = fs::remove_dir_all(temp_dir);
+    }
+
+    #[test]
+    fn test_derive_guarded_out_filename_sanitizes_untrusted_inputs() {
+        let url =
+            tauri_plugin_http::reqwest::Url::parse("https://cdn.example.com/CON%20.txt").unwrap();
+        assert_eq!(
+            derive_guarded_out_filename(Some("report\u{202E}fdp.exe"), &url),
+            "reportfdp.exe"
+        );
+        assert_eq!(derive_guarded_out_filename(Some("..foo"), &url), "foo");
+        assert_eq!(derive_guarded_out_filename(Some("   "), &url), "CON%20.txt");
+        let root_url = tauri_plugin_http::reqwest::Url::parse("https://cdn.example.com/").unwrap();
+        assert_eq!(derive_guarded_out_filename(None, &root_url), "download");
     }
 }

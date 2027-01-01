@@ -270,6 +270,7 @@ pub fn run() {
             aria2::get_aria2_secret,
             aria2::get_aria2_config,
             aria2::get_aria2_error,
+            aria2::add_download_guarded,
             native_messaging::get_native_messaging_status,
             net_security::fetch_public_url,
             drives::get_system_drives,

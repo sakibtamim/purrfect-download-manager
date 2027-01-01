@@ -27,7 +27,6 @@ import {
   LOOPBACK_RANGE_PROXY_RE,
   isGooglevideoUrl,
   resolveAria2DownloadUrl,
-  resolveAria2ProxyOptionsForUrl,
 } from '../rangeProxyHelpers';
 import { stripSensitiveHeaders, setActiveHeaders, parseSafeInt } from '../downloadMetaCache';
 import {
@@ -138,16 +137,13 @@ export function createAddDownloadAction(ctx: DownloadSliceContext) {
       );
     }
 
-    const options: Record<string, string | string[]> = {
+    const extraOptions: Record<string, string> = {
       'check-certificate': 'true',
       split: String(split),
       'max-connection-per-server': String(maxConnectionPerServer),
       'min-split-size': minSplitSize,
       'stream-piece-selector': 'inorder',
     };
-    if (effectiveHeaders.length > 0) {
-      options['header'] = effectiveHeaders;
-    }
     const sanitizedFilename = filename ? decodeFilename(filename) : undefined;
     const routedDir = addOptions?.skipAutoRoute
       ? dir?.trim() || get().defaultDownloadDir || ''
@@ -160,15 +156,7 @@ export function createAddDownloadAction(ctx: DownloadSliceContext) {
           folderRules: get().folderRules,
           defaultDownloadDir: get().defaultDownloadDir,
         });
-    if (routedDir) {
-      options['dir'] = routedDir;
-    }
-    if (checksum) {
-      const formatted = formatChecksum(checksum);
-      if (formatted) {
-        options['checksum'] = formatted;
-      }
-    }
+    const formattedChecksum = checksum ? formatChecksum(checksum) : undefined;
 
     let targetDir = routedDir;
     if (!targetDir) {
@@ -274,22 +262,25 @@ export function createAddDownloadAction(ctx: DownloadSliceContext) {
             resolveAria2DownloadUrl(track.url.trim(), effectiveHeaders)
           )
         );
-        const videoProxyOpts = await resolveAria2ProxyOptionsForUrl(proxiedVideoUrl);
-
-        const videoGid = await aria2Client.addUri([proxiedVideoUrl], {
-          ...options,
-          ...videoProxyOpts,
+        const videoGid = await aria2Client.addDownloadGuarded({
+          url: proxiedVideoUrl,
+          headers: effectiveHeaders,
+          dir: targetDir || routedDir || undefined,
           out: videoFilename,
+          checksum: formattedChecksum,
+          extraOptions,
         });
         openedGid = videoGid;
         const audioGids: string[] = [];
         try {
           for (let idx = 0; idx < proxiedAudioUrls.length; idx++) {
-            const audioProxyOpts = await resolveAria2ProxyOptionsForUrl(proxiedAudioUrls[idx]);
-            const aGid = await aria2Client.addUri([proxiedAudioUrls[idx]], {
-              ...options,
-              ...audioProxyOpts,
+            const aGid = await aria2Client.addDownloadGuarded({
+              url: proxiedAudioUrls[idx],
+              headers: effectiveHeaders,
+              dir: targetDir || routedDir || undefined,
               out: audioFilenames[idx],
+              checksum: formattedChecksum,
+              extraOptions,
             });
             audioGids.push(aGid);
           }
@@ -345,15 +336,13 @@ export function createAddDownloadAction(ctx: DownloadSliceContext) {
                 cleanUrl,
                 effectiveHeaders
               );
-              const subProxyOpts = await resolveAria2ProxyOptionsForUrl(sub.url);
-              const subOpts: Record<string, string | string[]> = {
-                'check-certificate': 'true',
-                ...(targetDir ? { dir: targetDir } : {}),
-                ...(subHeaders.length > 0 ? { header: subHeaders } : {}),
-                ...subProxyOpts,
+              const subGid = await aria2Client.addDownloadGuarded({
+                url: sub.url,
+                headers: subHeaders,
+                dir: targetDir || undefined,
                 out: subFilename,
-              };
-              const subGid = await aria2Client.addUri([sub.url], subOpts);
+                extraOptions: { 'check-certificate': 'true' },
+              });
               const iso = sub.iso639_2 ? toIso639_2(sub.iso639_2) : toIso639_2(sub.lang);
               subtitleTracksMeta.push({
                 gid: subGid,
@@ -402,15 +391,14 @@ export function createAddDownloadAction(ctx: DownloadSliceContext) {
               cleanUrl,
               effectiveHeaders
             );
-            const subOpts: Record<string, string | string[]> = {
-              'check-certificate': 'true',
-              ...(targetDir ? { dir: targetDir } : {}),
-              ...(subHeaders.length > 0 ? { header: subHeaders } : {}),
-              out: subFilename,
-            };
             try {
-              const subProxyOpts = await resolveAria2ProxyOptionsForUrl(sub.url);
-              await aria2Client.addUri([sub.url], { ...subOpts, ...subProxyOpts });
+              await aria2Client.addDownloadGuarded({
+                url: sub.url,
+                headers: subHeaders,
+                dir: targetDir || undefined,
+                out: subFilename,
+                extraOptions: { 'check-certificate': 'true' },
+              });
             } catch (subErr) {
               console.warn(`Failed to enqueue sidecar subtitle (${sub.lang}):`, subErr);
             }
@@ -613,7 +601,6 @@ export function createAddDownloadAction(ctx: DownloadSliceContext) {
             });
             if (reRoutedDir) {
               targetDir = reRoutedDir;
-              options['dir'] = reRoutedDir;
             }
           }
         }
@@ -632,11 +619,16 @@ export function createAddDownloadAction(ctx: DownloadSliceContext) {
             finalFilename = sRes.uniqueName;
             if (sRes.reservationKey) localReservationKeys.push(sRes.reservationKey);
           }
-          options['out'] = finalFilename;
         }
         const proxiedUrl = await resolveAria2DownloadUrl(cleanUrl, effectiveHeaders);
-        const singleProxyOpts = await resolveAria2ProxyOptionsForUrl(proxiedUrl);
-        const gid = await aria2Client.addUri([proxiedUrl], { ...options, ...singleProxyOpts });
+        const gid = await aria2Client.addDownloadGuarded({
+          url: proxiedUrl,
+          headers: effectiveHeaders,
+          dir: targetDir || routedDir || undefined,
+          out: finalFilename,
+          checksum: formattedChecksum,
+          extraOptions,
+        });
         openedGid = gid;
 
         if (requestedSubtitles.length > 0) {
@@ -655,15 +647,14 @@ export function createAddDownloadAction(ctx: DownloadSliceContext) {
               cleanUrl,
               effectiveHeaders
             );
-            const subOpts: Record<string, string | string[]> = {
-              'check-certificate': 'true',
-              ...(targetDir ? { dir: targetDir } : {}),
-              ...(subHeaders.length > 0 ? { header: subHeaders } : {}),
-              out: subFilename,
-            };
             try {
-              const subProxyOpts = await resolveAria2ProxyOptionsForUrl(sub.url);
-              await aria2Client.addUri([sub.url], { ...subOpts, ...subProxyOpts });
+              await aria2Client.addDownloadGuarded({
+                url: sub.url,
+                headers: subHeaders,
+                dir: targetDir || undefined,
+                out: subFilename,
+                extraOptions: { 'check-certificate': 'true' },
+              });
             } catch (subErr) {
               console.warn(`Failed to enqueue sidecar subtitle (${sub.lang}):`, subErr);
             }

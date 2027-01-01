@@ -414,6 +414,36 @@ export class Aria2Client {
     return this.call<string>("addUri", [uris, options || {}]);
   }
 
+  async addDownloadGuarded(params: {
+    url: string;
+    headers?: string[];
+    dir?: string;
+    out?: string;
+    checksum?: string;
+    extraOptions?: Record<string, string>;
+  }): Promise<string> {
+    if (isTauri()) {
+      const { invoke } = await import('@tauri-apps/api/core');
+      return invoke<string>('add_download_guarded', {
+        url: params.url,
+        headers: params.headers ?? [],
+        dir: params.dir ?? null,
+        out: params.out ?? null,
+        checksum: params.checksum ?? null,
+        extraOptions: params.extraOptions ?? null,
+      });
+    }
+    const opts: Record<string, string | string[]> = {
+      'check-certificate': 'true',
+      ...(params.extraOptions ?? {}),
+    };
+    if (params.headers && params.headers.length > 0) opts['header'] = params.headers;
+    if (params.dir) opts['dir'] = params.dir;
+    if (params.out) opts['out'] = params.out;
+    if (params.checksum) opts['checksum'] = params.checksum;
+    return this.addUri([params.url], opts);
+  }
+
   async changeUri(gid: string, fileIndex: number, delUris: string[], addUris: string[]): Promise<number[]> {
     return this.call<number[]>("changeUri", [gid, fileIndex, delUris, addUris]);
   }

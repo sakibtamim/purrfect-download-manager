@@ -65,6 +65,39 @@ use ytdlp::{
 
 const MAX_TASK_ID_LEN: usize = 64;
 const MAX_FORMAT_ID_LEN: usize = 64;
+const MAX_CONCURRENT_YTDLP_EXTRACTS: usize = 3;
+
+static ACTIVE_YTDLP_EXTRACTS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+struct YtdlpExtractPermit;
+
+impl YtdlpExtractPermit {
+    fn try_acquire() -> Result<Self, String> {
+        use std::sync::atomic::Ordering;
+        loop {
+            let current = ACTIVE_YTDLP_EXTRACTS.load(Ordering::Acquire);
+            if current >= MAX_CONCURRENT_YTDLP_EXTRACTS {
+                return Err(format!(
+                    "Too many concurrent media extractions (max {}). Please wait and try again.",
+                    MAX_CONCURRENT_YTDLP_EXTRACTS
+                ));
+            }
+            if ACTIVE_YTDLP_EXTRACTS
+                .compare_exchange(current, current + 1, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return Ok(Self);
+            }
+        }
+    }
+}
+
+impl Drop for YtdlpExtractPermit {
+    fn drop(&mut self) {
+        ACTIVE_YTDLP_EXTRACTS.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
 
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -179,25 +212,7 @@ fn validate_ytdlp_stream_url(
 }
 
 pub(crate) fn sanitize_filesystem_filename(raw: &str) -> Result<String, String> {
-    let mut cleaned = String::with_capacity(raw.len());
-    for ch in raw.chars() {
-        let is_disallowed_sep = matches!(ch, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|');
-        if ch.is_control() || is_disallowed_sep {
-            continue;
-        }
-        cleaned.push(ch);
-    }
-    let trimmed = cleaned
-        .trim()
-        .trim_start_matches(['-', '.'])
-        .trim_end_matches(['.', ' ']);
-    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
-        return Err("Invalid output filename".to_string());
-    }
-    if trimmed.len() > 255 {
-        return Err("Output filename exceeds 255 bytes".to_string());
-    }
-    Ok(trimmed.to_string())
+    crate::bridge::sanitize_canonical_filename(raw)
 }
 
 pub(crate) fn parse_ytdlp_printed_filepath(
@@ -321,6 +336,7 @@ pub async fn ytdlp_extract_info(
     user_agent: Option<String>,
     referrer: Option<String>,
 ) -> Result<String, String> {
+    let _extract_permit = YtdlpExtractPermit::try_acquire()?;
     let parsed_syntax = validate_public_url_syntax(&video_url)?;
     let resolved_proxy = proxy_state.resolve_for_url(parsed_syntax.as_str())?;
     let parsed = if crate::net_security::should_validate_url_dns(resolved_proxy.as_ref()) {
@@ -374,6 +390,7 @@ pub async fn ytdlp_extract_playlist(
     user_agent: Option<String>,
     referer: Option<String>,
 ) -> Result<String, String> {
+    let _extract_permit = YtdlpExtractPermit::try_acquire()?;
     let validated_cap = validate_playlist_max_items(max_items)?;
     let parsed_syntax = validate_public_url_syntax(&url)?;
     let resolved_proxy = proxy_state.resolve_for_url(parsed_syntax.as_str())?;

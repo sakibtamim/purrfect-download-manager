@@ -1,4 +1,4 @@
-import { decodeFilename, getFileCategory } from '@/lib/utils';
+import { decodeFilename, getFileCategory, sanitizeFilename } from '@/lib/utils';
 
 export const FILENAME_TEMPLATE_TOKENS = [
   'name',
@@ -14,8 +14,8 @@ export type FilenameTemplateToken = (typeof FILENAME_TEMPLATE_TOKENS)[number];
 const ALLOWED_TOKEN_SET: ReadonlySet<string> = new Set(FILENAME_TEMPLATE_TOKENS);
 const COMPOUND_EXTENSIONS = ['.tar.gz', '.tar.bz2', '.tar.xz'] as const;
 const TOKEN_PATTERN = /\{([a-zA-Z0-9_]*)\}/g;
-const CONTROL_CHARS_RE = /[\x00-\x1f\x7f]/g;
-const CONTROL_CHARS_TEST_RE = /[\x00-\x1f\x7f]/;
+const CONTROL_CHARS_RE = /[\p{Cf}\x00-\x1f\x7f-\x9f]/gu;
+const CONTROL_CHARS_TEST_RE = /[\p{Cf}\x00-\x1f\x7f-\x9f]/u;
 
 export interface FilenameTemplateContext {
   filename: string;
@@ -126,14 +126,9 @@ function sanitizeFinalFilename(raw: string, fallback: string): string {
     return fallback;
   }
 
-  const finalCleaned = decoded
-    .replace(CONTROL_CHARS_RE, '')
-    .replace(/[/\\]/g, '')
-    .replace(/\.\.+/g, '')
-    .replace(/\s+/g, ' ')
-    .replace(/^[-.\s]+/, '')
-    .replace(/[.\s]+$/, '')
-    .trim();
+  const finalCleaned = sanitizeFilename(
+    decoded.replace(/\.\.+/g, '').replace(/\s+/g, ' ')
+  );
 
   if (!finalCleaned || finalCleaned === '.' || finalCleaned === '..' || finalCleaned === 'Unknown') {
     return fallback;
