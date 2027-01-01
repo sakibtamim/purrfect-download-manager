@@ -260,7 +260,7 @@ export function DashboardHeader() {
   };
 
   return (
-    <header className="relative h-12 shrink-0 flex items-center justify-between gap-1.5 px-2.5 lg:px-3.5 bg-background/90 glass border-b border-border select-none">
+    <header className="relative z-30 h-12 shrink-0 flex items-center justify-between gap-1.5 px-2.5 lg:px-3.5 bg-background/90 glass border-b border-border select-none">
       {/* Left: Active badge + Queue actions */}
       <div className="flex items-center gap-1 lg:gap-1.5 min-w-0">
         <div
@@ -353,7 +353,7 @@ export function DashboardHeader() {
             {queueMenuOpen && (
               <div
                 role="menu"
-                className="absolute left-0 top-full mt-1.5 z-50 w-52 rounded-md border border-border bg-card shadow-lg p-1 text-xs"
+                className="absolute left-0 top-full mt-1.5 z-50 w-52 rounded-md border border-border bg-popover text-popover-foreground shadow-xl p-1 text-xs"
               >
                 <button
                   type="button"
@@ -424,7 +424,7 @@ export function DashboardHeader() {
             {whenDoneMenuOpen && (
               <div
                 role="menu"
-                className="absolute left-0 top-full mt-1.5 z-50 w-44 rounded-md border border-border bg-card shadow-lg p-1 text-xs"
+                className="absolute left-0 top-full mt-1.5 z-50 w-44 rounded-md border border-border bg-popover text-popover-foreground shadow-xl p-1 text-xs"
               >
                 <div className="px-2.5 py-1 text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">
                   When Done
