@@ -6,8 +6,20 @@ use std::fs;
 #[test]
 fn test_sidecar_filename_escapes_percent_and_append_bounded_line() {
     assert_eq!(
+        sanitize_filesystem_filename("100% Complete.mp4").unwrap(),
+        "100% Complete.mp4"
+    );
+    assert_eq!(
+        sanitize_sidecar_filename("100% Complete.mp4").unwrap(),
+        "100%% Complete.mp4"
+    );
+    assert_eq!(
         sanitize_sidecar_filename("%(title)s_100%.mp4").unwrap(),
         "%%(title)s_100%%.mp4"
+    );
+    assert_eq!(
+        sanitize_filesystem_filename("%(title)s_100%.mp4").unwrap(),
+        "%(title)s_100%.mp4"
     );
     // Verify off-by-one boundary: when buf.len() == max_bytes - 1, no trailing dangling '\n' is pushed
     let mut buf = "a".repeat(MAX_SIDECAR_OUTPUT_BYTES - 1);

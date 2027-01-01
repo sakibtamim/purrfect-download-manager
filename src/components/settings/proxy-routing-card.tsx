@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef } from "react";
 import { AlertCircle, Check, ChevronDown, ChevronRight, Plus, Shield, Trash2, Waypoints } from "lucide-react";
 import { useDownloadStore } from "@/store/downloadStore";
 import { formatInvokeError } from "@/lib/diagnostics";
@@ -37,9 +37,15 @@ export function ProxyRoutingCard() {
   const setProxyConfig = useDownloadStore((state) => state.setProxyConfig);
 
   const [editedDraft, setEditedDraft] = useState<ProxyConfig | null>(null);
+  const editedDraftRef = useRef<ProxyConfig | null>(null);
+  const savingRef = useRef(false);
   const draft = editedDraft ?? storedConfig;
   const setDraft = (updater: (prev: ProxyConfig) => ProxyConfig) => {
-    setEditedDraft((prev) => updater(prev ?? storedConfig));
+    setEditedDraft((prev) => {
+      const next = updater(prev ?? storedConfig);
+      editedDraftRef.current = next;
+      return next;
+    });
   };
 
   const [passwordDrafts, setPasswordDrafts] = useState<Record<string, string>>({});
@@ -156,12 +162,42 @@ export function ProxyRoutingCard() {
     return false;
   };
 
+  const handleToggleEnabled = async (checked: boolean) => {
+    if (savingRef.current) return;
+    const nextStored: ProxyConfig = { ...storedConfig, enabled: checked };
+    const validationErr = validateProxyConfig(nextStored);
+    if (validationErr) {
+      setError(validationErr);
+      return;
+    }
+    savingRef.current = true;
+    setSaving(true);
+    setError("");
+    try {
+      await setProxyConfig(nextStored);
+      const hadDraft = editedDraftRef.current !== null;
+      setEditedDraft((prev) => {
+        const next = prev ? { ...prev, enabled: checked } : null;
+        editedDraftRef.current = next;
+        return next;
+      });
+      if (!hadDraft) setSavedNotice(true);
+    } catch (err) {
+      setError(formatInvokeError(err, "Failed to update proxy routing."));
+    } finally {
+      savingRef.current = false;
+      setSaving(false);
+    }
+  };
+
   const handleSave = async () => {
+    if (savingRef.current) return;
     const validationErr = validateProxyConfig(draft);
     if (validationErr) {
       setError(validationErr);
       return;
     }
+    savingRef.current = true;
     setSaving(true);
     setError("");
     let configSaved = false;
@@ -194,6 +230,7 @@ export function ProxyRoutingCard() {
       }
       setDeletedProxyIds([]);
       setPasswordDrafts({});
+      editedDraftRef.current = null;
       setEditedDraft(null);
       setSavedNotice(true);
     } catch (err) {
@@ -202,6 +239,7 @@ export function ProxyRoutingCard() {
           const { invoke } = await import("@tauri-apps/api/core");
           const synced = await refreshProxyStatus(invoke);
           if (synced) {
+            editedDraftRef.current = null;
             setEditedDraft(null);
           }
         } catch (refreshErr) {
@@ -210,6 +248,7 @@ export function ProxyRoutingCard() {
       }
       setError(formatInvokeError(err, "Failed to save proxy routing settings."));
     } finally {
+      savingRef.current = false;
       setSaving(false);
     }
   };
@@ -230,9 +269,9 @@ export function ProxyRoutingCard() {
           <Switch
             id="proxy-enabled"
             checked={draft.enabled}
+            disabled={saving}
             onCheckedChange={(checked) => {
-              setError("");
-              setDraft((prev) => ({ ...prev, enabled: checked }));
+              void handleToggleEnabled(checked);
             }}
             aria-label="Toggle proxy routing"
           />

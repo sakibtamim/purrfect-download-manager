@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef } from "react";
 import { AlertCircle, CalendarClock, Plus, Trash2, Check } from "lucide-react";
 import { useDownloadStore } from "@/store/downloadStore";
 import { formatInvokeError } from "@/lib/diagnostics";
@@ -29,9 +29,15 @@ export function BandwidthScheduleCard() {
   const setBandwidthSchedule = useDownloadStore((state) => state.setBandwidthSchedule);
 
   const [editedDraft, setEditedDraft] = useState<BandwidthScheduleConfig | null>(null);
+  const editedDraftRef = useRef<BandwidthScheduleConfig | null>(null);
+  const savingRef = useRef(false);
   const draft = editedDraft ?? storedSchedule;
   const setDraft = (updater: (prev: BandwidthScheduleConfig) => BandwidthScheduleConfig) => {
-    setEditedDraft((prev) => updater(prev ?? storedSchedule));
+    setEditedDraft((prev) => {
+      const next = updater(prev ?? storedSchedule);
+      editedDraftRef.current = next;
+      return next;
+    });
   };
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
@@ -88,21 +94,53 @@ export function BandwidthScheduleCard() {
     }));
   };
 
+  const handleToggleEnabled = async (checked: boolean) => {
+    if (savingRef.current) return;
+    const nextStored: BandwidthScheduleConfig = { ...storedSchedule, enabled: checked };
+    const validationErr = validateBandwidthSchedule(nextStored);
+    if (validationErr) {
+      setError(validationErr);
+      return;
+    }
+    savingRef.current = true;
+    setSaving(true);
+    setError("");
+    try {
+      await setBandwidthSchedule(nextStored);
+      const hadDraft = editedDraftRef.current !== null;
+      setEditedDraft((prev) => {
+        const next = prev ? { ...prev, enabled: checked } : null;
+        editedDraftRef.current = next;
+        return next;
+      });
+      if (!hadDraft) setSavedNotice(true);
+    } catch (err) {
+      setError(formatInvokeError(err, "Failed to update bandwidth scheduler."));
+    } finally {
+      savingRef.current = false;
+      setSaving(false);
+    }
+  };
+
   const handleSave = async () => {
+    if (savingRef.current) return;
     const validationErr = validateBandwidthSchedule(draft);
     if (validationErr) {
       setError(validationErr);
       return;
     }
+    savingRef.current = true;
     setSaving(true);
     setError("");
     try {
       await setBandwidthSchedule(draft);
+      editedDraftRef.current = null;
       setEditedDraft(null);
       setSavedNotice(true);
     } catch (err) {
       setError(formatInvokeError(err, "Failed to save bandwidth schedule."));
     } finally {
+      savingRef.current = false;
       setSaving(false);
     }
   };
@@ -123,9 +161,9 @@ export function BandwidthScheduleCard() {
           <Switch
             id="scheduler-enabled"
             checked={draft.enabled}
+            disabled={saving}
             onCheckedChange={(checked) => {
-              setError("");
-              setDraft((prev) => ({ ...prev, enabled: checked }));
+              void handleToggleEnabled(checked);
             }}
             aria-label="Toggle bandwidth scheduler"
           />

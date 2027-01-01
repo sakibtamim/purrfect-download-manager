@@ -11,6 +11,12 @@ use super::http::{
 };
 use super::{ProxyTarget, RangeProxyState, RANGE_CHUNK_SIZE_BYTES};
 
+pub(super) fn checked_range_len(start: u64, end_inclusive: u64) -> Option<u64> {
+    end_inclusive
+        .checked_sub(start)
+        .and_then(|diff| diff.checked_add(1))
+}
+
 pub(super) fn send_stream_response<R: Read + Send + 'static>(
     request: tiny_http::Request,
     has_range_header: bool,
@@ -20,14 +26,14 @@ pub(super) fn send_stream_response<R: Read + Send + 'static>(
     content_type: Option<&str>,
     reader: R,
 ) {
-    let response_len = actual_end - req_start + 1;
-    let len_usize = match usize::try_from(response_len) {
-        Ok(n) if n < usize::MAX => n,
-        _ => {
-            respond_status(request, 502, "Response size exceeds platform limits");
-            return;
-        }
-    };
+    let len_usize =
+        match checked_range_len(req_start, actual_end).and_then(|n| usize::try_from(n).ok()) {
+            Some(n) if n < usize::MAX => n,
+            _ => {
+                respond_status(request, 502, "Response size exceeds platform limits");
+                return;
+            }
+        };
 
     let mut headers = Vec::new();
     push_nosniff_header(&mut headers);
@@ -273,8 +279,11 @@ impl Read for ChunkedRangeReader {
         }
 
         if self.leftover_pos < self.leftover.len() {
-            let remaining_req =
-                (self.end_inclusive - self.next_offset + 1).min(buf.len() as u64) as usize;
+            let remaining_u64 = checked_range_len(self.next_offset, self.end_inclusive)
+                .ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "Range length overflow")
+                })?;
+            let remaining_req = remaining_u64.min(buf.len() as u64) as usize;
             let avail = self.leftover.len() - self.leftover_pos;
             let to_copy = avail.min(remaining_req);
             buf[..to_copy]
@@ -337,7 +346,10 @@ impl Read for ChunkedRangeReader {
                         }
                     }
 
-                    let remaining_req = self.end_inclusive - self.next_offset + 1;
+                    let remaining_req = checked_range_len(self.next_offset, self.end_inclusive)
+                        .ok_or_else(|| {
+                            io::Error::new(io::ErrorKind::InvalidData, "Range length overflow")
+                        })?;
                     let to_copy = (slice.len() as u64)
                         .min(buf.len() as u64)
                         .min(remaining_req) as usize;

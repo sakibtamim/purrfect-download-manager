@@ -699,6 +699,56 @@ pub fn delete_downloaded_file(
     )
 }
 
+const ALLOWED_SIDECAR_MEDIA_EXTS: &[&str] = &[
+    "mp4", "webm", "m4a", "mkv", "aac", "opus", "ogg", "flac", "mp3", "wav", "ts", "m4s", "mov",
+    "avi", "flv", "3gp", "m4v", "ogv",
+];
+
+const ALLOWED_SIDECAR_TEMP_EXTS: &[&str] = &["part", "ytdl", "temp"];
+
+fn is_part_frag_part(part: &str) -> bool {
+    let lower = part.to_ascii_lowercase();
+    lower
+        .strip_prefix("part-frag")
+        .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn is_part_frag_suffix(suffix: &str) -> bool {
+    if suffix.is_empty() {
+        return false;
+    }
+    let mut parts = suffix.split('.');
+    let Some(first) = parts.next() else {
+        return false;
+    };
+    if !is_part_frag_part(first) {
+        return false;
+    }
+    parts.all(|p| {
+        let lower = p.to_ascii_lowercase();
+        !lower.is_empty() && ALLOWED_SIDECAR_TEMP_EXTS.contains(&lower.as_str())
+    })
+}
+
+fn is_allowed_sidecar_fragment_suffix(suffix: &str) -> bool {
+    if suffix.is_empty() {
+        return false;
+    }
+    let mut parts = suffix.split('.');
+    let Some(media_ext) = parts.next() else {
+        return false;
+    };
+    let media_lower = media_ext.to_ascii_lowercase();
+    if media_lower.is_empty() || !ALLOWED_SIDECAR_MEDIA_EXTS.contains(&media_lower.as_str()) {
+        return false;
+    }
+    parts.all(|part| {
+        let lower = part.to_ascii_lowercase();
+        !lower.is_empty()
+            && (ALLOWED_SIDECAR_TEMP_EXTS.contains(&lower.as_str()) || is_part_frag_part(&lower))
+    })
+}
+
 fn is_matching_sidecar_fragment(entry_name: &str, file_name: &str, stem: &str) -> bool {
     if entry_name == file_name {
         return true;
@@ -706,18 +756,24 @@ fn is_matching_sidecar_fragment(entry_name: &str, file_name: &str, stem: &str) -
     if entry_name == format!("{}.part", file_name) || entry_name == format!("{}.ytdl", file_name) {
         return true;
     }
-    if entry_name.starts_with(&format!("{}.part-Frag", file_name)) {
+    if entry_name
+        .strip_prefix(&format!("{}.", file_name))
+        .is_some_and(is_part_frag_suffix)
+    {
         return true;
     }
     if !stem.is_empty() {
-        if entry_name.starts_with(&format!("{}.part-Frag", stem)) {
+        if entry_name
+            .strip_prefix(&format!("{}.", stem))
+            .is_some_and(is_part_frag_suffix)
+        {
             return true;
         }
         let prefix = format!("{}.f", stem);
         if let Some(rest) = entry_name.strip_prefix(&prefix) {
             let digits_len = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
             if digits_len > 0 && rest.as_bytes().get(digits_len) == Some(&b'.') {
-                return true;
+                return is_allowed_sidecar_fragment_suffix(&rest[digits_len + 1..]);
             }
         }
     }
@@ -2057,6 +2113,93 @@ mod tests {
         assert!(!fmt_file.exists());
         assert!(!fmt_part.exists());
         assert!(unrelated.exists());
+    }
+
+    #[test]
+    fn test_is_matching_sidecar_fragment_restricts_extensions() {
+        // Non-media user files with .f<digits>.<ext> must NOT be matched
+        assert!(!is_matching_sidecar_fragment(
+            "report.f2024.docx",
+            "report.pdf",
+            "report"
+        ));
+        assert!(!is_matching_sidecar_fragment(
+            "report.f2024.json",
+            "report.pdf",
+            "report"
+        ));
+        assert!(!is_matching_sidecar_fragment(
+            "report.f1.zip",
+            "report.pdf",
+            "report"
+        ));
+        assert!(!is_matching_sidecar_fragment(
+            "frame.f1.png",
+            "frame.mp4",
+            "frame"
+        ));
+        assert!(!is_matching_sidecar_fragment(
+            "video.f137.mp4.bak",
+            "video.mp4",
+            "video"
+        ));
+        assert!(!is_matching_sidecar_fragment(
+            "video.mp4.part-Frag",
+            "video.mp4",
+            "video"
+        ));
+        assert!(!is_matching_sidecar_fragment(
+            "video.mp4.part-FragX",
+            "video.mp4",
+            "video"
+        ));
+        assert!(!is_matching_sidecar_fragment(
+            "video.part-FragBackup.docx",
+            "video.mp4",
+            "video"
+        ));
+        assert!(!is_matching_sidecar_fragment(
+            "video.f137.mp4.part-FragX",
+            "video.mp4",
+            "video"
+        ));
+
+        // Known yt-dlp media + temp extensions MUST match
+        assert!(is_matching_sidecar_fragment(
+            "video.f137.mp4",
+            "video.mp4",
+            "video"
+        ));
+        assert!(is_matching_sidecar_fragment(
+            "video.f251.webm",
+            "video.mp4",
+            "video"
+        ));
+        assert!(is_matching_sidecar_fragment(
+            "video.f140.m4a.part",
+            "video.mp4",
+            "video"
+        ));
+        assert!(is_matching_sidecar_fragment(
+            "video.f140.M4A.PART",
+            "video.mp4",
+            "video"
+        ));
+        assert!(is_matching_sidecar_fragment(
+            "video.f137.mp4.part-Frag1",
+            "video.mp4",
+            "video"
+        ));
+        assert!(is_matching_sidecar_fragment(
+            "video.f137.mp4.part-Frag1.part",
+            "video.mp4",
+            "video"
+        ));
+        assert!(is_matching_sidecar_fragment(
+            "video.mp4.part-Frag12",
+            "video.mp4",
+            "video"
+        ));
     }
 
     #[test]

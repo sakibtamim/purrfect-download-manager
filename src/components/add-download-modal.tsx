@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useEffect, useMemo } from "react";
+import { useState, useEffect, useMemo, useRef } from "react";
 import { AlertCircle, Film, ListVideo, Loader2, Upload, List } from "lucide-react";
 import { useAppStore } from "@/store";
 import { formatInvokeError } from "@/lib/diagnostics";
@@ -46,6 +46,7 @@ export function AddDownloadModal() {
   const [isExtracting, setIsExtracting] = useState(false);
   const [isExtractingPlaylist, setIsExtractingPlaylist] = useState(false);
   const [isImporting, setIsImporting] = useState(false);
+  const busyRef = useRef(false);
   const looksLikeMedia = mode === "single" && isMediaPageUrl(url);
   const looksLikePlaylist = mode === "single" && isPlaylistLikeUrl(url);
 
@@ -113,10 +114,12 @@ export function AddDownloadModal() {
   };
 
   const handleImportFile = async () => {
+    if (busyRef.current) return;
     if (!isTauri()) {
       setFormError("Queue file import is only available in the desktop app.");
       return;
     }
+    busyRef.current = true;
     setIsImporting(true);
     setFormError("");
     try {
@@ -138,12 +141,14 @@ export function AddDownloadModal() {
     } catch (error) {
       setFormError(error instanceof Error ? error.message : String(error));
     } finally {
+      busyRef.current = false;
       setIsImporting(false);
     }
   };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (busyRef.current) return;
 
     if (mode === "multi") {
       if (parsedMulti.items.length === 0) {
@@ -170,6 +175,7 @@ export function AddDownloadModal() {
       return;
     }
 
+    busyRef.current = true;
     setIsSubmitting(true);
     setFormError("");
     try {
@@ -179,11 +185,13 @@ export function AddDownloadModal() {
     } catch (error) {
       setFormError(formatInvokeError(error, "Failed to add download."));
     } finally {
+      busyRef.current = false;
       setIsSubmitting(false);
     }
   };
 
   const handleExtractMedia = async () => {
+    if (busyRef.current) return;
     const trimmedUrl = url.trim();
     if (!trimmedUrl) {
       setFormError("Please enter a media page URL.");
@@ -194,6 +202,7 @@ export function AddDownloadModal() {
       return;
     }
 
+    busyRef.current = true;
     setIsExtracting(true);
     setFormError("");
     try {
@@ -218,11 +227,13 @@ export function AddDownloadModal() {
     } catch (error) {
       setFormError(formatInvokeError(error, "Failed to extract media info."));
     } finally {
+      busyRef.current = false;
       setIsExtracting(false);
     }
   };
 
   const handleExtractPlaylist = async () => {
+    if (busyRef.current) return;
     const trimmedUrl = url.trim();
     if (!trimmedUrl) {
       setFormError("Please enter a playlist URL.");
@@ -233,6 +244,7 @@ export function AddDownloadModal() {
       return;
     }
 
+    busyRef.current = true;
     setIsExtractingPlaylist(true);
     setFormError("");
     try {
@@ -243,6 +255,7 @@ export function AddDownloadModal() {
     } catch (error) {
       setFormError(formatInvokeError(error, "Failed to extract playlist info."));
     } finally {
+      busyRef.current = false;
       setIsExtractingPlaylist(false);
     }
   };
@@ -294,7 +307,7 @@ export function AddDownloadModal() {
           </button>
         </div>
 
-        <form onSubmit={(e) => void handleSubmit(e)}>
+        <form noValidate onSubmit={(e) => void handleSubmit(e)}>
           <div className="grid gap-4 py-3">
             {mode === "single" ? (
               <div className="grid gap-1.5">

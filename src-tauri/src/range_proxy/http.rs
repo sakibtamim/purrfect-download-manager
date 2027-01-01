@@ -173,6 +173,8 @@ pub(super) fn parse_content_range(header_val: &str) -> Option<ContentRange> {
         if end >= t {
             return None;
         }
+    } else if end == u64::MAX {
+        return None;
     }
     Some(ContentRange::Bytes { start, end, total })
 }

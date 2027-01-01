@@ -250,17 +250,17 @@ export function DownloadCard({ download }: { download: Aria2Download }) {
                 </>
               )}
               {download.status === "active" && (
-                <Button disabled={isMuxing} variant="ghost" size="icon-xs" className="h-7 w-7 text-muted-foreground hover:text-amber-500 dark:hover:text-amber-400 hover:bg-amber-500/10" title="Pause" aria-label="Pause download" onClick={(e) => { e.stopPropagation(); if (isMuxing) return; pauseDownload(download.gid); }}>
+                <Button disabled={isMuxing} variant="ghost" size="icon-xs" className="h-7 w-7 text-muted-foreground hover:text-amber-500 dark:hover:text-amber-400 hover:bg-amber-500/10" title="Pause" aria-label="Pause download" onClick={(e) => { e.stopPropagation(); if (isMuxing) return; void pauseDownload(download.gid).catch((err) => setActionError(formatInvokeError(err, "Failed to pause download."))); }}>
                   <Pause className="h-3.5 w-3.5" />
                 </Button>
               )}
               {download.status === "paused" && (
-                <Button disabled={isMuxing} variant="ghost" size="icon-xs" className="h-7 w-7 text-muted-foreground hover:text-emerald-500 dark:hover:text-emerald-400 hover:bg-emerald-500/10" title="Resume" aria-label="Resume download" onClick={(e) => { e.stopPropagation(); if (isMuxing) return; resumeDownload(download.gid); }}>
+                <Button disabled={isMuxing} variant="ghost" size="icon-xs" className="h-7 w-7 text-muted-foreground hover:text-emerald-500 dark:hover:text-emerald-400 hover:bg-emerald-500/10" title="Resume" aria-label="Resume download" onClick={(e) => { e.stopPropagation(); if (isMuxing) return; void resumeDownload(download.gid).catch((err) => setActionError(formatInvokeError(err, "Failed to resume download."))); }}>
                   <Play className="h-3.5 w-3.5" />
                 </Button>
               )}
               {(download.status === "active" || download.status === "paused" || download.status === "waiting") && (
-                <Button variant="ghost" size="icon-xs" className="h-7 w-7 text-muted-foreground hover:text-red-500 dark:hover:text-red-400 hover:bg-red-500/10" title="Cancel" aria-label="Cancel download" onClick={(e) => { e.stopPropagation(); cancelDownload(download.gid); }}>
+                <Button variant="ghost" size="icon-xs" className="h-7 w-7 text-muted-foreground hover:text-red-500 dark:hover:text-red-400 hover:bg-red-500/10" title="Cancel" aria-label="Cancel download" onClick={(e) => { e.stopPropagation(); void cancelDownload(download.gid).catch((err) => setActionError(formatInvokeError(err, "Failed to cancel download."))); }}>
                   <X className="h-3.5 w-3.5" />
                 </Button>
               )}
@@ -289,7 +289,9 @@ export function DownloadCard({ download }: { download: Aria2Download }) {
                     aria-label="Show download in folder"
                     onClick={(e) => {
                       e.stopPropagation();
-                      void revealDownloadInFolder(filePath, download.dir);
+                      void revealDownloadInFolder(filePath, download.dir).catch((err) =>
+                        setActionError(formatInvokeError(err, "Failed to show download in folder."))
+                      );
                     }}
                   >
                     <FolderOpen className="h-3.5 w-3.5" />
@@ -372,10 +374,30 @@ export function DownloadCard({ download }: { download: Aria2Download }) {
         position={contextMenuPos}
         onClose={handleCloseContextMenu}
         isRedownloading={isRedownloading}
-        onPause={(gid) => !isMuxing && pauseDownload(gid)}
-        onResume={(gid) => !isMuxing && resumeDownload(gid)}
-        onOpenFile={(path) => void openDownloadFile(path)}
-        onOpenFolder={(path) => void revealDownloadInFolder(path, download.dir)}
+        onPause={(gid) => {
+          if (!isMuxing) {
+            void pauseDownload(gid).catch((err) =>
+              setActionError(formatInvokeError(err, "Failed to pause download."))
+            );
+          }
+        }}
+        onResume={(gid) => {
+          if (!isMuxing) {
+            void resumeDownload(gid).catch((err) =>
+              setActionError(formatInvokeError(err, "Failed to resume download."))
+            );
+          }
+        }}
+        onOpenFile={(path) => {
+          void openDownloadFile(path).catch((err) =>
+            setActionError(formatInvokeError(err, "Failed to open download file."))
+          );
+        }}
+        onOpenFolder={(path) => {
+          void revealDownloadInFolder(path, download.dir).catch((err) =>
+            setActionError(formatInvokeError(err, "Failed to show download in folder."))
+          );
+        }}
         onRedownload={() => void handleRedownload()}
         onRefreshAddress={() => setIsRefreshAddressOpen(true)}
         onViewDetails={(gid) => setSelectedDownload(gid)}

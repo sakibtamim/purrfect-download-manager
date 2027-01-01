@@ -178,7 +178,7 @@ fn validate_ytdlp_stream_url(
     is_public_http_url(raw_url)
 }
 
-pub(crate) fn sanitize_sidecar_filename(raw: &str) -> Result<String, String> {
+pub(crate) fn sanitize_filesystem_filename(raw: &str) -> Result<String, String> {
     let mut cleaned = String::with_capacity(raw.len());
     for ch in raw.chars() {
         #[cfg(windows)]
@@ -189,12 +189,7 @@ pub(crate) fn sanitize_sidecar_filename(raw: &str) -> Result<String, String> {
         if ch.is_control() || is_disallowed_sep {
             continue;
         }
-        if ch == '%' {
-            // Escape '%' so yt-dlp does not interpret %(...)s output template directives.
-            cleaned.push_str("%%");
-        } else {
-            cleaned.push(ch);
-        }
+        cleaned.push(ch);
     }
     let trimmed = cleaned.trim().trim_start_matches(['-', '.']);
     if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
@@ -204,6 +199,12 @@ pub(crate) fn sanitize_sidecar_filename(raw: &str) -> Result<String, String> {
         return Err("Output filename exceeds 255 bytes".to_string());
     }
     Ok(trimmed.to_string())
+}
+
+pub(crate) fn sanitize_sidecar_filename(raw: &str) -> Result<String, String> {
+    let fs_name = sanitize_filesystem_filename(raw)?;
+    // Escape '%' so yt-dlp does not interpret %(...)s output template directives.
+    Ok(fs_name.replace('%', "%%"))
 }
 
 pub(crate) fn resolve_ytdlp_download_filename(filename: Option<&str>) -> Result<String, String> {
@@ -476,6 +477,12 @@ pub async fn ytdlp_download_media_stream(
     };
     let canon_dir = validate_output_dir(&resolved_output_dir, &allowed_roots)?;
     let safe_filename = resolve_ytdlp_download_filename(filename.as_deref())?;
+    let resolved_fs_filename = filename
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(sanitize_filesystem_filename)
+        .transpose()?;
     let validated_format_id = match format_id.as_deref() {
         Some(fid) if !fid.trim().is_empty() => Some(validate_format_id(fid)?),
         _ => None,
@@ -540,15 +547,7 @@ pub async fn ytdlp_download_media_stream(
     drop(cookie_file);
     drop(proxy_config_file);
 
-    let resolved_path = if filename
-        .as_deref()
-        .map(str::trim)
-        .is_some_and(|s| !s.is_empty())
-    {
-        Some(path_for_cli(&canon_dir.join(&safe_filename)))
-    } else {
-        None
-    };
+    let resolved_path = resolved_fs_filename.map(|name| path_for_cli(&canon_dir.join(name)));
 
     match res {
         Ok(out) => {

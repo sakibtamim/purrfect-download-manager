@@ -26,6 +26,8 @@ const {
   deriveTitleFilename,
   mergeCookiesForUrls,
   getTabStreams,
+  hydrateTabBuckets,
+  hydrateSniffedHashes,
   injectContentScriptsIntoOpenTabs,
   startMediaSniffer,
 } = globalThis.__pdmBg;
@@ -59,6 +61,7 @@ function hydrateState() {
 
 async function ensureStateLoaded() {
   if (!storageHydrated) await hydrateState();
+  await (typeof hydrateSniffedHashes === "function" ? hydrateSniffedHashes() : Promise.resolve());
 }
 
 hydrateState();
@@ -128,6 +131,7 @@ async function getConnectionStatus() {
 }
 
 async function buildEnrichedDownloadPayload(downloadItem) {
+  await (typeof hydrateSniffedHashes === "function" ? hydrateSniffedHashes() : Promise.resolve());
   const cookieString = await collectCookiesForUrl(downloadItem.url);
   const cleanFilename = sanitizeFilename(downloadItem.filename);
   const matchedHash = lookupHash(
@@ -296,9 +300,22 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
 
   const respondAsync = (promise, fallbackError) => {
-    promise
-      .then((res) => sendResponse(res))
-      .catch((err) => sendResponse({ ok: false, error: err?.message || fallbackError }));
+    promise.then(
+      (res) => {
+        try {
+          sendResponse(res);
+        } catch {
+          // Receiver disconnected before response could be delivered.
+        }
+      },
+      (err) => {
+        try {
+          sendResponse({ ok: false, error: err?.message || fallbackError });
+        } catch {
+          // Receiver disconnected before error response could be delivered.
+        }
+      }
+    );
     return true;
   };
 
@@ -306,9 +323,15 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     const tabId = sender.tab
       ? sender.tab.id
       : (typeof message.tabId === "number" ? message.tabId : undefined);
-    const streams = typeof tabId === "number" && tabId >= 0 ? getTabStreams(tabId) : [];
-    sendResponse({ ok: true, streams });
-    return false;
+    return respondAsync(
+      (typeof hydrateTabBuckets === "function" ? hydrateTabBuckets() : Promise.resolve()).then(
+        () => ({
+          ok: true,
+          streams: typeof tabId === "number" && tabId >= 0 ? getTabStreams(tabId) : [],
+        })
+      ),
+      "Streams failed"
+    );
   }
   if (message.type === "DOWNLOAD_BATCH") {
     return respondAsync(handleDownloadBatch(message, sender), "Batch failed");
@@ -319,15 +342,21 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message.type === "MUTE_HOST") {
     let senderHost = "";
     if (sender.tab) {
-      if (sender.tab.url && isHttpUrl(sender.tab.url)) {
+      const sourceUrl =
+        sender.url && isHttpUrl(sender.url)
+          ? sender.url
+          : sender.tab.url && isHttpUrl(sender.tab.url)
+            ? sender.tab.url
+            : "";
+      if (sourceUrl) {
         try {
-          senderHost = new URL(sender.tab.url).hostname;
+          senderHost = normalizeHost(new URL(sourceUrl).hostname);
         } catch {
           senderHost = "";
         }
       }
     } else {
-      senderHost = typeof message.host === "string" ? message.host.trim() : "";
+      senderHost = normalizeHost(typeof message.host === "string" ? message.host : "");
     }
     return respondAsync(handleMuteHost(senderHost, message.muted), "Mute failed");
   }
