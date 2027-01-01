@@ -285,6 +285,8 @@ export async function runFfmpegMux(params: {
   audioInputs: MuxFfmpegAudioInput[];
   subtitleInputs?: MuxFfmpegSubtitleInput[];
   finalPath: string;
+  sourceUrl?: string;
+  referrerUrl?: string;
   totalBytesToMux: number;
   onProgress?: (pct: number) => void;
 }): Promise<{ code: number }> {
@@ -333,6 +335,8 @@ export async function runFfmpegMux(params: {
         ? { subtitleInputs: normalizedSubtitleInputs }
         : {}),
       finalPath: params.finalPath,
+      ...(params.sourceUrl ? { sourceUrl: params.sourceUrl } : {}),
+      ...(params.referrerUrl ? { referrerUrl: params.referrerUrl } : {}),
     });
 
     return { code: typeof code === 'number' ? code : 1 };

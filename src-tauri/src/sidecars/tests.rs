@@ -38,15 +38,13 @@ fn test_sidecar_filename_and_format_id_sanitization() {
         sanitize_sidecar_filename("Wait.. What.mp4").unwrap(),
         "Wait.. What.mp4"
     );
-    #[cfg(windows)]
     assert_eq!(
         sanitize_sidecar_filename("--concat:/etc/passwd\0.mp4").unwrap(),
         "concatetcpasswd.mp4"
     );
-    #[cfg(not(windows))]
     assert_eq!(
-        sanitize_sidecar_filename("--concat:/etc/passwd\0.mp4").unwrap(),
-        "concat:etcpasswd.mp4"
+        sanitize_filesystem_filename("Bad*Name?<Test>:\"|file.mp4. ").unwrap(),
+        "BadNameTestfile.mp4"
     );
     assert_eq!(
         resolve_ytdlp_download_filename(None).unwrap(),
@@ -1148,12 +1146,13 @@ fn test_ytdlp_all_builders_enforce_ignore_config_first_and_no_exec() {
         extract_args.first().map(String::as_str),
         Some("--ignore-config")
     );
-    assert!(extract_args.iter().any(|a| a == "--no-exec"));
     let cfg_pos = extract_args
         .iter()
         .position(|a| a == "--config-location")
         .unwrap();
-    assert!(0 < cfg_pos);
+    let no_exec_pos = extract_args.iter().position(|a| a == "--no-exec").unwrap();
+    let dash_pos = extract_args.iter().position(|a| a == "--").unwrap();
+    assert!(0 < cfg_pos && cfg_pos < no_exec_pos && no_exec_pos < dash_pos);
 
     let playlist_args = build_ytdlp_playlist_args_with_options(
         "https://example.com/list",
@@ -1166,12 +1165,13 @@ fn test_ytdlp_all_builders_enforce_ignore_config_first_and_no_exec() {
         playlist_args.first().map(String::as_str),
         Some("--ignore-config")
     );
-    assert!(playlist_args.iter().any(|a| a == "--no-exec"));
     let pl_cfg_pos = playlist_args
         .iter()
         .position(|a| a == "--config-location")
         .unwrap();
-    assert!(0 < pl_cfg_pos);
+    let pl_no_exec_pos = playlist_args.iter().position(|a| a == "--no-exec").unwrap();
+    let pl_dash_pos = playlist_args.iter().position(|a| a == "--").unwrap();
+    assert!(0 < pl_cfg_pos && pl_cfg_pos < pl_no_exec_pos && pl_no_exec_pos < pl_dash_pos);
 
     let dl_opts = YtdlpDownloadOptions {
         proxy_config_path: Some(proxy_cfg),
@@ -1186,12 +1186,60 @@ fn test_ytdlp_all_builders_enforce_ignore_config_first_and_no_exec() {
         &dl_opts,
     );
     assert_eq!(dl_args.first().map(String::as_str), Some("--ignore-config"));
-    assert!(dl_args.iter().any(|a| a == "--no-exec"));
     assert!(dl_args.iter().any(|a| a == "--windows-filenames"));
     assert!(dl_args.iter().any(|a| a == "--no-overwrites"));
+    assert!(dl_args.iter().any(|a| a == "--no-simulate"));
+    assert!(dl_args
+        .windows(2)
+        .any(|w| w == ["--print", "after_move:PDM_FILEPATH:%(filepath)s"]));
     let dl_cfg_pos = dl_args
         .iter()
         .position(|a| a == "--config-location")
         .unwrap();
-    assert!(0 < dl_cfg_pos);
+    let dl_no_exec_pos = dl_args.iter().position(|a| a == "--no-exec").unwrap();
+    let dl_dash_pos = dl_args.iter().position(|a| a == "--").unwrap();
+    assert!(0 < dl_cfg_pos && dl_cfg_pos < dl_no_exec_pos && dl_no_exec_pos < dl_dash_pos);
+}
+
+#[test]
+fn test_parse_ytdlp_printed_filepath_validates_root_and_regular_file() {
+    let base = std::env::temp_dir().join(format!(
+        "pdm_ytdlp_fp_test_{}",
+        crate::bridge::generate_ephemeral_token().unwrap()
+    ));
+    let allowed = base.join("dl");
+    let outside = base.join("outside");
+    fs::create_dir_all(&allowed).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+
+    let good = allowed.join("final.mp4");
+    let bad = outside.join("evil.mp4");
+    fs::write(&good, b"mp4").unwrap();
+    fs::write(&bad, b"evil").unwrap();
+
+    let roots = vec![allowed.canonicalize().unwrap()];
+    let stdout_ok = format!(
+        "PDM_PROGRESS:10|10|10|5|100%\nPDM_FILEPATH:{}\n",
+        good.display()
+    );
+    assert_eq!(
+        parse_ytdlp_printed_filepath(&stdout_ok, &roots),
+        Some(path_for_cli(&good.canonicalize().unwrap()))
+    );
+
+    let stdout_outside = format!("PDM_FILEPATH:{}\n", bad.display());
+    assert!(parse_ytdlp_printed_filepath(&stdout_outside, &roots).is_none());
+
+    let stdout_trav = format!("PDM_FILEPATH:{}/../outside/evil.mp4\n", allowed.display());
+    assert!(parse_ytdlp_printed_filepath(&stdout_trav, &roots).is_none());
+
+    #[cfg(unix)]
+    {
+        let link = allowed.join("link.mp4");
+        std::os::unix::fs::symlink(&good, &link).unwrap();
+        let stdout_link = format!("PDM_FILEPATH:{}\n", link.display());
+        assert!(parse_ytdlp_printed_filepath(&stdout_link, &roots).is_none());
+    }
+
+    let _ = fs::remove_dir_all(&base);
 }

@@ -24,6 +24,7 @@ pub(super) const MAX_EXTRACT_HEADER_VALUE_BYTES: usize = 1024;
 pub(super) const DEFAULT_PLAYLIST_MAX_ITEMS: u32 = 50;
 pub(super) const MAX_PLAYLIST_MAX_ITEMS: u32 = 200;
 pub(super) const YTDLP_PROGRESS_TEMPLATE: &str = "download:PDM_PROGRESS:%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s|%(progress._percent_str)s";
+pub(super) const YTDLP_FILEPATH_PRINT_TEMPLATE: &str = "after_move:PDM_FILEPATH:%(filepath)s";
 
 pub(super) fn has_node_on_path() -> bool {
     let Some(path_var) = std::env::var_os("PATH") else {
@@ -125,7 +126,6 @@ pub(crate) fn build_ytdlp_extract_args_with_options(
 ) -> Vec<String> {
     let mut args = vec![
         "--ignore-config".to_string(),
-        "--no-exec".to_string(),
         "-f".to_string(),
         "bestvideo+bestaudio/best".to_string(),
         "-J".to_string(),
@@ -154,6 +154,7 @@ pub(crate) fn build_ytdlp_extract_args_with_options(
         args.push("--referer".to_string());
         args.push(referer);
     }
+    args.push("--no-exec".to_string());
     args.push("--".to_string());
     args.push(validated_url.to_string());
     args
@@ -182,7 +183,6 @@ pub(crate) fn build_ytdlp_playlist_args_with_options(
         "--flat-playlist".to_string(),
         "--dump-single-json".to_string(),
         "--no-warnings".to_string(),
-        "--no-exec".to_string(),
         "--playlist-end".to_string(),
         cap.to_string(),
     ];
@@ -206,6 +206,7 @@ pub(crate) fn build_ytdlp_playlist_args_with_options(
         args.push("--referer".to_string());
         args.push(referer);
     }
+    args.push("--no-exec".to_string());
     args.push("--".to_string());
     args.push(validated_url.to_string());
     Ok(args)
@@ -252,7 +253,6 @@ pub(crate) fn build_ytdlp_download_args_with_options(
 ) -> Vec<String> {
     let mut args = vec![
         "--ignore-config".to_string(),
-        "--no-exec".to_string(),
         "--windows-filenames".to_string(),
         "--no-overwrites".to_string(),
         "-N".to_string(),
@@ -260,8 +260,11 @@ pub(crate) fn build_ytdlp_download_args_with_options(
         "--no-playlist".to_string(),
         "--no-warnings".to_string(),
         "--newline".to_string(),
+        "--no-simulate".to_string(),
         "--progress-template".to_string(),
         YTDLP_PROGRESS_TEMPLATE.to_string(),
+        "--print".to_string(),
+        YTDLP_FILEPATH_PRINT_TEMPLATE.to_string(),
         "--merge-output-format".to_string(),
         "mp4".to_string(),
         "--continue".to_string(),
@@ -325,6 +328,7 @@ pub(crate) fn build_ytdlp_download_args_with_options(
     let output_template = path_for_cli(&output_dir.join(safe_filename));
     args.push("-o".to_string());
     args.push(output_template);
+    args.push("--no-exec".to_string());
     args.push("--".to_string());
     args.push(validated_stream_url.to_string());
     args

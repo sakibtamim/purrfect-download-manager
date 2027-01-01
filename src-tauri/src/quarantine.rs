@@ -102,20 +102,39 @@ pub(crate) fn format_macos_quarantine(unix_secs: u64) -> String {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn set_xattr_bytes(path: &Path, name: &str, value: &[u8]) -> Result<(), String> {
-    use std::ffi::CString;
-    use std::os::unix::ffi::OsStrExt;
+fn open_regular_nofollow(path: &Path) -> Result<fs::File, String> {
+    use std::os::unix::fs::OpenOptionsExt;
 
-    let c_path = CString::new(path.as_os_str().as_bytes())
-        .map_err(|_| "Path contains interior NUL byte".to_string())?;
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+        .map_err(|e| format!("Failed to open download for quarantine tagging: {}", e))?;
+    let meta = file.metadata().map_err(|e| {
+        format!(
+            "Failed to stat opened download for quarantine tagging: {}",
+            e
+        )
+    })?;
+    if !meta.is_file() {
+        return Err("Refusing to tag non-regular file or symlink".to_string());
+    }
+    Ok(file)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn fset_xattr_bytes(file: &fs::File, path: &Path, name: &str, value: &[u8]) -> Result<(), String> {
+    use std::ffi::CString;
+    use std::os::unix::io::AsRawFd;
+
     let c_name =
         CString::new(name).map_err(|_| "xattr name contains interior NUL byte".to_string())?;
 
     let rc = unsafe {
         #[cfg(target_os = "linux")]
         {
-            libc::setxattr(
-                c_path.as_ptr(),
+            libc::fsetxattr(
+                file.as_raw_fd(),
                 c_name.as_ptr(),
                 value.as_ptr() as *const libc::c_void,
                 value.len(),
@@ -124,8 +143,8 @@ fn set_xattr_bytes(path: &Path, name: &str, value: &[u8]) -> Result<(), String> 
         }
         #[cfg(target_os = "macos")]
         {
-            libc::setxattr(
-                c_path.as_ptr(),
+            libc::fsetxattr(
+                file.as_raw_fd(),
                 c_name.as_ptr(),
                 value.as_ptr() as *const libc::c_void,
                 value.len(),
@@ -168,22 +187,55 @@ fn set_xattr_bytes(path: &Path, name: &str, value: &[u8]) -> Result<(), String> 
 }
 
 #[cfg(target_os = "linux")]
+pub(crate) fn read_xdg_xattr_urls(path: &Path) -> (Option<String>, Option<String>) {
+    use std::ffi::CString;
+    use std::os::unix::io::AsRawFd;
+
+    let Ok(file) = open_regular_nofollow(path) else {
+        return (None, None);
+    };
+    let read_one = |name: &str| -> Option<String> {
+        let c_name = CString::new(name).ok()?;
+        let mut buf = [0u8; 4096];
+        let n = unsafe {
+            libc::fgetxattr(
+                file.as_raw_fd(),
+                c_name.as_ptr(),
+                buf.as_mut_ptr() as *mut libc::c_void,
+                buf.len(),
+            )
+        };
+        if n <= 0 {
+            return None;
+        }
+        let raw = String::from_utf8(buf[..n as usize].to_vec()).ok()?;
+        redact_url_for_quarantine(&raw)
+    };
+    (
+        read_one("user.xdg.origin.url"),
+        read_one("user.xdg.referrer.url"),
+    )
+}
+
+#[cfg(not(target_os = "linux"))]
+#[allow(dead_code)]
+pub(crate) fn read_xdg_xattr_urls(_path: &Path) -> (Option<String>, Option<String>) {
+    (None, None)
+}
+
+#[cfg(target_os = "linux")]
 pub(crate) fn apply_download_quarantine(
     path: &Path,
     source_url: &str,
     referrer_url: Option<&str>,
 ) -> Result<(), String> {
-    let meta = fs::symlink_metadata(path)
-        .map_err(|e| format!("Failed to stat download for quarantine tagging: {}", e))?;
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return Err("Refusing to tag non-regular file or symlink".to_string());
-    }
+    let file = open_regular_nofollow(path)?;
 
     if let Some(origin) = redact_url_for_quarantine(source_url) {
-        set_xattr_bytes(path, "user.xdg.origin.url", origin.as_bytes())?;
+        fset_xattr_bytes(&file, path, "user.xdg.origin.url", origin.as_bytes())?;
     }
     if let Some(referrer) = referrer_url.and_then(redact_url_for_quarantine) {
-        set_xattr_bytes(path, "user.xdg.referrer.url", referrer.as_bytes())?;
+        fset_xattr_bytes(&file, path, "user.xdg.referrer.url", referrer.as_bytes())?;
     }
     Ok(())
 }
@@ -194,18 +246,14 @@ pub(crate) fn apply_download_quarantine(
     _source_url: &str,
     _referrer_url: Option<&str>,
 ) -> Result<(), String> {
-    let meta = fs::symlink_metadata(path)
-        .map_err(|e| format!("Failed to stat download for quarantine tagging: {}", e))?;
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return Err("Refusing to tag non-regular file or symlink".to_string());
-    }
+    let file = open_regular_nofollow(path)?;
 
     let unix_secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
     let value = format_macos_quarantine(unix_secs);
-    set_xattr_bytes(path, "com.apple.quarantine", value.as_bytes())
+    fset_xattr_bytes(&file, path, "com.apple.quarantine", value.as_bytes())
 }
 
 #[cfg(target_os = "windows")]
@@ -430,8 +478,35 @@ mod tests {
                 referrer.as_deref(),
                 Some("https://downloads.example.com/list")
             );
+            let (prop_origin, prop_ref) = read_xdg_xattr_urls(&temp_file);
+            assert_eq!(
+                prop_origin.as_deref(),
+                Some("https://example.com/archive.tar.gz?ver=2")
+            );
+            assert_eq!(
+                prop_ref.as_deref(),
+                Some("https://downloads.example.com/list")
+            );
         }
 
         let _ = fs::remove_file(&temp_file);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_apply_download_quarantine_rejects_symlink_nofollow() {
+        let base = std::env::temp_dir().join(format!(
+            "pdm_quarantine_symlink_test_{}",
+            crate::bridge::generate_ephemeral_token().unwrap()
+        ));
+        fs::create_dir_all(&base).unwrap();
+        let target = base.join("target.bin");
+        let link = base.join("link.bin");
+        fs::write(&target, b"data").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        assert!(apply_download_quarantine(&link, "https://example.com/f.bin", None).is_err());
+
+        let _ = fs::remove_dir_all(&base);
     }
 }
