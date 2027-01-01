@@ -201,7 +201,7 @@ fn is_safe_temp_dir(path: &std::path::Path) -> bool {
 
 #[cfg(unix)]
 fn ensure_private_app_dir_0700(dir: &std::path::Path) -> bool {
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
     if fs::create_dir_all(dir).is_err() {
         return false;
     }
@@ -209,6 +209,9 @@ fn ensure_private_app_dir_0700(dir: &std::path::Path) -> bool {
         return false;
     };
     if meta.file_type().is_symlink() || !meta.is_dir() {
+        return false;
+    }
+    if meta.uid() != unsafe { libc::geteuid() } {
         return false;
     }
     fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).is_ok()
@@ -245,17 +248,24 @@ fn resolve_single_instance_socket_path_from_env(
         }
     }
 
-    let temp_candidate = temp_dir.join(format!("com.purrfectsoftwareltd.pdm-{}.sock", uid));
-    if fits_unix_socket_path(&temp_candidate) && is_safe_temp_dir(&temp_dir) {
+    let private_temp_dir = temp_dir.join(format!("pdm-ipc-{}", uid));
+    let temp_candidate = private_temp_dir.join("pdm.sock");
+    if fits_unix_socket_path(&temp_candidate)
+        && is_safe_temp_dir(&temp_dir)
+        && ensure_private_app_dir_0700(&private_temp_dir)
+    {
         return temp_candidate;
     }
 
     let tmp_root = std::path::Path::new("/tmp");
-    if is_safe_temp_dir(tmp_root) {
-        return tmp_root.join(format!("pdm-{}.sock", uid));
+    let private_tmp_dir = tmp_root.join(format!("pdm-ipc-{}", uid));
+    if is_safe_temp_dir(tmp_root) && ensure_private_app_dir_0700(&private_tmp_dir) {
+        return private_tmp_dir.join("pdm.sock");
     }
 
-    std::path::PathBuf::from(format!("/var/tmp/pdm-{}.sock", uid))
+    let var_tmp_dir = std::path::PathBuf::from(format!("/var/tmp/pdm-ipc-{}", uid));
+    let _ = ensure_private_app_dir_0700(&var_tmp_dir);
+    var_tmp_dir.join("pdm.sock")
 }
 
 #[cfg(unix)]
@@ -669,8 +679,15 @@ fn verify_peer_uid(stream: &std::os::unix::net::UnixStream) -> bool {
 }
 
 #[cfg(all(unix, not(target_os = "linux")))]
-fn verify_peer_uid(_stream: &std::os::unix::net::UnixStream) -> bool {
-    true
+fn verify_peer_uid(stream: &std::os::unix::net::UnixStream) -> bool {
+    use std::os::unix::io::AsRawFd;
+    let mut uid: libc::uid_t = u32::MAX;
+    let mut gid: libc::gid_t = u32::MAX;
+    let rc = unsafe { libc::getpeereid(stream.as_raw_fd(), &mut uid, &mut gid) };
+    if rc != 0 {
+        return false;
+    }
+    uid == unsafe { libc::geteuid() }
 }
 
 #[cfg(unix)]
@@ -931,7 +948,26 @@ mod tests {
 
         let p3 =
             resolve_single_instance_socket_path_from_env(None, None, None, temp_dir.clone(), 1042);
-        assert_eq!(p3, temp_dir.join("com.purrfectsoftwareltd.pdm-1042.sock"));
+        assert_eq!(p3, temp_dir.join("pdm-ipc-1042/pdm.sock"));
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let parent_mode = fs::symlink_metadata(p3.parent().unwrap())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(parent_mode, 0o700);
+        }
+
+        // Symlinked fallback dir must be rejected in favor of a safe private dir
+        let sym_temp = temp_dir.join("sym_fallback");
+        fs::create_dir_all(&sym_temp).unwrap();
+        let sym_target = temp_dir.join("sym_target");
+        fs::create_dir_all(&sym_target).unwrap();
+        let sym_ipc = sym_temp.join("pdm-ipc-1042");
+        std::os::unix::fs::symlink(&sym_target, &sym_ipc).unwrap();
+        let p4 = resolve_single_instance_socket_path_from_env(None, None, None, sym_temp, 1042);
+        assert_ne!(p4.parent().unwrap(), sym_ipc.as_path());
 
         let _ = fs::remove_dir_all(temp_dir);
     }

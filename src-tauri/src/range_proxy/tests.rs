@@ -1784,3 +1784,26 @@ fn test_client_cache_entry_cap_enforced() {
     assert_eq!(guard.len(), 1);
     assert!(guard.contains_key(&None));
 }
+
+#[test]
+fn test_parse_content_range_and_checked_len_reject_u64_overflow() {
+    use super::http::{parse_content_range, ContentRange};
+    use super::readers::checked_range_len;
+
+    assert_eq!(parse_content_range("bytes 0-18446744073709551615/*"), None);
+    assert_eq!(parse_content_range("bytes 10-18446744073709551615/*"), None);
+    assert_eq!(
+        parse_content_range("bytes 0-99/*"),
+        Some(ContentRange::Bytes {
+            start: 0,
+            end: 99,
+            total: None,
+        })
+    );
+
+    assert_eq!(checked_range_len(0, u64::MAX), None);
+    assert_eq!(checked_range_len(10, 5), None);
+    assert_eq!(checked_range_len(0, 99), Some(100));
+    assert_eq!(checked_range_len(10, 10), Some(1));
+    assert_eq!(checked_range_len(1, u64::MAX), Some(u64::MAX));
+}

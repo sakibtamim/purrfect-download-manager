@@ -699,6 +699,26 @@ pub fn delete_downloaded_file(
     )
 }
 
+const ALLOWED_SIDECAR_FRAGMENT_EXTS: &[&str] = &[
+    "mp4", "webm", "m4a", "mkv", "aac", "opus", "ogg", "flac", "mp3", "wav", "ts", "m4s", "mov",
+    "avi", "flv", "3gp", "m4v", "ogv", "webp", "jpg", "jpeg", "png", "part", "ytdl", "temp", "srt",
+    "vtt", "ass", "ssa", "lrc", "ttml", "json", "aria2",
+];
+
+fn is_allowed_sidecar_fragment_suffix(suffix: &str) -> bool {
+    if suffix.is_empty() {
+        return false;
+    }
+    let parts: Vec<&str> = suffix.split('.').collect();
+    if parts.is_empty() || parts.iter().any(|p| p.is_empty()) {
+        return false;
+    }
+    parts.iter().all(|part| {
+        let lower = part.to_ascii_lowercase();
+        ALLOWED_SIDECAR_FRAGMENT_EXTS.contains(&lower.as_str())
+    })
+}
+
 fn is_matching_sidecar_fragment(entry_name: &str, file_name: &str, stem: &str) -> bool {
     if entry_name == file_name {
         return true;
@@ -717,7 +737,7 @@ fn is_matching_sidecar_fragment(entry_name: &str, file_name: &str, stem: &str) -
         if let Some(rest) = entry_name.strip_prefix(&prefix) {
             let digits_len = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
             if digits_len > 0 && rest.as_bytes().get(digits_len) == Some(&b'.') {
-                return true;
+                return is_allowed_sidecar_fragment_suffix(&rest[digits_len + 1..]);
             }
         }
     }
@@ -2057,6 +2077,48 @@ mod tests {
         assert!(!fmt_file.exists());
         assert!(!fmt_part.exists());
         assert!(unrelated.exists());
+    }
+
+    #[test]
+    fn test_is_matching_sidecar_fragment_restricts_extensions() {
+        // Non-media user files with .f<digits>.<ext> must NOT be matched
+        assert!(!is_matching_sidecar_fragment(
+            "report.f2024.docx",
+            "report.pdf",
+            "report"
+        ));
+        assert!(!is_matching_sidecar_fragment(
+            "report.f1.zip",
+            "report.pdf",
+            "report"
+        ));
+        assert!(!is_matching_sidecar_fragment(
+            "video.f137.mp4.bak",
+            "video.mp4",
+            "video"
+        ));
+
+        // Known yt-dlp media/temp/subtitle extensions MUST match
+        assert!(is_matching_sidecar_fragment(
+            "video.f137.mp4",
+            "video.mp4",
+            "video"
+        ));
+        assert!(is_matching_sidecar_fragment(
+            "video.f251.webm",
+            "video.mp4",
+            "video"
+        ));
+        assert!(is_matching_sidecar_fragment(
+            "video.f140.m4a.part",
+            "video.mp4",
+            "video"
+        ));
+        assert!(is_matching_sidecar_fragment(
+            "video.f140.M4A.PART",
+            "video.mp4",
+            "video"
+        ));
     }
 
     #[test]
