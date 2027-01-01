@@ -44,4 +44,10 @@ Shipped **32 atomic, independently reviewed commits** (`develop..HEAD`) with **z
 - **3.5-D (`b5b0d23`)**: Synced `README.md`, `site/` docs, `.agents/rules/security-standards.md`, and cleanroom specs (`protocol: 2`, `running`, `download_batch.urls`, GID `1..=64` hex); added `pnpm package:extension` to `ci.yml`; hardened `pages.yml` version regex replacement.
 - **3.5-E (`5cbeda4`, `ec625f9`)**: Modularized Rust (`diagnostics`, `sidecars`, `range_proxy`), split `ytdlpClient` pure parsers/types from IPC client, and passed full-branch verification.
 - **PR #38 Review Fixes (`f0b1407` + Option A)**: Raised header to `z-40` with menu keyboard nav/focus restore, kept Proxies + Add Proxy visible when `defaultMode !== "direct"`, fixed Chromium MV3 SPA stale streams (`chrome.tabs.get` + `tabs.onUpdated`), and standardized `"Show in Folder"` labels.
-- **Empirical Baseline**: `519` Vitest tests (`53` files), `159` Rust unit tests, zero `clippy` warnings.
+- **PR #39 (`bcb2ea0`, `fix/hidden-bugs-hardening`)**: Fixed extension hydration races, fragment handling, socket directory hardening, and UI polish.
+- **Empirical Baseline (PR #39)**: `528` Vitest tests (`53` files), `162` Rust unit tests, zero `clippy` warnings.
+
+## Security Hardening Milestone (`docs/specs/security-hardening-plan.md`, In Progress)
+- **Phase S1 (`sec/extension-safety`)**: Extension Safe Browsing `danger` refusal, strict cookie scoping (`storeId`/`partitionKey`/`SameSite`/downgrade/`{ url }`), `isTrusted` + same-origin `HASH_FOUND` + per-origin hash cache cap, top-frame `content-checksums.js` (`redirect: "error"`, `credentials: "omit"`, `Content-Type` allowlist), hidden link filtering + risky-file tagging, overlay tamper observer, BiDi/reserved filename sanitization, frame/origin media stream isolation, referrer stripping, narrowed MV3 manifest/CSP, and `sender.tab` guards on `OPEN_PDM`/`GET_CONNECTION_STATUS`.
+- **Phases S2–S4 (Planned)**: Sidecar SSRF/MOTW (`S2`), desktop gateway & risky-file UX (`S3`), and full egress proxy (`S4`).
+- **Phase S5 (Deferred / Out of Scope)**: Cloud URL/hash reputation explicitly deferred to preserve offline/privacy-first posture.

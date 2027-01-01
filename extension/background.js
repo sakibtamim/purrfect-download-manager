@@ -10,6 +10,9 @@ const {
   sanitizeMutedHosts,
   isHttpUrl,
   isSupportedDownloadUrl,
+  getUrlOrigin,
+  isHttpsDowngrade,
+  sanitizeReferrer,
   sanitizeFilename,
   normalizeBatchUrls,
   isValidChecksum,
@@ -130,19 +133,67 @@ async function getConnectionStatus() {
   };
 }
 
+function isHostMuted(rawUrl) {
+  if (!isHttpUrl(rawUrl)) return false;
+  try {
+    const host = normalizeHost(new URL(rawUrl.trim()).hostname);
+    return Boolean(host && mutedHosts.includes(host));
+  } catch {
+    return false;
+  }
+}
+
+function getEffectiveDownloadUrl(downloadItem) {
+  if (!downloadItem || typeof downloadItem !== "object") return "";
+  const hasFinal =
+    typeof downloadItem.finalUrl === "string" && downloadItem.finalUrl.trim().length > 0;
+  if (hasFinal) {
+    if (!isSupportedDownloadUrl(downloadItem.finalUrl)) return "";
+    if (!isSupportedDownloadUrl(downloadItem.url)) return "";
+    return downloadItem.finalUrl;
+  }
+  return isSupportedDownloadUrl(downloadItem.url) ? downloadItem.url : "";
+}
+
+function isSafeDownloadItem(downloadItem) {
+  if (!downloadItem || typeof downloadItem !== "object") return false;
+  if (downloadItem.incognito === true) return false;
+  if (
+    downloadItem.danger !== undefined &&
+    downloadItem.danger !== null &&
+    downloadItem.danger !== "" &&
+    downloadItem.danger !== "safe"
+  ) {
+    return false;
+  }
+  const effectiveUrl = getEffectiveDownloadUrl(downloadItem);
+  if (!effectiveUrl) return false;
+  if (isHostMuted(effectiveUrl) || isHostMuted(downloadItem.url)) return false;
+  return true;
+}
+
 async function buildEnrichedDownloadPayload(downloadItem) {
   await (typeof hydrateSniffedHashes === "function" ? hydrateSniffedHashes() : Promise.resolve());
-  const cookieString = await collectCookiesForUrl(downloadItem.url);
+  const effectiveUrl = getEffectiveDownloadUrl(downloadItem) || downloadItem.url;
+  const cookieString = await collectCookiesForUrl(effectiveUrl, {
+    originalUrl: downloadItem.url,
+    storeId: downloadItem.cookieStoreId,
+    partitionKey: downloadItem.partitionKey,
+    incognito: downloadItem.incognito === true,
+    initiatorUrl: downloadItem.referrer,
+    finalUrl: downloadItem.finalUrl,
+  });
+  const safeReferrer = sanitizeReferrer(downloadItem.referrer, effectiveUrl);
   const cleanFilename = sanitizeFilename(downloadItem.filename);
   const matchedHash = lookupHash(
     downloadItem.url,
     downloadItem.finalUrl,
     cleanFilename,
-    downloadItem.referrer
+    safeReferrer
   );
   return buildDownloadPayload({
-    url: downloadItem.url,
-    referrer: downloadItem.referrer,
+    url: effectiveUrl,
+    referrer: safeReferrer,
     cookies: cookieString,
     filename: cleanFilename,
     fileSize: downloadItem.fileSize || 0,
@@ -151,11 +202,11 @@ async function buildEnrichedDownloadPayload(downloadItem) {
 }
 
 async function interceptAndSendDownload(downloadItem) {
-  if (!downloadItem || !isSupportedDownloadUrl(downloadItem.url)) {
-    return { ok: false, reason: "unsupported" };
+  await ensureStateLoaded();
+  if (!isSafeDownloadItem(downloadItem)) {
+    return { ok: false, reason: "skipped_unsafe" };
   }
 
-  await ensureStateLoaded();
   const health = await probeNativeHealth();
   if (!health.available || !health.running) {
     return {
@@ -168,15 +219,6 @@ async function interceptAndSendDownload(downloadItem) {
 
   const payload = await buildEnrichedDownloadPayload(downloadItem);
   return sendNativeDownload(payload);
-}
-
-function getUrlOrigin(rawUrl) {
-  if (!isHttpUrl(rawUrl)) return "";
-  try {
-    return new URL(rawUrl.trim()).origin;
-  } catch {
-    return "";
-  }
 }
 
 function resolveTrustedPageContext(message, sender) {
@@ -199,6 +241,33 @@ function resolveTrustedPageContext(message, sender) {
   return { pageUrl, referrer: baseUrl || pageUrl };
 }
 
+function getTabById(tabId) {
+  return new Promise((resolve) => {
+    const tabsApi = typeof chrome !== "undefined" ? chrome.tabs : null;
+    if (!tabsApi || typeof tabsApi.get !== "function" || typeof tabId !== "number" || tabId < 0) {
+      resolve(null);
+      return;
+    }
+    try {
+      const maybePromise = tabsApi.get(tabId, (tab) => {
+        if (chrome.runtime?.lastError) {
+          resolve(null);
+          return;
+        }
+        resolve(tab || null);
+      });
+      if (maybePromise && typeof maybePromise.then === "function") {
+        maybePromise.then(
+          (tab) => resolve(tab || null),
+          () => resolve(null)
+        );
+      }
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
 async function handleDownloadBatch(message, sender) {
   await ensureStateLoaded();
   const urls = normalizeBatchUrls(message.urls);
@@ -208,23 +277,56 @@ async function handleDownloadBatch(message, sender) {
 
   const { pageUrl, referrer } = resolveTrustedPageContext(message, sender);
   const pageOrigin = getUrlOrigin(pageUrl);
-  const originCookies = new Map();
+  let storeId = sender?.tab?.cookieStoreId;
+  let partitionKey = sender?.partitionKey || sender?.tab?.partitionKey;
+  let incognito = Boolean(sender?.tab?.incognito);
+  let failClosedNoCookies = false;
+  if (!sender?.tab && typeof message.tabId === "number") {
+    const tabInfo = await getTabById(message.tabId);
+    if (!tabInfo) {
+      failClosedNoCookies = true;
+    } else {
+      incognito = Boolean(tabInfo.incognito);
+      storeId = tabInfo.cookieStoreId;
+      partitionKey = tabInfo.partitionKey || partitionKey;
+    }
+  }
+  const urlCookies = new Map();
   const urlsWithCookies = [];
   let allMatchPageOrigin = Boolean(pageOrigin);
+  let hasDowngrade = false;
   for (const item of urls) {
     const itemOrigin = getUrlOrigin(item.url);
     if (!pageOrigin || itemOrigin !== pageOrigin) allMatchPageOrigin = false;
+    if (isHttpsDowngrade(referrer, item.url)) hasDowngrade = true;
     let itemCookies = "";
-    if (itemOrigin) {
-      if (!originCookies.has(itemOrigin)) {
-        originCookies.set(itemOrigin, await collectCookiesForUrl(itemOrigin));
+    if (!failClosedNoCookies && (!incognito || storeId)) {
+      if (!urlCookies.has(item.url)) {
+        urlCookies.set(
+          item.url,
+          await collectCookiesForUrl(item.url, {
+            storeId,
+            partitionKey,
+            incognito,
+            initiatorUrl: pageUrl,
+          })
+        );
       }
-      itemCookies = originCookies.get(itemOrigin) || "";
+      itemCookies = urlCookies.get(item.url) || "";
     }
     urlsWithCookies.push(itemCookies ? { ...item, cookies: itemCookies } : item);
   }
-  const cookies = allMatchPageOrigin ? (originCookies.get(pageOrigin) || "") : "";
-  const body = { urls: urlsWithCookies, referrer, cookies, userAgent: getUserAgent(), pageUrl };
+  const allSameCookies =
+    urlsWithCookies.length > 0 &&
+    urlsWithCookies.every((entry) => (entry.cookies || "") === (urlsWithCookies[0].cookies || ""));
+  const cookies = allMatchPageOrigin && allSameCookies ? (urlsWithCookies[0].cookies || "") : "";
+  const refOrigin = getUrlOrigin(referrer);
+  const safeReferrer = hasDowngrade
+    ? ""
+    : allMatchPageOrigin
+      ? referrer
+      : (refOrigin ? `${refOrigin}/` : "");
+  const body = { urls: urlsWithCookies, referrer: safeReferrer, cookies, userAgent: getUserAgent(), pageUrl };
 
   return sendNativeBatch(body, urlsWithCookies.length);
 }
@@ -240,11 +342,17 @@ async function handleGrabMedia(message, sender) {
   const rawFilename = sanitizeFilename(message.filename);
   const isManifest = /\.(?:m3u8|mpd)(?:$|[?#])/i.test(targetUrl);
   const filename = deriveTitleFilename(message.title, rawFilename, targetUrl, isManifest);
-  const cookies = await mergeCookiesForUrls(targetUrl, pageUrl, collectCookiesForUrl);
+  const storeId = sender?.tab?.cookieStoreId;
+  const partitionKey = sender?.partitionKey || sender?.tab?.partitionKey;
+  const incognito = Boolean(sender?.tab?.incognito);
+  const cookies = await mergeCookiesForUrls(targetUrl, pageUrl, (u) =>
+    collectCookiesForUrl(u, { storeId, partitionKey, incognito, initiatorUrl: pageUrl })
+  );
+  const safeReferrer = sanitizeReferrer(referrer, targetUrl);
   const body = {
     url: targetUrl,
     pageUrl: pageUrl || targetUrl,
-    referrer,
+    referrer: safeReferrer,
     cookies,
     userAgent: getUserAgent(),
   };
@@ -295,6 +403,15 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message.type === "HASH_FOUND") {
     if (!isHttpUrl(message.url) || !isValidChecksum(message.checksum)) return false;
     if (message.filename !== undefined && typeof message.filename !== "string") return false;
+    if (sender.origin === "null") return false;
+    if (typeof sender.frameId === "number" && sender.frameId !== 0) return false;
+    const hasSenderUrl = typeof sender.url === "string" && sender.url.trim().length > 0;
+    const senderUrl = hasSenderUrl
+      ? sender.url
+      : (sender.tab?.url && isHttpUrl(sender.tab.url) ? sender.tab.url : "");
+    const senderOrigin = getUrlOrigin(senderUrl);
+    const messageOrigin = getUrlOrigin(message.url);
+    if (!senderOrigin || !messageOrigin || messageOrigin !== senderOrigin) return false;
     storeHash(message.url, message.checksum, message.filename);
     return false;
   }
@@ -323,11 +440,17 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     const tabId = sender.tab
       ? sender.tab.id
       : (typeof message.tabId === "number" ? message.tabId : undefined);
+    const frameFilter = sender.tab
+      ? {
+          frameId: typeof sender.frameId === "number" ? sender.frameId : 0,
+          frameOrigin: getUrlOrigin(sender.url || sender.tab.url || ""),
+        }
+      : undefined;
     return respondAsync(
       (typeof hydrateTabBuckets === "function" ? hydrateTabBuckets() : Promise.resolve()).then(
         () => ({
           ok: true,
-          streams: typeof tabId === "number" && tabId >= 0 ? getTabStreams(tabId) : [],
+          streams: typeof tabId === "number" && tabId >= 0 ? getTabStreams(tabId, frameFilter) : [],
         })
       ),
       "Streams failed"
@@ -368,9 +491,17 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return respondAsync(handleResetMutedHosts(), "Reset failed");
   }
   if (message.type === "GET_CONNECTION_STATUS") {
+    if (sender.tab) {
+      sendResponse({ ok: false, error: "Forbidden from content script" });
+      return false;
+    }
     return respondAsync(getConnectionStatus(), "Status failed");
   }
   if (message.type === "OPEN_PDM") {
+    if (sender.tab) {
+      sendResponse({ ok: false, error: "Forbidden from content script" });
+      return false;
+    }
     return respondAsync(handleOpenPdm(), "Open failed");
   }
   return false;
@@ -381,7 +512,12 @@ if (chrome.downloads?.onDeterminingFilename) {
     if (
       !downloadItem ||
       downloadItem.state !== "in_progress" ||
-      !isSupportedDownloadUrl(downloadItem.url)
+      downloadItem.incognito === true ||
+      (downloadItem.danger !== undefined &&
+        downloadItem.danger !== null &&
+        downloadItem.danger !== "" &&
+        downloadItem.danger !== "safe") ||
+      !getEffectiveDownloadUrl(downloadItem)
     ) {
       suggest();
       return;
@@ -401,7 +537,7 @@ if (chrome.downloads?.onDeterminingFilename) {
     (async () => {
       try {
         await ensureStateLoaded();
-        if (!pdmEnabled) {
+        if (!pdmEnabled || !isSafeDownloadItem(downloadItem)) {
           safeSuggest();
           return;
         }
@@ -414,7 +550,7 @@ if (chrome.downloads?.onDeterminingFilename) {
             safeSuggest();
           });
         } else {
-          notifyDownloadFailure(result);
+          if (result.reason !== "skipped_unsafe") notifyDownloadFailure(result);
           safeSuggest();
         }
       } catch (err) {
@@ -430,14 +566,19 @@ if (chrome.downloads?.onDeterminingFilename) {
     if (
       !downloadItem ||
       (downloadItem.state && downloadItem.state !== "in_progress") ||
-      !isSupportedDownloadUrl(downloadItem.url)
+      downloadItem.incognito === true ||
+      (downloadItem.danger !== undefined &&
+        downloadItem.danger !== null &&
+        downloadItem.danger !== "" &&
+        downloadItem.danger !== "safe") ||
+      !getEffectiveDownloadUrl(downloadItem)
     ) {
       return;
     }
 
     try {
       await ensureStateLoaded();
-      if (!pdmEnabled) return;
+      if (!pdmEnabled || !isSafeDownloadItem(downloadItem)) return;
       const result = await interceptAndSendDownload(downloadItem);
       if (result.ok) {
         try {
@@ -446,7 +587,7 @@ if (chrome.downloads?.onDeterminingFilename) {
         } catch (err) {
           console.warn("Could not cancel/erase Firefox download:", err);
         }
-      } else {
+      } else if (result.reason !== "skipped_unsafe") {
         notifyDownloadFailure(result);
       }
     } catch (err) {
@@ -506,7 +647,10 @@ if (chrome.contextMenus?.onClicked) {
       referrer: tab?.url || "",
       filename: "",
       fileSize: 0,
+      incognito: Boolean(tab?.incognito),
+      cookieStoreId: tab?.cookieStoreId,
+      partitionKey: tab?.partitionKey,
     });
-    if (!result.ok) notifyDownloadFailure(result);
+    if (!result.ok && result.reason !== "skipped_unsafe") notifyDownloadFailure(result);
   });
 }

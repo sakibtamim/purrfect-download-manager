@@ -90,10 +90,23 @@ Hardening, cleanup, UX/copy standardization, docs/CI sync, and targeted modulari
 - **Phase 3.5-D (`b5b0d23`) — Docs, CI Workflows & Rules Sync**: Removed phantom README claims (`Site Asset Grabber`, `Google Safe Browsing`) and stale `Save Origins` instructions (`README.md`, `site/docs/index.html`, `site/extension/index.html`), synced `.agents/rules/security-standards.md` and cleanroom specs (`protocol: 2`, `running`, `download_batch.urls`, GID `1..=64` hex), added `pnpm package:extension` to `ci.yml`, and hardened `pages.yml` version regex replacement.
 - **Phase 3.5-E (`5cbeda4`, `ec625f9`) — Final Verification & Modularization**: Modularized Rust (`diagnostics`, `sidecars`, `range_proxy`) and split TypeScript `ytdlpClient` pure parsers/types from IPC client, passing full-branch verification.
 - **PR #38 Review Fixes (`f0b1407` + Option A)**: Raised header stacking to `z-40`, added menu keyboard navigation & focus restoration, surfaced proxy creation when `defaultMode !== "direct"`, fixed Chromium MV3 SPA stale streams via `chrome.tabs.get` / `tabs.onUpdated`, and standardized remaining `"Show in Folder"` labels.
+- **PR #39 (`bcb2ea0`, `fix/hidden-bugs-hardening`)**: Resolved hidden runtime bugs across extension hydration races, fragment handling, socket directory hardening, and UI polish.
 
-### Verification Baseline (Milestone 3.5)
-- **Automated Tests**: `519` Vitest tests across `53` files, `159` Rust unit tests (`cargo test --manifest-path src-tauri/Cargo.toml`).
+### Verification Baseline (Milestone 3.5 / PR #39)
+- **Automated Tests**: `528` Vitest tests across `53` files, `162` Rust unit tests (`cargo test --manifest-path src-tauri/Cargo.toml`).
 - **Static Quality**: Zero `cargo clippy` warnings.
+
+---
+
+## Milestone 3.6: Security Hardening — Safe Browsing, SSRF & Execution Defense (In Progress — Spec: `docs/specs/security-hardening-plan.md`)
+
+Zero-new-dependency hardening across extension, sidecars, desktop bridge, and egress proxy:
+
+- **Phase S1 (`sec/extension-safety`, In Progress)**: Safe Browsing `danger` guard + `finalUrl`/`incognito`/`mutedHosts` checks; strict cookie scoping (`storeId`/`partitionKey`, `SameSite=Strict`/`Lax` filtering, `{ url }` batch queries, `https:` → `http:` downgrade skip); `isTrusted` + same-origin `HASH_FOUND` + per-origin hash cache cap + `file:` parent-path scoping; top-frame `content-checksums.js` with `redirect: "error"`, `credentials: "omit"`, and `Content-Type` allowlist; hidden trap link filtering & risky executable/double-extension tagging; Shadow DOM tamper observer; Unicode BiDi/C0/C1/reserved filename sanitization; frame/origin media stream isolation; `strict-origin-when-cross-origin` referrer stripping; narrowed MV3 manifest permissions/CSP & `sender.tab` guards on `OPEN_PDM`/`GET_CONNECTION_STATUS`.
+- **Phase S2 (`sec/sidecar-ssrf-motw`, Planned)**: `aria2c` `--follow-torrent=false`/`--follow-metalink=false`, OS Quarantine/MOTW tagging, `yt-dlp` `--ignore-config`/`--no-exec`, redirect downgrade checks, and authenticated loopback forwarder.
+- **Phase S3 (`sec/desktop-gateway-ux`, Planned)**: Guarded `add_download_guarded` command, canonical Rust/TS filename sanitizer, dangerous-file/punycode warning banners (consuming S1 risk metadata), `open_file` magic-byte checks, IPC rate limiting, and `load_nmh_config` hardening.
+- **Phase S4 (`sec/egress-proxy`, Planned)**: Authenticated internal loopback egress proxy closing DNS-rebinding TOCTOU and HLS/DASH segment SSRF.
+- **Phase S5 (Cloud URL / Hash Reputation — Explicitly Deferred / Out of Scope)**: Offline/privacy-first posture retained; no cloud Safe Browsing or VirusTotal API lookups planned.
 
 ---
 

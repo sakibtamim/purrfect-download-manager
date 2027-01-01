@@ -11,7 +11,6 @@
   },
   "permissions": [
     "nativeMessaging",
-    "activeTab",
     "downloads",
     "cookies",
     "storage",
@@ -21,8 +20,12 @@
     "scripting"
   ],
   "host_permissions": [
-    "<all_urls>"
+    "http://*/*",
+    "https://*/*"
   ],
+  "content_security_policy": {
+    "extension_pages": "script-src 'self'; object-src 'none'; base-uri 'self'"
+  },
   "browser_specific_settings": {
     "gecko": {
       "id": "pdm-extension@purrfecthq.com",
@@ -41,17 +44,27 @@
   "content_scripts": [
     {
       "matches": [
-        "<all_urls>"
+        "http://*/*",
+        "https://*/*"
       ],
       "js": [
-        "content-checksums.js",
+        "content-checksums.js"
+      ],
+      "run_at": "document_end",
+      "all_frames": false
+    },
+    {
+      "matches": [
+        "http://*/*",
+        "https://*/*"
+      ],
+      "js": [
         "content-grabber.js",
         "content-overlay.js",
         "content.js"
       ],
       "run_at": "document_end",
-      "all_frames": true,
-      "match_about_blank": true
+      "all_frames": true
     }
   ],
   "action": {
