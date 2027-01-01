@@ -15,14 +15,14 @@ import {
   DialogTitle,
 } from "./ui/dialog";
 
-export const POST_QUEUE_COUNTDOWN_SECONDS = 20;
+const POST_QUEUE_COUNTDOWN_SECONDS = 20;
 
 const ACTION_META: Record<
   PostQueueCountdownAction,
   { title: string; verb: string; icon: typeof Power }
 > = {
   quit: {
-    title: "Quit Application",
+    title: "Quit",
     verb: "quit Purrfect Download Manager",
     icon: LogOut,
   },

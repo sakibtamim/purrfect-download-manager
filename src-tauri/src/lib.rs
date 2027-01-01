@@ -195,8 +195,16 @@ pub fn run() {
                 .and_then(|store| store.get("proxyConfig"))
                 .and_then(|v| proxy::parse_and_validate_proxy_config_json(&v).ok())
                 .unwrap_or_default();
-            if let Ok(cred_path) = proxy::resolve_credentials_path(app.handle()) {
-                proxy_router_for_setup.init_with_config(initial_proxy_config, cred_path);
+            match proxy::resolve_credentials_path(app.handle()) {
+                Ok(cred_path) => {
+                    proxy_router_for_setup.init_with_config(initial_proxy_config, cred_path);
+                }
+                Err(err) => {
+                    log::warn!(
+                        "Failed to resolve proxy credentials path; skipping initial proxy config: {}",
+                        err
+                    );
+                }
             }
             app.manage(Arc::clone(&proxy_router_for_setup));
 
@@ -261,7 +269,6 @@ pub fn run() {
             aria2::get_aria2_config,
             aria2::get_aria2_error,
             native_messaging::get_native_messaging_status,
-            native_messaging::register_native_messaging_origins,
             net_security::fetch_public_url,
             drives::get_system_drives,
             register_range_proxy_target,

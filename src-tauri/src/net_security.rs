@@ -140,14 +140,6 @@ impl reqwest::dns::Resolve for PublicIpOnlyResolver {
     }
 }
 
-#[allow(dead_code)]
-pub(crate) fn build_public_reqwest_client(
-    timeout: Duration,
-    max_redirects: usize,
-) -> Result<reqwest::Client, String> {
-    build_reqwest_client_with_proxy(timeout, max_redirects, None)
-}
-
 pub(crate) fn build_reqwest_client_with_proxy(
     timeout: Duration,
     max_redirects: usize,

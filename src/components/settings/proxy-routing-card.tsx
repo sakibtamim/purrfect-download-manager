@@ -1,7 +1,7 @@
 "use client";
 
 import { useState, useEffect } from "react";
-import { AlertCircle, Check, Plus, Shield, Trash2, Waypoints } from "lucide-react";
+import { AlertCircle, Check, ChevronDown, ChevronRight, Plus, Shield, Trash2, Waypoints } from "lucide-react";
 import { useDownloadStore } from "@/store/downloadStore";
 import { formatInvokeError } from "@/lib/diagnostics";
 import { isTauri } from "@/lib/platform";
@@ -22,10 +22,10 @@ import {
 
 function formatCredentialBackendLabel(backend: string | null): string {
   if (backend === "file-0600") {
-    return "Stored (0600 file — OS keychain unavailable)";
+    return "Saved locally (restricted to your user account)";
   }
   const trimmed = backend?.trim();
-  return trimmed ? `Stored (${trimmed})` : "Stored";
+  return trimmed ? `Saved (${trimmed})` : "Saved";
 }
 
 function makeId(prefix: string): string {
@@ -48,6 +48,7 @@ export function ProxyRoutingCard() {
   const [previewInput, setPreviewInput] = useState("https://cdn.example.com/file.zip");
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
+  const [advancedOpen, setAdvancedOpen] = useState(false);
   const [savedNotice, setSavedNotice] = useState(false);
 
   useEffect(() => {
@@ -239,8 +240,8 @@ export function ProxyRoutingCard() {
       </div>
 
       <p className="text-[11px] text-muted-foreground">
-        Route downloads, yt-dlp extractions, and metadata fetches through HTTP/HTTPS proxies with ordered domain rules.
-        SOCKS5 is disabled in this build (requires Gate G3 feature approval).
+        Route downloads and metadata requests through HTTP/HTTPS proxies with ordered domain rules.
+        Only HTTP and HTTPS proxies are supported.
       </p>
 
       <div className="flex items-center justify-between gap-3 py-1.5 border-t border-border/50">
@@ -306,8 +307,9 @@ export function ProxyRoutingCard() {
         </div>
       </div>
 
-      {/* Proxies List */}
-      <div className="space-y-2 pt-2 border-t border-border/50">
+      {/* Proxies List (always visible when default route uses a proxy or pool, or when advanced rules are expanded) */}
+      {(advancedOpen || draft.defaultMode !== "direct") && (
+      <div className="pt-2 border-t border-border/50 space-y-2">
         <div className="flex items-center justify-between">
           <h3 className="text-xs font-medium text-foreground">Proxies</h3>
           <Button type="button" variant="outline" size="sm" className="h-7 text-xs gap-1" onClick={handleAddProxy}>
@@ -384,9 +386,9 @@ export function ProxyRoutingCard() {
                     className="h-7 text-xs w-40"
                   />
                   <Input
-                    aria-label="Proxy password (write-only)"
+                    aria-label="Proxy password (optional)"
                     type="password"
-                    placeholder={proxy.hasPassword ? "•••••••• (replace)" : "Password (write-only)"}
+                    placeholder={proxy.hasPassword ? "•••••••• (replace)" : "Password (optional)"}
                     value={passwordDrafts[proxy.id] || ""}
                     onChange={(e) =>
                       setPasswordDrafts((prev) => ({ ...prev, [proxy.id]: e.target.value }))
@@ -405,7 +407,32 @@ export function ProxyRoutingCard() {
           </div>
         )}
       </div>
+      )}
 
+      {/* Advanced routing rules disclosure */}
+      <div className="pt-2 border-t border-border/50 space-y-2.5">
+        <button
+          type="button"
+          onClick={() => setAdvancedOpen((prev) => !prev)}
+          aria-expanded={advancedOpen}
+          aria-controls="proxy-routing-advanced"
+          className="inline-flex items-center gap-1.5 rounded-md px-1 py-0.5 text-xs font-medium text-muted-foreground hover:text-foreground hover:bg-muted/50 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        >
+          {advancedOpen ? (
+            <ChevronDown className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+          ) : (
+            <ChevronRight className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+          )}
+          <span>Advanced routing rules</span>
+          {(draft.proxies.length > 0 || draft.rules.length > 0) && (
+            <span className="text-[10px] text-muted-foreground/80">
+              ({draft.proxies.length} prox{draft.proxies.length === 1 ? "y" : "ies"} · {draft.rules.length} rule{draft.rules.length === 1 ? "" : "s"})
+            </span>
+          )}
+        </button>
+
+      {advancedOpen && (
+      <div id="proxy-routing-advanced" className="space-y-3">
       {/* Domain Rules */}
       <div className="space-y-2 pt-2 border-t border-border/50">
         <div className="flex items-center justify-between">
@@ -477,6 +504,9 @@ export function ProxyRoutingCard() {
         <span className="text-[11px] text-foreground/80 font-mono">
           → {previewProxyMatch(draft, previewInput)}
         </span>
+      </div>
+      </div>
+      )}
       </div>
 
       {error && (

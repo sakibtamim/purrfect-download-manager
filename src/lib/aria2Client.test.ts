@@ -175,7 +175,7 @@ describe('Aria2Client', () => {
     });
     global.fetch = fetchMock;
 
-    await expect(client.tellActive()).rejects.toThrow('Aria2 RPC Error: Bad Gateway');
+    await expect(client.tellActive()).rejects.toThrow('Download engine error: Bad Gateway');
   });
 
   it('extracts JSON-RPC error.message when fetch fails with non-ok HTTP status and JSON body', async () => {
@@ -191,7 +191,7 @@ describe('Aria2Client', () => {
     });
     global.fetch = fetchMock;
 
-    await expect(client.pause('abc')).rejects.toThrow('Aria2 RPC Error: GID#abc cannot be paused now');
+    await expect(client.pause('abc')).rejects.toThrow('Download engine error: GID#abc cannot be paused now');
   });
 
   it('falls back to no token when get_aria2_config returns empty string or whitespace', async () => {

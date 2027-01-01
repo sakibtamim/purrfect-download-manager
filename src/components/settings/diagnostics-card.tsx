@@ -43,7 +43,7 @@ const COPY_FEEDBACK_MS = 1800;
 export function getFriendlySourceLabel(source: BinarySource): string {
   switch (source) {
     case "managed":
-      return "Downloaded into app data (SHA-256 verified)";
+      return "Downloaded into app data (verified)";
     case "bundled":
       return "Built into Purrfect Download Manager";
     case "system":
@@ -188,7 +188,7 @@ export function DiagnosticsCard({
     try {
       const res = await updateYtdlpManaged();
       setYtdlpMessage(
-        `Installed managed yt-dlp ${res.version} (SHA-256 verified).`
+        `Updated yt-dlp to ${res.version} (verified).`
       );
       await refreshReport();
     } catch (err) {
@@ -207,7 +207,7 @@ export function DiagnosticsCard({
       const removed = await resetYtdlpManaged();
       setYtdlpMessage(
         removed
-          ? "Removed managed yt-dlp override. Reverted to system/bundled binary."
+          ? "Reverted to the built-in video helper."
           : "No managed yt-dlp override was present."
       );
       await refreshReport();
@@ -431,7 +431,7 @@ export function DiagnosticsCard({
                 <p className="text-[11px] text-muted-foreground">
                   {report.nativeMessaging.registered
                     ? "Browser integration ready"
-                    : "Enable in Extension tab"}
+                    : "Set up in Extension tab"}
                 </p>
               </div>
             </div>
@@ -663,15 +663,15 @@ export function DiagnosticsCard({
                     <div className="rounded-lg border border-border/60 bg-muted/30 px-2.5 py-2 space-y-2">
                       <p className="text-[11px] text-muted-foreground leading-relaxed">
                         {bin.source === "system" &&
-                          "Managed by system package manager. Install a SHA-256 verified override in app data — system binaries stay untouched."}
+                          "Managed by your system. Install a verified app copy to update without changing system files."}
                         {bin.source === "managed" &&
-                          `SHA-256 verified override in app data${
+                          `Verified app copy${
                             report.ytdlpManagedOverride.version
                               ? ` (${report.ytdlpManagedOverride.version})`
                               : ""
-                          } — system binaries stay untouched.`}
+                          } — system files stay untouched.`}
                         {(bin.source === "bundled" || bin.source === "missing") &&
-                          "Download a SHA-256 verified yt-dlp override into app data — system binaries stay untouched."}
+                          "Download a verified copy of yt-dlp into app data — system files stay untouched."}
                       </p>
 
                       <div className="flex flex-wrap items-center gap-1.5">
@@ -691,9 +691,7 @@ export function DiagnosticsCard({
                           ) : (
                             <Download className="h-3 w-3" aria-hidden="true" />
                           )}
-                          {bin.source === "system"
-                            ? "Install Managed Override"
-                            : "Update yt-dlp"}
+                          Update yt-dlp
                         </Button>
 
                         {bin.source === "managed" && (
@@ -715,7 +713,7 @@ export function DiagnosticsCard({
                             ) : (
                               <RotateCcw className="h-3 w-3" aria-hidden="true" />
                             )}
-                            Reset to System/Bundled
+                            Use Built-in Version
                           </Button>
                         )}
                       </div>

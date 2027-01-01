@@ -774,18 +774,42 @@ pub(crate) fn start_aria2_daemon(
                             let sched_for_restart = scheduler_state_for_events.clone();
                             let secret_for_restart = secret_for_events.clone();
                             let lifecycle_for_restart = lifecycle_for_events.clone();
-                            std::thread::spawn(move || {
-                                std::thread::sleep(Duration::from_millis(400));
-                                if !lifecycle_for_restart.is_shutdown() {
-                                    crate::scheduler::apply_schedule_now(
-                                        &app_for_sched,
-                                        aria2_port,
-                                        &secret_for_restart,
-                                        &sched_for_restart,
-                                        true,
-                                    );
-                                }
-                            });
+                            if let Err(err) = std::thread::Builder::new()
+                                .name("pdm-aria2-resched".into())
+                                .spawn(move || {
+                                    const MAX_ATTEMPTS: usize = 5;
+                                    const RETRY_DELAY: Duration = Duration::from_millis(400);
+                                    let addr =
+                                        std::net::SocketAddr::from(([127, 0, 0, 1], aria2_port));
+                                    for attempt in 0..MAX_ATTEMPTS {
+                                        if lifecycle_for_restart.is_shutdown() {
+                                            return;
+                                        }
+                                        if std::net::TcpStream::connect_timeout(
+                                            &addr,
+                                            Duration::from_millis(150),
+                                        )
+                                        .is_ok()
+                                        {
+                                            break;
+                                        }
+                                        if attempt + 1 < MAX_ATTEMPTS {
+                                            std::thread::sleep(RETRY_DELAY);
+                                        }
+                                    }
+                                    if !lifecycle_for_restart.is_shutdown() {
+                                        crate::scheduler::apply_schedule_now(
+                                            &app_for_sched,
+                                            aria2_port,
+                                            &secret_for_restart,
+                                            &sched_for_restart,
+                                            true,
+                                        );
+                                    }
+                                })
+                            {
+                                log::warn!("Failed to spawn pdm-aria2-resched thread: {}", err);
+                            }
                             log::info!(
                                 "aria2 daemon restarted successfully (attempt {}/{}) on port {}",
                                 attempt,

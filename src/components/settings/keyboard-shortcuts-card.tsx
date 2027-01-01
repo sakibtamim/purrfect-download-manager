@@ -4,6 +4,8 @@ import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react"
 import {
   AlertCircle,
   Check,
+  ChevronDown,
+  ChevronRight,
   Command,
   Keyboard,
   Lock,
@@ -138,6 +140,7 @@ export function KeyboardShortcutsCard() {
   const [errorMessage, setErrorMessage] = useState("");
   const [saving, setSaving] = useState(false);
   const [savedTarget, setSavedTarget] = useState<KeyboardShortcutActionId | "all" | null>(null);
+  const [expanded, setExpanded] = useState(false);
   const savedTimerRef = useRef<number | null>(null);
 
   const isMac = useMemo(() => isMacPlatform(), []);
@@ -279,10 +282,12 @@ export function KeyboardShortcutsCard() {
             {savedTarget === "all" && <SavedBadge />}
           </div>
           <p className="text-[11px] text-muted-foreground">
-            Click any shortcut to rebind it.
+            {hasCustomBindings
+              ? "Custom shortcuts active. Expand to view or change bindings."
+              : "Using default shortcuts. Expand to customize bindings."}
           </p>
         </div>
-        {hasCustomBindings && (
+        {expanded && hasCustomBindings && (
           <Button
             type="button"
             variant="ghost"
@@ -297,7 +302,24 @@ export function KeyboardShortcutsCard() {
         )}
       </div>
 
-      <div className="divide-y divide-border/50 text-xs">
+      <button
+        type="button"
+        onClick={() => setExpanded((prev) => !prev)}
+        aria-expanded={expanded}
+        aria-controls="keyboard-shortcuts-list"
+        className="inline-flex items-center gap-1.5 rounded-md px-1 py-0.5 text-xs font-medium text-muted-foreground hover:text-foreground hover:bg-muted/50 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+      >
+        {expanded ? (
+          <ChevronDown className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+        ) : (
+          <ChevronRight className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+        )}
+        <span>Customize shortcuts</span>
+      </button>
+
+      {expanded && (
+      <>
+      <div id="keyboard-shortcuts-list" className="divide-y divide-border/50 text-xs">
         {SHORTCUT_ACTION_IDS.map((actionId) => {
           const meta = SHORTCUT_ACTION_META[actionId];
           const Icon = SHORTCUT_ACTION_ICONS[actionId];
@@ -462,6 +484,8 @@ export function KeyboardShortcutsCard() {
           <AlertCircle className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
           <span>{errorMessage}</span>
         </div>
+      )}
+      </>
       )}
     </section>
   );

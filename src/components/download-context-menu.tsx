@@ -350,7 +350,7 @@ export function DownloadContextMenu({
         </button>
       )}
 
-      {/* 4. Open Destination Folder */}
+      {/* 4. Show in Folder */}
       <button
         type="button"
         role="menuitem"
@@ -363,7 +363,7 @@ export function DownloadContextMenu({
         }}
       >
         <FolderOpen className="h-3.5 w-3.5 text-amber-500 shrink-0" />
-        <span className="truncate">Open Destination Folder</span>
+        <span className="truncate">Show in Folder</span>
       </button>
 
       {/* 5. Refresh Download Address */}

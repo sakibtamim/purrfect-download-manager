@@ -115,9 +115,6 @@ export function createAddDownloadAction(ctx: DownloadSliceContext) {
 
     let resolvedFileSize = fileSize;
     const { split, maxConnectionPerServer, minSplitSize } = calculateOptimalSplit({
-      fileSize: resolvedFileSize,
-      url: cleanUrl,
-      sourceUrl: safeSourceUrl,
       userSetting: get().splitConnections,
       dynamicEnabled: get().dynamicConnections,
     });
@@ -216,15 +213,8 @@ export function createAddDownloadAction(ctx: DownloadSliceContext) {
         ...(addOptions?.embedChapters ? { embedChapters: true } : {}),
         ...(addOptions?.embedThumbnail ? { embedThumbnail: true } : {}),
       });
-      if (
-        !addOptions?.skipProgressWindow &&
-        get().autoOpenProgressWindow !== false &&
-        isTauri()
-      ) {
-        openProgressWindow(ytdlpGid).catch((err) => {
-          console.warn('Failed to open progress window:', err);
-        });
-      }
+      // Standalone progress windows poll aria2 RPC and only support hex aria2 GIDs,
+      // so skip auto-opening them for ytdlp:* downloads.
       await get().fetchDownloads();
       return;
     }
@@ -574,18 +564,6 @@ export function createAddDownloadAction(ctx: DownloadSliceContext) {
                   const parsed = parseSafeInt(cl);
                   if (parsed > 0) {
                     resolvedFileSize = parsed;
-                    const recomputed = calculateOptimalSplit({
-                      fileSize: resolvedFileSize,
-                      url: cleanUrl,
-                      sourceUrl: safeSourceUrl,
-                      userSetting: get().splitConnections,
-                      dynamicEnabled: get().dynamicConnections,
-                    });
-                    options['split'] = String(recomputed.split);
-                    options['max-connection-per-server'] = String(
-                      recomputed.maxConnectionPerServer
-                    );
-                    options['min-split-size'] = recomputed.minSplitSize;
                   }
                 }
                 const dispHeader = res.headers['content-disposition'];

@@ -49,7 +49,7 @@ describe('proxyConfig', () => {
 
   it('rejects socks5 and smuggling hosts', () => {
     const socks = { ...publicProxy, protocol: 'socks5' as unknown as 'http' };
-    expect(validateProxyEntry(socks, false)).toContain('Gate G3');
+    expect(validateProxyEntry(socks, false)).toContain('Only HTTP and HTTPS proxies are supported');
 
     const badHost = { ...publicProxy, host: 'user:pass@1.1.1.1' };
     expect(validateProxyEntry(badHost, true)).toContain('invalid host');
@@ -109,7 +109,7 @@ describe('proxyConfig', () => {
       proxies: [publicProxy],
       rules: [],
     };
-    expect(validateProxyConfig(missingDefault)).toContain('Default proxy is required');
+    expect(validateProxyConfig(missingDefault)).toContain('Select a default proxy');
 
     const disabledMissingDefault: ProxyConfig = {
       ...missingDefault,

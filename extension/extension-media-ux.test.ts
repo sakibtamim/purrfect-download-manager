@@ -3,9 +3,9 @@ import fs from 'fs';
 import path from 'path';
 import vm from 'vm';
 
-const EXTENSION_DIR = path.resolve(import.meta.dirname, '..', 'extension');
+const EXTENSION_DIR = import.meta.dirname;
 
-function loadBgSniffer() {
+function loadBgSniffer(chromeMock?: Record<string, unknown>) {
   const code = fs.readFileSync(path.join(EXTENSION_DIR, 'bg-media-sniffer.js'), 'utf8');
   const sandbox: Record<string, unknown> = {
     URL,
@@ -23,6 +23,7 @@ function loadBgSniffer() {
     setTimeout: () => 0,
     clearTimeout: () => {},
     console,
+    ...(chromeMock ? { chrome: chromeMock } : {}),
   };
   sandbox.globalThis = sandbox;
   vm.runInNewContext(code, sandbox, { filename: 'bg-media-sniffer.js' });
@@ -461,5 +462,84 @@ describe('extension bg-media-sniffer opaque names, dedupe, and audio badges', ()
     expect(entry).not.toBeNull();
     expect((entry?.filename as string).length).toBe(255);
     clear(tabId);
+  });
+
+  it('seeds bucket URL via chrome.tabs.get on Chromium and clears stale streams on SPA navigation', () => {
+    let onUpdatedListener: ((tabId: number, changeInfo: { url?: string; status?: string }) => void) | null = null;
+    let tabGetUrl = 'https://spa.example/watch/a#part1';
+    let lastError: { message: string } | undefined;
+
+    const chromeMock = {
+      runtime: {
+        get lastError() {
+          return lastError;
+        },
+      },
+      webRequest: {
+        onHeadersReceived: { addListener: () => {} },
+      },
+      tabs: {
+        get: (_tabId: number, cb: (tab: { url?: string }) => void) => {
+          cb({ url: tabGetUrl });
+        },
+        onUpdated: {
+          addListener: (fn: (tabId: number, changeInfo: { url?: string; status?: string }) => void) => {
+            onUpdatedListener = fn;
+          },
+        },
+        onRemoved: { addListener: () => {} },
+      },
+    };
+
+    const chromeBg = loadBgSniffer(chromeMock);
+    const start = chromeBg.startMediaSniffer as () => void;
+    const process = chromeBg.processHeadersReceived as (details: unknown) => unknown;
+    const getStreams = chromeBg.getTabStreams as (tabId: number) => Array<Record<string, unknown>>;
+    const clear = chromeBg.clearTabStreams as (tabId: number) => void;
+
+    start();
+    expect(onUpdatedListener).not.toBeNull();
+
+    // Seed fails silently when lastError is set, then loading navigation clears stale streams.
+    lastError = { message: 'No tab with id' };
+    process({
+      tabId: 7,
+      frameId: 0,
+      statusCode: 200,
+      url: 'https://cdn.example/a.mp4',
+      responseHeaders: [
+        { name: 'Content-Type', value: 'video/mp4' },
+        { name: 'Content-Length', value: '200000' },
+      ],
+    });
+    expect(getStreams(7)).toHaveLength(1);
+    onUpdatedListener!(7, { url: 'https://spa.example/watch/b', status: 'loading' });
+    expect(getStreams(7)).toHaveLength(0);
+
+    // Normal Chromium path: documentUrl omitted, chrome.tabs.get seeds bucket.url (hash stripped).
+    lastError = undefined;
+    tabGetUrl = 'https://spa.example/watch/a#intro';
+    process({
+      tabId: 8,
+      frameId: 0,
+      statusCode: 200,
+      url: 'https://cdn.example/page-a.mp4',
+      responseHeaders: [
+        { name: 'Content-Type', value: 'video/mp4' },
+        { name: 'Content-Length', value: '200000' },
+      ],
+    });
+    expect(getStreams(8)).toHaveLength(1);
+
+    // Hash-only update on same page preserves streams.
+    onUpdatedListener!(8, { url: 'https://spa.example/watch/a#comments' });
+    expect(getStreams(8)).toHaveLength(1);
+
+    // First real SPA navigation clears page A's streams and updates bucket.url to page B.
+    onUpdatedListener!(8, { url: 'https://spa.example/watch/b' });
+    expect(getStreams(8)).toHaveLength(0);
+
+    clear(7);
+    clear(8);
   });
 });

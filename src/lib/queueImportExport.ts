@@ -3,7 +3,7 @@ import { decodeFilename, isLoopbackRangeProxyUrl, isSafeHttpUrl } from '@/lib/ut
 import type { BatchDownloadItem, DownloadMetadata } from '@/store/types';
 
 export const MAX_QUEUE_FILE_BYTES = 2 * 1024 * 1024;
-export const QUEUE_EXPORT_VERSION = 1;
+const QUEUE_EXPORT_VERSION = 1;
 
 export interface ParsedQueueResult {
   items: BatchDownloadItem[];

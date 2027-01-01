@@ -14,7 +14,7 @@ describe("refresh-address-dialog helpers", () => {
     expect(validateRefreshUrl("   ")).toMatch(/enter a download url/i);
     expect(validateRefreshUrl("ftp://example.com/file.zip")).toMatch(/HTTP\/HTTPS/i);
     expect(validateRefreshUrl("file:///tmp/secret")).toMatch(/HTTP\/HTTPS/i);
-    expect(validateRefreshUrl("http://127.0.0.1:45678/stream/token123")).toMatch(/range-proxy/i);
+    expect(validateRefreshUrl("http://127.0.0.1:45678/stream/token123")).toMatch(/temporary accelerated link/i);
   });
 
   it("parses and sanitizes header textarea lines", () => {

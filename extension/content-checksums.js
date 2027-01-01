@@ -312,12 +312,19 @@
     }
   }
 
+  const MAX_CHECKSUM_DOM_SCANS = 20;
+  let checksumDomScanCount = 0;
+
   function scanForChecksumFiles(observerRef) {
     if (!document.body) return;
-    if (checksumFetchCount >= MAX_CHECKSUM_FETCHES_PER_PAGE) {
+    if (
+      checksumFetchCount >= MAX_CHECKSUM_FETCHES_PER_PAGE ||
+      checksumDomScanCount >= MAX_CHECKSUM_DOM_SCANS
+    ) {
       if (observerRef) observerRef.disconnect();
       return;
     }
+    checksumDomScanCount += 1;
 
     const links = document.querySelectorAll("a[href]");
     for (const link of links) {
@@ -356,7 +363,9 @@
 
   global.__pdmContent = Object.assign(global.__pdmContent || {}, {
     MAX_CHECKSUM_FETCHES_PER_PAGE,
+    MAX_CHECKSUM_DOM_SCANS,
     getChecksumFetchCount: () => checksumFetchCount,
+    getChecksumDomScanCount: () => checksumDomScanCount,
     extractFilenameFromUrl,
     resolveHttpUrl,
     isHttpUrl,

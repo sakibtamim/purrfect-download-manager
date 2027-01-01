@@ -137,21 +137,21 @@ export async function getDiagnosticsReport(): Promise<DiagnosticsReport | null> 
 
 export async function updateYtdlpManaged(): Promise<YtdlpUpdateResult> {
   if (!isTauri()) {
-    throw new Error("Managed yt-dlp updates require the Tauri desktop runtime.");
+    throw new Error("Requires the desktop app.");
   }
   return invoke<YtdlpUpdateResult>("update_ytdlp_managed");
 }
 
 export async function resetYtdlpManaged(): Promise<boolean> {
   if (!isTauri()) {
-    throw new Error("Resetting managed yt-dlp requires the Tauri desktop runtime.");
+    throw new Error("Requires the desktop app.");
   }
   return invoke<boolean>("reset_ytdlp_managed");
 }
 
 export async function checkPdmLatestRelease(): Promise<PdmReleaseCheck> {
   if (!isTauri()) {
-    throw new Error("Update checks require the Tauri desktop runtime.");
+    throw new Error("Requires the desktop app.");
   }
   return invoke<PdmReleaseCheck>("check_pdm_latest_release");
 }

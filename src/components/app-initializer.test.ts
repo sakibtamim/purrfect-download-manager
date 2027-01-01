@@ -12,6 +12,11 @@ const mocks = vi.hoisted(() => ({
   isPermissionGranted: vi.fn(async () => true),
   requestPermission: vi.fn(async () => 'granted'),
   sendNotification: vi.fn(),
+  setEngineStatus: vi.fn(),
+  fetchDownloads: vi.fn(async () => {}),
+  pauseAllDownloads: vi.fn(async () => {}),
+  resumeAllDownloads: vi.fn(async () => {}),
+  setState: vi.fn(),
 }));
 
 vi.mock('@/lib/platform', () => ({
@@ -33,7 +38,15 @@ vi.mock('@tauri-apps/plugin-notification', () => ({
 vi.mock('@/store', () => ({
   useAppStore: Object.assign(
     (selector: (s: Record<string, unknown>) => unknown) => selector({}),
-    { getState: () => ({}) }
+    {
+      getState: () => ({
+        setEngineStatus: mocks.setEngineStatus,
+        fetchDownloads: mocks.fetchDownloads,
+        pauseAllDownloads: mocks.pauseAllDownloads,
+        resumeAllDownloads: mocks.resumeAllDownloads,
+      }),
+      setState: mocks.setState,
+    }
   ),
 }));
 
@@ -46,6 +59,7 @@ vi.mock('@/components/add-download-modal', () => ({
 }));
 
 import {
+  attachAria2LifecycleListeners,
   formatMediaGrabErrorMessage,
   handleBrowserGrabMediaPayload,
 } from './app-initializer';
@@ -567,5 +581,52 @@ describe('app-initializer handleBrowserGrabMediaPayload', () => {
     expect(filename.endsWith('.mp4')).toBe(true);
     expect(filename.slice(0, -4).length).toBeLessThanOrEqual(200);
     expect(filename.slice(0, -4)).not.toMatch(/[.\s]$/);
+  });
+});
+
+describe('app-initializer attachAria2LifecycleListeners', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+  });
+
+  it('handles aria2-crashed, aria2-restarted, and tray action rejections', async () => {
+    const handlers = new Map<string, (event: { payload: unknown }) => void>();
+    const unlistens: Array<() => void> = [];
+    const listen: <T>(
+      event: string,
+      handler: (e: { payload: T }) => void
+    ) => Promise<() => void> = async (event, handler) => {
+      handlers.set(event, handler as (event: { payload: unknown }) => void);
+      return () => {};
+    };
+
+    attachAria2LifecycleListeners(listen, (f) => unlistens.push(f));
+    await Promise.resolve();
+
+    expect(handlers.has('aria2-crashed')).toBe(true);
+    expect(handlers.has('aria2-restarted')).toBe(true);
+    expect(handlers.has('aria2-error')).toBe(true);
+
+    handlers.get('aria2-crashed')?.({ payload: 'aria2 exited unexpectedly' });
+    expect(mocks.setEngineStatus).toHaveBeenCalledWith('error', 'aria2 exited unexpectedly');
+
+    handlers.get('aria2-crashed')?.({ payload: '' });
+    expect(mocks.setEngineStatus).toHaveBeenCalledWith(
+      'error',
+      'Download engine crashed and could not be restarted.'
+    );
+
+    handlers.get('aria2-restarted')?.({ payload: 6800 });
+    expect(mocks.setEngineStatus).toHaveBeenCalledWith('connected', null);
+    expect(mocks.fetchDownloads).toHaveBeenCalledTimes(1);
+
+    mocks.pauseAllDownloads.mockRejectedValueOnce(new Error('rpc down'));
+    mocks.resumeAllDownloads.mockRejectedValueOnce(new Error('rpc down'));
+    handlers.get('tray-pause-all')?.({ payload: undefined });
+    handlers.get('tray-resume-all')?.({ payload: undefined });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(console.warn).toHaveBeenCalled();
   });
 });

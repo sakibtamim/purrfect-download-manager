@@ -28,7 +28,7 @@ const baseReport: DiagnosticsReport = {
 describe("getFriendlySourceLabel", () => {
   it("maps binary sources to plain human-readable labels", () => {
     expect(getFriendlySourceLabel("managed")).toBe(
-      "Downloaded into app data (SHA-256 verified)"
+      "Downloaded into app data (verified)"
     );
     expect(getFriendlySourceLabel("bundled")).toBe(
       "Built into Purrfect Download Manager"
@@ -54,8 +54,8 @@ describe("DiagnosticsCard", () => {
     expect(html).toContain("Show paths");
     expect(html).toContain("Helper tools that power downloads and media.");
     expect(html).toContain("Installed on your system");
-    expect(html).toContain("Managed by system package manager");
-    expect(html).toContain("Install Managed Override");
+    expect(html).toContain("Managed by your system");
+    expect(html).toContain("Update yt-dlp");
     expect(html).toContain("Check for Updates");
 
     // Verify 3rd Diagnostics card and manual Refresh button are removed
@@ -79,7 +79,7 @@ describe("DiagnosticsCard", () => {
     expect(html).not.toContain("/usr/bin/aria2c");
     expect(html).not.toContain("/usr/bin/yt-dlp");
     expect(html).not.toContain('aria-label="Copy aria2c path"');
-    expect(html).not.toContain("Reset to System/Bundled");
+    expect(html).not.toContain("Use Built-in Version");
   });
 
   it("does not render an on-screen log viewer even when logs are present", () => {
@@ -155,9 +155,9 @@ describe("DiagnosticsCard", () => {
     );
 
     expect(html).toContain("Update yt-dlp");
-    expect(html).toContain("Reset to System/Bundled");
+    expect(html).toContain("Use Built-in Version");
     expect(html).toContain("Managed");
-    expect(html).toContain("Downloaded into app data (SHA-256 verified)");
+    expect(html).toContain("Downloaded into app data (verified)");
     expect(html).not.toContain("~/.local/share/pdm/bin/yt-dlp");
   });
 
@@ -187,7 +187,7 @@ describe("DiagnosticsCard", () => {
     expect(html).toContain("Offline");
     expect(html).toContain("RPC port failed to bind");
     expect(html).toContain("Not set up");
-    expect(html).toContain("Enable in Extension tab");
+    expect(html).toContain("Set up in Extension tab");
     expect(html).toContain("Not found on this device");
     expect(html).toContain('aria-label="Copy aria2c path"');
     expect(html).not.toContain('aria-label="Copy deno path"');

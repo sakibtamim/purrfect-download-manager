@@ -1,7 +1,6 @@
 "use client";
 
 import { useState, useEffect, useMemo } from "react";
-import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { FolderOpen, AlertCircle, CheckSquare, Square } from "lucide-react";
 import { useAppStore } from "@/store";
 import { formatInvokeError } from "@/lib/diagnostics";
@@ -19,7 +18,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Badge } from "@/components/ui/badge";
 import { DriveQuickPicker } from "@/components/drive-quick-picker";
-import { loadSystemDrives } from "@/lib/drivePicker";
+import { loadSystemDrives, pickDownloadDirectory } from "@/lib/drivePicker";
 import {
   decodeFilename,
   isSafeHttpUrl,
@@ -139,19 +138,14 @@ function BatchDownloadDialogContent({ payload, onClose }: BatchDownloadDialogCon
   };
 
   const handleBrowse = async () => {
-    try {
-      const defaultPath = saveDir || defaultDownloadDir || drives[0]?.mount_point || "/mnt";
-      const chosen = await openDialog({
-        directory: true,
-        multiple: false,
-        title: "Select Destination Folder",
-        defaultPath,
-      });
-      if (chosen && typeof chosen === "string") {
-        setSaveDir(chosen);
-      }
-    } catch (err) {
-      console.error("Failed to open folder picker:", err);
+    const chosen = await pickDownloadDirectory({
+      title: "Select Destination Folder",
+      currentPath: saveDir,
+      defaultDownloadDir,
+      fallbackPath: drives[0]?.mount_point,
+    });
+    if (chosen) {
+      setSaveDir(chosen);
     }
   };
 

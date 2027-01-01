@@ -6,7 +6,7 @@ const SENSITIVE_HEADER_NAMES = new Set([
 
 const MAX_ACTIVE_HEADERS_ENTRIES = 500;
 const MAX_FILE_EXISTS_ENTRIES = 2000;
-export const FILE_EXISTS_CHECK_TTL_MS = 30_000;
+const FILE_EXISTS_CHECK_TTL_MS = 30_000;
 
 const activeHeadersByGid = new Map<string, string[]>();
 const fileExistsCache = new Map<string, { exists: boolean; checkedAt: number }>();

@@ -42,20 +42,23 @@ function sendRuntimeMessage(message) {
   });
 }
 
-function sendTabMessage(tabId, message) {
+function sendTabMessage(tabId, message, options) {
   return new Promise((resolve) => {
     if (!chrome.tabs || typeof chrome.tabs.sendMessage !== "function") {
       resolve({ ok: false });
       return;
     }
     try {
-      const maybePromise = chrome.tabs.sendMessage(tabId, message, (response) => {
+      const callback = (response) => {
         if (chrome.runtime.lastError) {
           resolve({ ok: false, error: chrome.runtime.lastError.message });
           return;
         }
         resolve(response || { ok: false });
-      });
+      };
+      const maybePromise = options
+        ? chrome.tabs.sendMessage(tabId, message, options, callback)
+        : chrome.tabs.sendMessage(tabId, message, callback);
       if (maybePromise && typeof maybePromise.then === "function") {
         maybePromise.then(
           (res) => resolve(res || { ok: false }),
@@ -168,17 +171,17 @@ document.addEventListener("DOMContentLoaded", async () => {
     try {
       const res = await sendRuntimeMessage({ type: "GET_CONNECTION_STATUS" });
       if (!res || !res.ok) {
-        setStatus("offline", "Offline", "Could not reach PDM extension worker");
+        setStatus("offline", "Offline", "Could not connect to Purrfect Download Manager");
         return;
       }
 
       if (res.connected && res.transport === "native") {
-        setStatus("online", "Ready", "Connected via Native Messaging");
+        setStatus("online", "Ready", "Connected to Purrfect Download Manager");
         return;
       }
 
       const tooltip = res.nativeHostAvailable
-        ? "Native host available; start the PDM desktop app"
+        ? "Purrfect Download Manager is installed — open the desktop app to connect."
         : "PDM desktop app is unreachable. Make sure Purrfect Download Manager is installed and running.";
       setStatus("offline", "Offline", tooltip);
     } finally {
@@ -205,7 +208,7 @@ document.addEventListener("DOMContentLoaded", async () => {
     updateMutedUi();
 
     const [res, streamRes] = await Promise.all([
-      sendTabMessage(activeTab.id, { type: "COUNT_PAGE_LINKS" }),
+      sendTabMessage(activeTab.id, { type: "COUNT_PAGE_LINKS" }, { frameId: 0 }),
       sendRuntimeMessage({ type: "GET_TAB_MEDIA_STREAMS", tabId: activeTab.id }),
     ]);
     const tabCount = res && res.ok && typeof res.count === "number" ? res.count : 0;
@@ -235,7 +238,7 @@ document.addEventListener("DOMContentLoaded", async () => {
     : [];
 
   interceptToggle.checked = data[STORAGE_KEYS.ENABLED] !== false;
-  overlayToggle.checked = chipEnabled || mediaEnabled;
+  overlayToggle.checked = chipEnabled;
   mediaOverlayToggle.checked = mediaEnabled;
 
   updateMutedUi();
@@ -264,20 +267,11 @@ document.addEventListener("DOMContentLoaded", async () => {
   });
 
   overlayToggle.addEventListener("change", (e) => {
-    const enabled = e.target.checked;
-    mediaOverlayToggle.checked = enabled;
-    chrome.storage.local.set({
-      [STORAGE_KEYS.FLOATING_CHIP_ENABLED]: enabled,
-      [STORAGE_KEYS.MEDIA_OVERLAY_ENABLED]: enabled,
-    });
+    chrome.storage.local.set({ [STORAGE_KEYS.FLOATING_CHIP_ENABLED]: e.target.checked });
   });
 
   mediaOverlayToggle.addEventListener("change", (e) => {
-    const enabled = e.target.checked;
-    chrome.storage.local.set({ [STORAGE_KEYS.MEDIA_OVERLAY_ENABLED]: enabled });
-    if (enabled && !overlayToggle.checked) {
-      overlayToggle.checked = true;
-    }
+    chrome.storage.local.set({ [STORAGE_KEYS.MEDIA_OVERLAY_ENABLED]: e.target.checked });
   });
 
   // Reset muted sites
@@ -296,7 +290,7 @@ document.addEventListener("DOMContentLoaded", async () => {
     setActionFeedback("Scanning page...", "muted");
 
     const [scanRes, streamRes] = await Promise.all([
-      sendTabMessage(activeTab.id, { type: "SCAN_PAGE_LINKS" }),
+      sendTabMessage(activeTab.id, { type: "SCAN_PAGE_LINKS" }, { frameId: 0 }),
       sendRuntimeMessage({ type: "GET_TAB_MEDIA_STREAMS", tabId: activeTab.id }),
     ]);
     const sniffed =

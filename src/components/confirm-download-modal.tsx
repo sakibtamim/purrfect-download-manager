@@ -4,7 +4,6 @@ import { useState, useEffect, useMemo, useRef } from "react";
 import { useRouter } from "next/navigation";
 import { useAppStore } from "@/store";
 import type { AddDownloadOptions, StagedDownload, SubtitleMode } from "@/store/types";
-import { open } from "@tauri-apps/plugin-dialog";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, DialogFooter } from "@/components/ui/dialog";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -15,7 +14,7 @@ import { FolderOpen, AlertCircle, AlertTriangle, Check } from "lucide-react";
 import { type DetectedChecksum, type SystemDrive, parseContentDispositionFilename, isPublicHttpUrl, isSafeHttpUrl, sanitizeHeaderLines } from "@/lib/utils";
 import { formatBytes, revealDownloadInFolder } from "@/lib/downloadUiHelpers";
 import { formatInvokeError } from "@/lib/diagnostics";
-import { loadSystemDrives } from "@/lib/drivePicker";
+import { loadSystemDrives, pickDownloadDirectory } from "@/lib/drivePicker";
 import { resolveTargetDownloadDir } from "@/lib/folderRouting";
 import { applyFilenameTemplate } from "@/lib/filenameTemplate";
 import { findDuplicateDownload } from "@/lib/duplicateDetection";
@@ -340,19 +339,14 @@ function ConfirmDownloadDialogContent({ stagedDownload, onClose }: ConfirmDownlo
   };
 
   const handleBrowse = async () => {
-    try {
-      const defaultPath = saveDir || defaultDownloadDir || drives[0]?.mount_point || '/mnt';
-      const selectedPath = await open({
-        directory: true,
-        multiple: false,
-        title: "Select Save Location",
-        defaultPath,
-      });
-      if (selectedPath && typeof selectedPath === 'string') {
-        setManualSaveDir(selectedPath);
-      }
-    } catch (e) {
-      console.error("Failed to open dialog", e);
+    const selectedPath = await pickDownloadDirectory({
+      title: "Select Save Location",
+      currentPath: saveDir,
+      defaultDownloadDir,
+      fallbackPath: drives[0]?.mount_point,
+    });
+    if (selectedPath) {
+      setManualSaveDir(selectedPath);
     }
   };
 
@@ -524,7 +518,7 @@ function ConfirmDownloadDialogContent({ stagedDownload, onClose }: ConfirmDownlo
                   }
                   className="h-6 px-2 text-[11px]"
                 >
-                  Reveal Existing
+                  Show in Folder
                 </Button>
               )}
             </div>

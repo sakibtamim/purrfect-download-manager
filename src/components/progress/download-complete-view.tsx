@@ -117,7 +117,7 @@ export function DownloadCompleteView({
         {/* Read-only Saved As */}
         <div className="space-y-1">
           <Label htmlFor="complete-saved-as" className="text-[11px] text-muted-foreground">
-            The file saved as
+            Saved to
           </Label>
           <div className="flex items-center gap-1.5">
             <Input
@@ -173,7 +173,7 @@ export function DownloadCompleteView({
             className="h-8 px-3 text-xs gap-1"
           >
             <FolderOpen className="w-3.5 h-3.5" />
-            Open folder
+            Show in Folder
           </Button>
           <Button
             type="button"

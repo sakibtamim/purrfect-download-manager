@@ -263,7 +263,7 @@ export class Aria2Client {
           // Non-JSON HTTP error response; fall back to statusText
         }
         throw new Error(
-          rpcMessage ? `Aria2 RPC Error: ${rpcMessage}` : `Aria2 RPC Error: ${response.statusText}`
+          rpcMessage ? `Download engine error: ${rpcMessage}` : `Download engine error: ${response.statusText}`
         );
       }
 

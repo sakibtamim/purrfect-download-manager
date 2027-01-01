@@ -13,7 +13,7 @@ import { Play, Pause, X, FolderOpen, RefreshCw, Trash2, AlertCircle, ArrowUp, Ar
 import { parseAria2LimitToKbps } from "@/components/progress/progressHelpers";
 import { formatSpeed, cn } from "@/lib/utils";
 import { formatInvokeError } from "@/lib/diagnostics";
-import { openProgressWindow } from "@/lib/platform";
+import { canOpenProgressWindow, openProgressWindow } from "@/lib/platform";
 import {
   copyTextToClipboard,
   dedupeDownloadsByGid,
@@ -54,6 +54,23 @@ export function DownloadTable({ downloads }: DownloadTableProps) {
     gid: string;
     position: { x: number; y: number };
   } | null>(null);
+
+  const handleOpenProgressWindow = useCallback(
+    (gid: string) => {
+      if (!canOpenProgressWindow(gid)) {
+        setSelectedDownload(gid);
+        setActionError(
+          "Standalone progress window is only available for direct downloads; showing details here."
+        );
+        return;
+      }
+      setActionError(null);
+      void openProgressWindow(gid).catch((err) => {
+        setActionError(formatInvokeError(err, "Failed to open progress window."));
+      });
+    },
+    [setSelectedDownload]
+  );
 
   const uniqueDownloads = useMemo(() => dedupeDownloadsByGid(downloads), [downloads]);
 
@@ -134,10 +151,10 @@ export function DownloadTable({ downloads }: DownloadTableProps) {
         <thead className="bg-muted/40 text-muted-foreground border-b border-border font-medium select-none">
           <tr>
             <th className="py-2 px-3 w-auto min-w-0">File Name</th>
-            <th className="py-2 px-2 w-[74px]">Size</th>
+            <th className="py-2 px-2 w-[74px] hidden md:table-cell">Size</th>
             <th className="py-2 px-2 w-[90px] sm:w-[98px]">Progress</th>
             <th className="py-2 px-2 w-[88px] sm:w-[96px]">Speed</th>
-            <th className="py-2 px-2 w-[56px] sm:w-[64px] hidden sm:table-cell">ETA</th>
+            <th className="py-2 px-2 w-[56px] sm:w-[64px] hidden lg:table-cell">ETA</th>
             <th className="py-2 px-2 w-[90px] sm:w-[96px]">Status</th>
             <th className="py-2 pl-1 pr-2 w-[112px] sm:w-[120px] text-right">Actions</th>
           </tr>
@@ -179,7 +196,7 @@ export function DownloadTable({ downloads }: DownloadTableProps) {
                   }
                 }}
                 onClick={() => setSelectedDownload(isSelected ? null : download.gid)}
-                onDoubleClick={() => void openProgressWindow(download.gid)}
+                onDoubleClick={() => handleOpenProgressWindow(download.gid)}
                 className={cn(
                   "h-10 transition-colors cursor-pointer group focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-primary",
                   isSelected
@@ -198,7 +215,7 @@ export function DownloadTable({ downloads }: DownloadTableProps) {
                 </td>
 
                 {/* Size */}
-                <td className="py-1.5 px-2 w-[74px] text-muted-foreground whitespace-nowrap">
+                <td className="py-1.5 px-2 w-[74px] text-muted-foreground whitespace-nowrap hidden md:table-cell">
                   {formatBytes(completedLength, 1)}
                   {totalLength > 0 && (
                     <span className="text-muted-foreground/60 text-[11px] block">
@@ -241,7 +258,7 @@ export function DownloadTable({ downloads }: DownloadTableProps) {
                 </td>
 
                 {/* ETA */}
-                <td className="py-1.5 px-2 w-[56px] sm:w-[64px] whitespace-nowrap text-muted-foreground font-mono text-[11px] hidden sm:table-cell">
+                <td className="py-1.5 px-2 w-[56px] sm:w-[64px] whitespace-nowrap text-muted-foreground font-mono text-[11px] hidden lg:table-cell">
                   {etaStr}
                 </td>
 
@@ -363,8 +380,8 @@ export function DownloadTable({ downloads }: DownloadTableProps) {
                             variant="ghost"
                             size="icon-xs"
                             className="h-6 w-6 text-muted-foreground hover:text-primary hover:bg-primary/10"
-                            title="Open Folder"
-                            aria-label="Open download folder"
+                            title="Show in Folder"
+                            aria-label="Show download in folder"
                             onClick={() => void revealDownloadInFolder(filePath, download.dir)}
                           >
                             <FolderOpen className="h-3 w-3" />
@@ -390,8 +407,8 @@ export function DownloadTable({ downloads }: DownloadTableProps) {
                         variant="ghost"
                         size="icon-xs"
                         className="h-6 w-6 text-muted-foreground hover:text-red-500 hover:bg-red-500/10"
-                        title="Delete"
-                        aria-label="Delete download"
+                        title="Remove"
+                        aria-label="Remove download"
                         onClick={() => setDeleteTargetGid(download.gid)}
                       >
                         <Trash2 className="h-3 w-3" />
@@ -451,7 +468,7 @@ export function DownloadTable({ downloads }: DownloadTableProps) {
         onRedownload={(gid) => void handleRedownload(gid)}
         onRefreshAddress={(gid) => setRefreshTargetGid(gid)}
         onViewDetails={(gid) => setSelectedDownload(gid)}
-        onOpenProgressWindow={(gid) => void openProgressWindow(gid)}
+        onOpenProgressWindow={handleOpenProgressWindow}
         onCopyPath={(path) => void copyTextToClipboard(path)}
         onMovePosition={(gid, pos, how) => {
           void moveDownloadPosition(gid, pos, how).catch((err) =>

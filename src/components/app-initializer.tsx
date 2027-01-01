@@ -22,6 +22,75 @@ import { ytdlpClient } from "@/lib/ytdlpClient";
 import type { BatchDownloadItem, StagedDownload } from "@/store/types";
 import { AddDownloadModal } from "@/components/add-download-modal";
 
+export function handleAria2ErrorEvent(message: string): void {
+  useAppStore.getState().setEngineStatus("error", message);
+}
+
+export function handleAria2CrashedEvent(message: string): void {
+  const text =
+    message?.trim() || "Download engine crashed and could not be restarted.";
+  useAppStore.getState().setEngineStatus("error", text);
+}
+
+export function handleAria2RestartedEvent(): void {
+  useAppStore.getState().setEngineStatus("connected", null);
+  void useAppStore
+    .getState()
+    .fetchDownloads()
+    .catch((err) => {
+      console.warn("Failed to refresh downloads after aria2 restart:", err);
+    });
+}
+
+export function attachAria2LifecycleListeners(
+  listen: <T>(
+    event: string,
+    handler: (event: { payload: T }) => void
+  ) => Promise<() => void>,
+  onUnlisten: (unlisten: () => void) => void
+): void {
+  listen("tray-pause-all", () => {
+    void useAppStore
+      .getState()
+      .pauseAllDownloads()
+      .catch((err) => {
+        console.warn("Failed to pause all downloads from tray:", err);
+      });
+  })
+    .then(onUnlisten)
+    .catch(console.warn);
+  listen("tray-resume-all", () => {
+    void useAppStore
+      .getState()
+      .resumeAllDownloads()
+      .catch((err) => {
+        console.warn("Failed to resume all downloads from tray:", err);
+      });
+  })
+    .then(onUnlisten)
+    .catch(console.warn);
+  listen<boolean>("tray-autostart-changed", (event) => {
+    useAppStore.setState({ autoStart: event.payload });
+  })
+    .then(onUnlisten)
+    .catch(console.warn);
+  listen<string>("aria2-error", (event) => {
+    handleAria2ErrorEvent(event.payload);
+  })
+    .then(onUnlisten)
+    .catch(console.warn);
+  listen<string>("aria2-crashed", (event) => {
+    handleAria2CrashedEvent(event.payload);
+  })
+    .then(onUnlisten)
+    .catch(console.warn);
+  listen<number>("aria2-restarted", () => {
+    handleAria2RestartedEvent();
+  })
+    .then(onUnlisten)
+    .catch(console.warn);
+}
+
 const KNOWN_CHECKSUM_ALGOS = new Set<ChecksumAlgorithm>([
   "md5",
   "sha1",
@@ -293,8 +362,8 @@ export function AppInitializer() {
 
     const tooltip =
       active.length > 0
-        ? `Purrfect DL: ${active.length} active (${formatSpeed(globalSpeed, speedUnit)})`
-        : "Purrfect DL — Ready";
+        ? `Purrfect Download Manager: ${active.length} active (${formatSpeed(globalSpeed, speedUnit)})`
+        : "Purrfect Download Manager — Ready";
     invoke("update_tray_tooltip", { tooltip }).catch(console.warn);
   }, [active, globalSpeed, speedUnit, showTaskbarProgress]);
 
@@ -319,38 +388,10 @@ export function AppInitializer() {
       import("@tauri-apps/api/event")
         .then(({ listen }) => {
           if (!isMounted) return;
-          listen("tray-pause-all", () => {
-            void useAppStore.getState().pauseAllDownloads();
-          })
-            .then((f) => {
-              if (isMounted) unlistens.push(f);
-              else f();
-            })
-            .catch(console.warn);
-          listen("tray-resume-all", () => {
-            void useAppStore.getState().resumeAllDownloads();
-          })
-            .then((f) => {
-              if (isMounted) unlistens.push(f);
-              else f();
-            })
-            .catch(console.warn);
-          listen<boolean>("tray-autostart-changed", (event) => {
-            useAppStore.setState({ autoStart: event.payload });
-          })
-            .then((f) => {
-              if (isMounted) unlistens.push(f);
-              else f();
-            })
-            .catch(console.warn);
-          listen<string>("aria2-error", (event) => {
-            useAppStore.getState().setEngineStatus("error", event.payload);
-          })
-            .then((f) => {
-              if (isMounted) unlistens.push(f);
-              else f();
-            })
-            .catch(console.warn);
+          attachAria2LifecycleListeners(listen, (f) => {
+            if (isMounted) unlistens.push(f);
+            else f();
+          });
         })
         .catch(console.warn);
     }

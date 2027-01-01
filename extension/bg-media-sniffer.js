@@ -245,6 +245,17 @@
     return (await collectCookiesFn(targetUrl)) || "";
   }
 
+  function stripUrlHash(rawUrl) {
+    if (typeof rawUrl !== "string" || !rawUrl) return "";
+    try {
+      const parsed = new URL(rawUrl);
+      parsed.hash = "";
+      return parsed.href;
+    } catch {
+      return rawUrl.split("#")[0];
+    }
+  }
+
   function touchTabBucket(tabId) {
     let bucket = tabBuckets.get(tabId);
     if (bucket) {
@@ -349,6 +360,26 @@
     if (!mediaInfo.isManifest && size > 0 && size < MIN_MEDIA_BYTES) return null;
 
     const bucket = touchTabBucket(details.tabId);
+    if (!bucket.url) {
+      if (details.frameId === 0 && typeof details.documentUrl === "string") {
+        bucket.url = stripUrlHash(details.documentUrl);
+      } else {
+        const tabsApi = typeof chrome !== "undefined" ? chrome.tabs : null;
+        if (tabsApi && typeof tabsApi.get === "function") {
+          try {
+            tabsApi.get(details.tabId, (tab) => {
+              if (chrome.runtime?.lastError) return;
+              const currentBucket = tabBuckets.get(details.tabId);
+              if (currentBucket && !currentBucket.url && typeof tab?.url === "string") {
+                currentBucket.url = stripUrlHash(tab.url);
+              }
+            });
+          } catch {
+            // Tab closed or unavailable
+          }
+        }
+      }
+    }
     const isSegment = !mediaInfo.isManifest && SEGMENT_EXT_REGEX.test(normalized.pathname);
     if (isSegment && hasManifestInBucket(bucket)) return null;
     if (mediaInfo.isManifest) pruneSegmentsFromBucket(bucket);
@@ -433,6 +464,16 @@
     }
   }
 
+  function resetBucketForUrl(tabId, bucket, nextBase) {
+    const timer = pushTimers.get(tabId);
+    if (timer) {
+      clearTimeout(timer);
+      pushTimers.delete(tabId);
+    }
+    bucket.streams.clear();
+    bucket.url = nextBase;
+  }
+
   function startMediaSniffer() {
     if (snifferStarted) return;
     snifferStarted = true;
@@ -450,9 +491,19 @@
     if (chrome.tabs?.onUpdated?.addListener) {
       chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
         if (!changeInfo || typeof changeInfo.url !== "string") return;
+        const nextBase = stripUrlHash(changeInfo.url);
         const bucket = tabBuckets.get(tabId);
-        if (bucket && bucket.url !== changeInfo.url) {
-          clearTabStreams(tabId);
+        if (!bucket) return;
+        if (!bucket.url) {
+          if (changeInfo.status === "loading") {
+            resetBucketForUrl(tabId, bucket, nextBase);
+          } else {
+            bucket.url = nextBase;
+          }
+          return;
+        }
+        if (bucket.url !== nextBase) {
+          resetBucketForUrl(tabId, bucket, nextBase);
         }
       });
     }

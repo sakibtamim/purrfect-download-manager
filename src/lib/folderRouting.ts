@@ -27,7 +27,7 @@ export const CATEGORY_LABELS: Record<RoutableCategory, string> = {
   media: 'Media',
   documents: 'Documents',
   archives: 'Archives',
-  other: 'Other',
+  other: 'Other (fallback)',
 };
 
 export interface ResolveTargetDownloadDirInput {
@@ -103,7 +103,7 @@ export function validateFolderRulePattern(
 
   // domain
   if (/[\s\x00-\x1f\x7f/\\?#@]/.test(trimmed) || trimmed.includes('://')) {
-    return 'Domain pattern must be a bare hostname or *.domain wildcard without scheme or path.';
+    return 'Enter a domain name like example.com or *.example.com (without http:// or a path).';
   }
   const body = trimmed.startsWith('*.') ? trimmed.slice(2) : trimmed;
   if (!body || body.includes('*')) {
