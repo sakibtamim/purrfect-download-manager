@@ -135,24 +135,50 @@ export function formatDriveSpace(bytes: number): string {
 }
 
 const CANONICAL_FILENAME_MAX_CHARS = 200;
+const CANONICAL_FILENAME_MAX_BYTES = 255;
+const UTF8_ENCODER = new TextEncoder();
 const FORMAT_AND_CONTROL_RE = /[\p{Cf}\x00-\x1f\x7f-\x9f]/gu;
 const WINDOWS_RESERVED_STEM_RE = /^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$/i;
 const DISALLOWED_FILENAME_CHARS_RE = /[/\\:*?"<>|]/g;
 
+function truncateToCharAndByteBudget(input: string, maxChars: number, maxBytes: number): string {
+  let out = '';
+  let charCount = 0;
+  let byteCount = 0;
+  for (const ch of input) {
+    const nextBytes = UTF8_ENCODER.encode(ch).length;
+    if (charCount + 1 > maxChars || byteCount + nextBytes > maxBytes) {
+      break;
+    }
+    out += ch;
+    charCount += 1;
+    byteCount += nextBytes;
+  }
+  return out;
+}
+
 function capFilenamePreservingExt(name: string, maxChars: number): string {
-  const chars = Array.from(name);
-  if (chars.length <= maxChars) return name;
+  const maxBytes = CANONICAL_FILENAME_MAX_BYTES;
+  if (Array.from(name).length <= maxChars && UTF8_ENCODER.encode(name).length <= maxBytes) {
+    return name;
+  }
   const lastDot = name.lastIndexOf('.');
   if (lastDot > 0) {
     const ext = name.slice(lastDot);
-    const extChars = Array.from(ext);
-    if (extChars.length > 1 && extChars.length <= 20 && extChars.length < maxChars) {
-      const allowedStem = maxChars - extChars.length;
-      const stem = Array.from(name.slice(0, lastDot)).slice(0, allowedStem).join('').replace(/[.\s]+$/, '');
+    const extChars = Array.from(ext).length;
+    const extBytes = UTF8_ENCODER.encode(ext).length;
+    if (extChars > 1 && extChars <= 20 && extChars < maxChars && extBytes < maxBytes) {
+      const allowedStemChars = maxChars - extChars;
+      const allowedStemBytes = maxBytes - extBytes;
+      const stem = truncateToCharAndByteBudget(
+        name.slice(0, lastDot),
+        allowedStemChars,
+        allowedStemBytes
+      ).replace(/[.\s]+$/, '');
       if (stem) return `${stem}${ext}`;
     }
   }
-  return chars.slice(0, maxChars).join('').replace(/[.\s]+$/, '');
+  return truncateToCharAndByteBudget(name, maxChars, maxBytes).replace(/[.\s]+$/, '');
 }
 
 /**
@@ -229,7 +255,7 @@ export function assessDownloadRisk(
   let candidateName = (filename || '').trim();
   try {
     const parsed = new URL(url);
-    if (parsed.hostname.toLowerCase().includes('xn--')) {
+    if (parsed.hostname.toLowerCase().split('.').some((label) => label.startsWith('xn--'))) {
       reasons.add('punycode-domain');
     }
     if (!candidateName) {

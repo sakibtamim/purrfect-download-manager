@@ -19,11 +19,22 @@ describe('canonical sanitizeFilename (Phase S3)', () => {
     expect(sanitizeFilename('\u202E\u200B')).toBe('Unknown');
   });
 
-  it('caps length to 200 chars while preserving extension', () => {
+  it('caps length to 200 chars and 255 UTF-8 bytes while preserving extension', () => {
     const longName = `${'a'.repeat(250)}.tar`;
     const capped = sanitizeFilename(longName);
     expect(Array.from(capped).length).toBe(200);
     expect(capped.endsWith('.tar')).toBe(true);
+
+    const enc = new TextEncoder();
+    const cjkCapped = sanitizeFilename(`${'漢'.repeat(120)}.mp4`);
+    expect(Array.from(cjkCapped).length).toBeLessThanOrEqual(200);
+    expect(enc.encode(cjkCapped).length).toBeLessThanOrEqual(255);
+    expect(cjkCapped.endsWith('.mp4')).toBe(true);
+
+    const emojiCapped = sanitizeFilename(`${'😀'.repeat(80)}.bin`);
+    expect(Array.from(emojiCapped).length).toBeLessThanOrEqual(200);
+    expect(enc.encode(emojiCapped).length).toBeLessThanOrEqual(255);
+    expect(emojiCapped.endsWith('.bin')).toBe(true);
   });
 });
 
@@ -50,6 +61,10 @@ describe('assessDownloadRisk (Phase S3)', () => {
     const safe = assessDownloadRisk('https://example.com/report.pdf', 'report.pdf');
     expect(safe.risky).toBe(false);
     expect(safe.reasons).toEqual([]);
+
+    const nonPuny = assessDownloadRisk('https://foo-xn--bar.com/report.pdf', 'report.pdf');
+    expect(nonPuny.risky).toBe(false);
+    expect(nonPuny.reasons).toEqual([]);
   });
 });
 

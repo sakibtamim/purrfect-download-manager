@@ -461,7 +461,7 @@ fn load_nmh_config(config_path: &Path) -> NativeMessagingConfigFile {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        open_opts.custom_flags(libc::O_NOFOLLOW);
+        open_opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
     let Ok(file) = open_opts.open(config_path) else {
         return NativeMessagingConfigFile::default();

@@ -13,7 +13,6 @@ import {
   pruneReboundProxyGid,
   rebindStaleProxyUri,
   resolveAria2DownloadUrl,
-  resolveAria2ProxyOptionsForUrl,
 } from '../rangeProxyHelpers';
 import {
   deleteActiveHeaders,
@@ -471,19 +470,20 @@ export function createDownloadControlActions(ctx: DownloadSliceContext) {
       sanitizeOptionalOutName(cached?.title);
 
     const preservedLimit = meta?.maxDownloadLimit ?? cached?.maxDownloadLimit;
-    const proxyOpts = await resolveAria2ProxyOptionsForUrl(resolvedNewUrl);
-    const addOptions: Record<string, string | string[]> = {
+    const extraOptions: Record<string, string> = {
       continue: 'true',
       'auto-file-renaming': 'false',
       'allow-overwrite': 'false',
-      ...(dir ? { dir } : {}),
-      ...(out ? { out } : {}),
-      ...(scopedHeaders.length > 0 ? { header: scopedHeaders } : {}),
       ...(preservedLimit && preservedLimit !== '0' ? { 'max-download-limit': preservedLimit } : {}),
-      ...proxyOpts,
     };
 
-    const newGid = await aria2Client.addUri([resolvedNewUrl], addOptions);
+    const newGid = await aria2Client.addDownloadGuarded({
+      url: resolvedNewUrl,
+      headers: scopedHeaders,
+      dir,
+      out,
+      extraOptions,
+    });
 
     if (scopedHeaders.length > 0) {
       setActiveHeaders(newGid, scopedHeaders);

@@ -229,7 +229,7 @@ describe('refreshDownloadAddress', () => {
       ],
     });
 
-    const addUriSpy = vi.spyOn(aria2Client, 'addUri').mockResolvedValue('new-gid-2');
+    const addSpy = vi.spyOn(aria2Client, 'addDownloadGuarded').mockResolvedValue('new-gid-2');
     const removeResultSpy = vi.spyOn(aria2Client, 'removeDownloadResult').mockResolvedValue('OK');
 
     setTauriWindow();
@@ -257,17 +257,17 @@ describe('refreshDownloadAddress', () => {
       .refreshDownloadAddress('err-1', 'https://cdn1.example.com/movie.mp4?exp=2');
 
     expect(nextGid).toBe('new-gid-2');
-    expect(addUriSpy).toHaveBeenCalledWith(
-      ['https://cdn1.example.com/movie.mp4?exp=2'],
-      {
-        dir: '/media',
-        out: 'movie.mp4',
+    expect(addSpy).toHaveBeenCalledWith({
+      url: 'https://cdn1.example.com/movie.mp4?exp=2',
+      dir: '/media',
+      out: 'movie.mp4',
+      headers: ['User-Agent: PDM/1.0', 'Cookie: auth=secret'],
+      extraOptions: {
         continue: 'true',
         'auto-file-renaming': 'false',
         'allow-overwrite': 'false',
-        header: ['User-Agent: PDM/1.0', 'Cookie: auth=secret'],
-      }
-    );
+      },
+    });
     expect(removeResultSpy).toHaveBeenCalledWith('err-1');
     expect(getDeletedPaths()).toEqual([]);
 
@@ -472,7 +472,7 @@ describe('refreshDownloadAddress', () => {
       ],
     });
 
-    const addUriSpy = vi.spyOn(aria2Client, 'addUri').mockResolvedValue('sel-new-2');
+    const addSpy = vi.spyOn(aria2Client, 'addDownloadGuarded').mockResolvedValue('sel-new-2');
     const useTestStore = createDownloadTestStore({
       failed: [errorTask],
       downloadMetadata: {
@@ -500,14 +500,16 @@ describe('refreshDownloadAddress', () => {
       .refreshDownloadAddress('sel-err-1', 'https://cdn.example.com/b.bin');
 
     expect(nextGid).toBe('sel-new-2');
-    expect(addUriSpy).toHaveBeenCalledWith(
-      ['https://cdn.example.com/b.bin'],
+    expect(addSpy).toHaveBeenCalledWith(
       expect.objectContaining({
+        url: 'https://cdn.example.com/b.bin',
         dir: '/downloads',
         out: 'evilname.bin',
-        continue: 'true',
-        'auto-file-renaming': 'false',
-        'allow-overwrite': 'false',
+        extraOptions: expect.objectContaining({
+          continue: 'true',
+          'auto-file-renaming': 'false',
+          'allow-overwrite': 'false',
+        }),
       })
     );
     expect(selectedDuringFetch).toBe('sel-new-2');
@@ -570,7 +572,7 @@ describe('setDownloadSpeedLimit and moveDownloadPosition', () => {
         maxDownloadLimit: '262144',
       },
     });
-    const addUriSpy = vi.spyOn(aria2Client, 'addUri').mockResolvedValue('lim-new');
+    const addSpy = vi.spyOn(aria2Client, 'addDownloadGuarded').mockResolvedValue('lim-new');
     vi.spyOn(aria2Client, 'removeDownloadResult').mockResolvedValue('OK');
 
     const useTestStore = createDownloadTestStore({
@@ -588,10 +590,12 @@ describe('setDownloadSpeedLimit and moveDownloadPosition', () => {
       .refreshDownloadAddress('lim-old', 'https://cdn.example.com/new.bin');
 
     expect(newGid).toBe('lim-new');
-    expect(addUriSpy).toHaveBeenCalledWith(
-      ['https://cdn.example.com/new.bin'],
+    expect(addSpy).toHaveBeenCalledWith(
       expect.objectContaining({
-        'max-download-limit': '262144',
+        url: 'https://cdn.example.com/new.bin',
+        extraOptions: expect.objectContaining({
+          'max-download-limit': '262144',
+        }),
       })
     );
     expect(useTestStore.getState().downloadMetadata['lim-new']?.maxDownloadLimit).toBe('262144');
@@ -626,7 +630,7 @@ describe('setDownloadSpeedLimit and moveDownloadPosition', () => {
         completedLength: '0',
       },
     });
-    vi.spyOn(aria2Client, 'addUri').mockResolvedValue('sub-new');
+    vi.spyOn(aria2Client, 'addDownloadGuarded').mockResolvedValue('sub-new');
     vi.spyOn(aria2Client, 'removeDownloadResult').mockResolvedValue('OK');
 
     const useTestStore = createDownloadTestStore({
@@ -663,7 +667,7 @@ describe('setDownloadSpeedLimit and moveDownloadPosition', () => {
   });
 
   it('rejects synthetic ytdlp:* GIDs in refreshDownloadAddress, setDownloadSpeedLimit, and moveDownloadPosition', async () => {
-    const addUriSpy = vi.spyOn(aria2Client, 'addUri');
+    const addUriSpy = vi.spyOn(aria2Client, 'addDownloadGuarded');
     const changeUriSpy = vi.spyOn(aria2Client, 'changeUri');
     const changeOptionSpy = vi.spyOn(aria2Client, 'changeOption');
     const changePosSpy = vi.spyOn(aria2Client, 'changePosition');
@@ -698,7 +702,9 @@ describe('setDownloadSpeedLimit and moveDownloadPosition', () => {
         }
         return undefined;
       });
-      const addUriSpy = vi.spyOn(aria2Client, 'addUri').mockResolvedValue('never');
+      const addUriSpy = vi.spyOn(aria2Client, 'addDownloadGuarded').mockRejectedValue(
+        new Error('Proxy resolver unavailable')
+      );
       const useTestStore = createDownloadTestStore({
         failed: [makeTask({ gid: 'proxy-fail-old', status: 'error' })],
         downloadMetadata: {
@@ -711,7 +717,7 @@ describe('setDownloadSpeedLimit and moveDownloadPosition', () => {
           .getState()
           .refreshDownloadAddress('proxy-fail-old', 'https://cdn.example.com/new.bin')
       ).rejects.toThrow(/Proxy resolver unavailable/);
-      expect(addUriSpy).not.toHaveBeenCalled();
+      expect(addUriSpy).toHaveBeenCalledTimes(1);
     } finally {
       restoreWindow(originalWindow);
     }

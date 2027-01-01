@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { usePathname } from "next/navigation";
 import { Loader2 } from "lucide-react";
 import { useAppStore } from "@/store";
@@ -348,6 +348,7 @@ export function AppInitializer() {
   const pathname = usePathname();
   const setSelectedDownload = useAppStore((state) => state.setSelectedDownload);
   const [extractingMediaCount, setExtractingMediaCount] = useState(0);
+  const inFlightMediaExtractionsRef = useRef(new Set<string>());
   const [pendingUntrustedGrab, setPendingUntrustedGrab] = useState<{
     payload: Record<string, unknown>;
     targetUrl: string;
@@ -509,11 +510,9 @@ export function AppInitializer() {
         });
       };
 
-      const inFlightMediaExtractions = new Set<string>();
-
       const handleBrowserGrabMedia = (rawPayload: unknown) => {
         void handleBrowserGrabMediaPayload(rawPayload, stageDownload, {
-          inFlightUrls: inFlightMediaExtractions,
+          inFlightUrls: inFlightMediaExtractionsRef.current,
           onExtractionStateChange: (extracting) => {
             if (!isRunning) return;
             setExtractingMediaCount((count) => Math.max(0, count + (extracting ? 1 : -1)));
@@ -641,6 +640,7 @@ export function AppInitializer() {
       ? pending.payload
       : { ...pending.payload, cookies: undefined };
     void handleBrowserGrabMediaPayload(nextPayload, stageDownload, {
+      inFlightUrls: inFlightMediaExtractionsRef.current,
       onExtractionStateChange: (extracting) => {
         setExtractingMediaCount((count) => Math.max(0, count + (extracting ? 1 : -1)));
       },

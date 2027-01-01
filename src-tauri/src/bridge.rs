@@ -90,18 +90,40 @@ fn is_windows_reserved_stem(name: &str) -> bool {
     )
 }
 
+const MAX_CANONICAL_FILENAME_BYTES: usize = 255;
+
+fn truncate_to_char_and_byte_budget(s: &str, max_chars: usize, max_bytes: usize) -> String {
+    let mut out = String::new();
+    let mut byte_count = 0usize;
+    for (char_count, ch) in s.chars().enumerate() {
+        let next_bytes = ch.len_utf8();
+        if char_count + 1 > max_chars || byte_count + next_bytes > max_bytes {
+            break;
+        }
+        out.push(ch);
+        byte_count += next_bytes;
+    }
+    out
+}
+
 fn cap_filename_chars(name: &str, max_chars: usize) -> String {
-    let total_chars = name.chars().count();
-    if total_chars <= max_chars {
+    let max_bytes = MAX_CANONICAL_FILENAME_BYTES;
+    if name.chars().count() <= max_chars && name.len() <= max_bytes {
         return name.to_string();
     }
     if let Some(dot_idx) = name.rfind('.') {
         if dot_idx > 0 {
             let ext = &name[dot_idx..];
             let ext_chars = ext.chars().count();
-            if ext_chars > 1 && ext_chars <= 20 && ext_chars < max_chars {
-                let allowed_stem = max_chars - ext_chars;
-                let stem: String = name[..dot_idx].chars().take(allowed_stem).collect();
+            let ext_bytes = ext.len();
+            if ext_chars > 1 && ext_chars <= 20 && ext_chars < max_chars && ext_bytes < max_bytes {
+                let allowed_stem_chars = max_chars - ext_chars;
+                let allowed_stem_bytes = max_bytes - ext_bytes;
+                let stem = truncate_to_char_and_byte_budget(
+                    &name[..dot_idx],
+                    allowed_stem_chars,
+                    allowed_stem_bytes,
+                );
                 let trimmed_stem = stem.trim_end_matches(['.', ' ']);
                 if !trimmed_stem.is_empty() {
                     return format!("{}{}", trimmed_stem, ext);
@@ -109,9 +131,7 @@ fn cap_filename_chars(name: &str, max_chars: usize) -> String {
             }
         }
     }
-    name.chars()
-        .take(max_chars)
-        .collect::<String>()
+    truncate_to_char_and_byte_budget(name, max_chars, max_bytes)
         .trim_end_matches(['.', ' '])
         .to_string()
 }
@@ -796,6 +816,18 @@ mod tests {
         let capped = sanitize_canonical_filename(&long_name).unwrap();
         assert_eq!(capped.chars().count(), 200);
         assert!(capped.ends_with(".tar"));
+
+        let cjk_long = format!("{}.mp4", "漢".repeat(120));
+        let cjk_capped = sanitize_canonical_filename(&cjk_long).unwrap();
+        assert!(cjk_capped.chars().count() <= 200);
+        assert!(cjk_capped.len() <= 255);
+        assert!(cjk_capped.ends_with(".mp4"));
+
+        let emoji_long = format!("{}.bin", "😀".repeat(80));
+        let emoji_capped = sanitize_canonical_filename(&emoji_long).unwrap();
+        assert!(emoji_capped.chars().count() <= 200);
+        assert!(emoji_capped.len() <= 255);
+        assert!(emoji_capped.ends_with(".bin"));
     }
 
     #[test]

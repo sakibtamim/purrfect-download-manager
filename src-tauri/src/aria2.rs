@@ -470,32 +470,153 @@ const ALLOWED_GUARDED_OPTION_KEYS: &[&str] = &[
     "max-connection-per-server",
     "min-split-size",
     "stream-piece-selector",
-    "check-certificate",
     "max-download-limit",
+    "continue",
+    "auto-file-renaming",
+    "allow-overwrite",
 ];
-const SENSITIVE_SESSION_HEADER_PREFIXES: &[&str] = &[
-    "header=cookie:",
-    "header=authorization:",
-    "header=proxy-authorization:",
-    "header=x-api-key:",
-    "header=x-auth-token:",
+const SENSITIVE_SESSION_HEADER_NAMES: &[&str] = &[
+    "cookie:",
+    "authorization:",
+    "proxy-authorization:",
+    "x-api-key:",
+    "x-auth-token:",
 ];
+
+fn validate_aria2_checksum(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control()) {
+        return Err("Invalid checksum format".to_string());
+    }
+    let Some((algo_raw, digest_raw)) = trimmed.split_once('=') else {
+        return Err("Invalid checksum format: expected algo=hex".to_string());
+    };
+    let algo = algo_raw.trim().to_ascii_lowercase();
+    let expected_len = match algo.as_str() {
+        "md5" => 32,
+        "sha-1" => 40,
+        "sha-224" => 56,
+        "sha-256" => 64,
+        "sha-384" => 96,
+        "sha-512" => 128,
+        _ => return Err(format!("Unsupported checksum algorithm '{}'", algo_raw)),
+    };
+    let digest = digest_raw.trim();
+    if digest.len() != expected_len || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("Invalid checksum digest length or characters".to_string());
+    }
+    Ok(format!("{}={}", algo, digest.to_ascii_lowercase()))
+}
+
+fn validate_size_or_limit_value(raw: &str, key: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control()) {
+        return Err(format!("Invalid value for option '{}'", key));
+    }
+    let bytes = trimmed.as_bytes();
+    let last = *bytes.last().unwrap();
+    let digits = if matches!(last, b'K' | b'M' | b'G' | b'k' | b'm' | b'g') {
+        &bytes[..bytes.len() - 1]
+    } else {
+        bytes
+    };
+    if digits.is_empty() || !digits.iter().all(|b| b.is_ascii_digit()) {
+        return Err(format!("Invalid size/limit value for option '{}'", key));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn validate_guarded_extra_option(key: &str, val: &str) -> Result<String, String> {
+    if !ALLOWED_GUARDED_OPTION_KEYS.contains(&key) {
+        return Err(format!("Disallowed aria2 option '{}'", key));
+    }
+    if val.chars().any(|c| c.is_control()) {
+        return Err(format!("Control characters disallowed in option '{}'", key));
+    }
+    let trimmed = val.trim();
+    match key {
+        "split" | "max-connection-per-server" => {
+            let n: u32 = trimmed
+                .parse()
+                .map_err(|_| format!("Invalid integer value for option '{}'", key))?;
+            if !(1..=64).contains(&n) {
+                return Err(format!("Option '{}' must be between 1 and 64", key));
+            }
+            Ok(n.to_string())
+        }
+        "min-split-size" | "max-download-limit" => validate_size_or_limit_value(trimmed, key),
+        "stream-piece-selector" => {
+            let lower = trimmed.to_ascii_lowercase();
+            if matches!(lower.as_str(), "default" | "inorder" | "random" | "geom") {
+                Ok(lower)
+            } else {
+                Err(format!(
+                    "Invalid value '{}' for option 'stream-piece-selector'",
+                    trimmed
+                ))
+            }
+        }
+        "continue" | "auto-file-renaming" | "allow-overwrite" => {
+            if matches!(trimmed, "true" | "false") {
+                Ok(trimmed.to_string())
+            } else {
+                Err(format!("Option '{}' must be 'true' or 'false'", key))
+            }
+        }
+        _ => Err(format!("Disallowed aria2 option '{}'", key)),
+    }
+}
+
+fn is_sensitive_session_header_line(line: &str) -> bool {
+    let lower = line.trim_start().to_ascii_lowercase();
+    let Some(rest) = lower.strip_prefix("header=") else {
+        return false;
+    };
+    let header_part = rest.trim_start();
+    SENSITIVE_SESSION_HEADER_NAMES
+        .iter()
+        .any(|prefix| header_part.starts_with(prefix))
+}
 
 /// Scrubs persisted sensitive auth/cookie header lines from aria2's `session.txt`.
 /// Note: aria2c 1.37 does not support excluding `header` options from `--save-session`,
 /// so `session.txt` is kept `0600` at runtime and scrubbed on startup to limit persistence.
 pub(crate) fn scrub_session_auth_headers(session_path: &Path) {
-    let Ok(raw) = fs::read_to_string(session_path) else {
+    use std::io::Read;
+    let Ok(link_meta) = fs::symlink_metadata(session_path) else {
         return;
     };
+    if link_meta.file_type().is_symlink() || !link_meta.is_file() {
+        log::warn!(
+            "Refusing to scrub non-regular file or symlink aria2 session '{}'",
+            session_path.display()
+        );
+        return;
+    }
+    let mut open_opts = fs::OpenOptions::new();
+    open_opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open_opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let Ok(mut file) = open_opts.open(session_path) else {
+        return;
+    };
+    let Ok(fd_meta) = file.metadata() else {
+        return;
+    };
+    if !fd_meta.is_file() {
+        return;
+    }
+    let mut raw = String::new();
+    if file.read_to_string(&mut raw).is_err() {
+        return;
+    }
     let mut changed = false;
     let mut kept = Vec::new();
     for line in raw.lines() {
-        let lower = line.trim_start().to_ascii_lowercase();
-        if SENSITIVE_SESSION_HEADER_PREFIXES
-            .iter()
-            .any(|prefix| lower.starts_with(prefix))
-        {
+        if is_sensitive_session_header_line(line) {
             changed = true;
             continue;
         }
@@ -592,6 +713,29 @@ fn is_cross_origin_url(
         || a.port_or_known_default() != b.port_or_known_default()
 }
 
+fn sanitize_headers_on_cross_origin_redirect(
+    headers: Vec<(String, String)>,
+    origin_url: &tauri_plugin_http::reqwest::Url,
+    target_url: &tauri_plugin_http::reqwest::Url,
+) -> Vec<(String, String)> {
+    let mut out = Vec::with_capacity(headers.len());
+    for (name, val) in headers {
+        let lower = name.to_ascii_lowercase();
+        if crate::net_security::should_strip_auth_header_on_redirect(&lower, origin_url, target_url)
+        {
+            continue;
+        }
+        if lower == "referer" {
+            if let Some(trimmed) = crate::net_security::trim_referer_for_cross_origin(&val) {
+                out.push((name, trimmed));
+            }
+            continue;
+        }
+        out.push((name, val));
+    }
+    out
+}
+
 async fn preresolve_guarded_redirects(
     initial_url: tauri_plugin_http::reqwest::Url,
     initial_headers: Vec<(String, String)>,
@@ -602,6 +746,7 @@ async fn preresolve_guarded_redirects(
     let mut current_url = initial_url;
     let mut current_headers = initial_headers;
     let mut previous_urls: Vec<reqwest::Url> = Vec::new();
+    let mut resolved = false;
 
     for _ in 0..MAX_GUARDED_REDIRECTS {
         let proxy = proxy_state.resolve_for_url(current_url.as_str())?;
@@ -628,6 +773,7 @@ async fn preresolve_guarded_redirects(
             }
         }
         let Ok(resp) = req.send().await else {
+            resolved = true;
             break;
         };
         if !matches!(
@@ -638,6 +784,7 @@ async fn preresolve_guarded_redirects(
                 | reqwest::StatusCode::TEMPORARY_REDIRECT
                 | reqwest::StatusCode::PERMANENT_REDIRECT
         ) {
+            resolved = true;
             break;
         }
         let Some(loc) = resp
@@ -645,6 +792,7 @@ async fn preresolve_guarded_redirects(
             .get(reqwest::header::LOCATION)
             .and_then(|v| v.to_str().ok())
         else {
+            resolved = true;
             break;
         };
         let next_url = current_url
@@ -656,16 +804,14 @@ async fn preresolve_guarded_redirects(
             return Err("Blocked redirect scheme downgrade from https to http".to_string());
         }
         if is_cross_origin_url(&current_url, &next_url) {
-            current_headers.retain(|(name, _)| {
-                let lower = name.to_ascii_lowercase();
-                !crate::net_security::should_strip_auth_header_on_redirect(
-                    &lower,
-                    &current_url,
-                    &next_url,
-                )
-            });
+            current_headers =
+                sanitize_headers_on_cross_origin_redirect(current_headers, &current_url, &next_url);
         }
         current_url = next_url;
+    }
+
+    if !resolved {
+        return Err("Too many redirects while resolving download URL".to_string());
     }
 
     Ok((current_url, current_headers))
@@ -743,10 +889,8 @@ pub async fn add_download_guarded(
         rpc_opts.insert("dir".to_string(), serde_json::Value::String(d));
     }
     if let Some(cs) = checksum.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        rpc_opts.insert(
-            "checksum".to_string(),
-            serde_json::Value::String(cs.to_string()),
-        );
+        let valid_cs = validate_aria2_checksum(cs)?;
+        rpc_opts.insert("checksum".to_string(), serde_json::Value::String(valid_cs));
     }
     if !final_headers.is_empty() {
         let header_vals: Vec<serde_json::Value> = final_headers
@@ -758,9 +902,8 @@ pub async fn add_download_guarded(
     if let Some(extras) = extra_options {
         for (k, v) in extras {
             let key = k.trim();
-            if ALLOWED_GUARDED_OPTION_KEYS.contains(&key) {
-                rpc_opts.insert(key.to_string(), serde_json::Value::String(v));
-            }
+            let valid_val = validate_guarded_extra_option(key, &v)?;
+            rpc_opts.insert(key.to_string(), serde_json::Value::String(valid_val));
         }
     }
 
@@ -1588,5 +1731,104 @@ mod tests {
         assert_eq!(derive_guarded_out_filename(Some("   "), &url), "CON%20.txt");
         let root_url = tauri_plugin_http::reqwest::Url::parse("https://cdn.example.com/").unwrap();
         assert_eq!(derive_guarded_out_filename(None, &root_url), "download");
+    }
+
+    #[test]
+    fn test_validate_guarded_extra_option_and_checksum() {
+        assert!(validate_guarded_extra_option("check-certificate", "false").is_err());
+        assert!(validate_guarded_extra_option("on-download-complete", "/bin/sh").is_err());
+        assert!(validate_guarded_extra_option("split", "16\nheader=Evil: 1").is_err());
+        assert!(validate_guarded_extra_option("split", "65").is_err());
+        assert!(validate_guarded_extra_option("split", "0").is_err());
+        assert_eq!(validate_guarded_extra_option("split", "16").unwrap(), "16");
+        assert_eq!(
+            validate_guarded_extra_option("continue", "true").unwrap(),
+            "true"
+        );
+        assert_eq!(
+            validate_guarded_extra_option("auto-file-renaming", "false").unwrap(),
+            "false"
+        );
+        assert_eq!(
+            validate_guarded_extra_option("allow-overwrite", "false").unwrap(),
+            "false"
+        );
+        assert!(validate_guarded_extra_option("continue", "yes").is_err());
+        assert_eq!(
+            validate_guarded_extra_option("min-split-size", "1M").unwrap(),
+            "1M"
+        );
+        assert!(validate_guarded_extra_option("min-split-size", "1MB").is_err());
+        assert_eq!(
+            validate_guarded_extra_option("stream-piece-selector", "inorder").unwrap(),
+            "inorder"
+        );
+        assert!(validate_guarded_extra_option("stream-piece-selector", "evil").is_err());
+
+        let sha256 = format!("sha-256={}", "a".repeat(64));
+        assert_eq!(validate_aria2_checksum(&sha256).unwrap(), sha256);
+        assert!(validate_aria2_checksum("sha-256=deadbeef").is_err());
+        assert!(validate_aria2_checksum(&format!("{}\n", "a".repeat(32))).is_err());
+        assert!(validate_aria2_checksum("crc32=12345678").is_err());
+    }
+
+    #[test]
+    fn test_cross_origin_redirect_trims_referer_and_strips_auth() {
+        let origin =
+            tauri_plugin_http::reqwest::Url::parse("https://origin.example.com/private/path")
+                .unwrap();
+        let target =
+            tauri_plugin_http::reqwest::Url::parse("https://cdn.other.org/asset.bin").unwrap();
+        let headers = vec![
+            ("Cookie".to_string(), "sid=secret".to_string()),
+            ("Authorization".to_string(), "Bearer tok".to_string()),
+            (
+                "Referer".to_string(),
+                "https://origin.example.com/secret/page?token=123".to_string(),
+            ),
+            ("User-Agent".to_string(), "PDM/1.0".to_string()),
+        ];
+        let cleaned = sanitize_headers_on_cross_origin_redirect(headers, &origin, &target);
+        assert_eq!(
+            cleaned,
+            vec![
+                (
+                    "Referer".to_string(),
+                    "https://origin.example.com/".to_string()
+                ),
+                ("User-Agent".to_string(), "PDM/1.0".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_scrub_session_auth_headers_handles_whitespace_and_symlinks() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("pdm_test_session_ws_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp_dir);
+        fs::create_dir_all(&temp_dir).unwrap();
+        let session_path = temp_dir.join("session.txt");
+        fs::write(
+            &session_path,
+            "https://example.com/file.zip\n  header=  Cookie: sid=ws\n  header=X-Api-Key: k\n  header=Accept: */*\n",
+        )
+        .unwrap();
+        scrub_session_auth_headers(&session_path);
+        let after = fs::read_to_string(&session_path).unwrap();
+        assert!(!after.contains("sid=ws"));
+        assert!(!after.contains("X-Api-Key"));
+        assert!(after.contains("header=Accept: */*"));
+
+        #[cfg(unix)]
+        {
+            let target = temp_dir.join("real.txt");
+            let link = temp_dir.join("sym-session.txt");
+            fs::write(&target, "  header=Cookie: keepme\n").unwrap();
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            scrub_session_auth_headers(&link);
+            assert!(fs::read_to_string(&target).unwrap().contains("keepme"));
+        }
+
+        let _ = fs::remove_dir_all(temp_dir);
     }
 }
