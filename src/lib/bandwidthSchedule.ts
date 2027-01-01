@@ -104,49 +104,51 @@ export function normalizeBandwidthSchedule(raw: unknown): BandwidthScheduleConfi
     typeof rawDefault === 'number' && Number.isFinite(rawDefault) && rawDefault >= 0
       ? Math.round(rawDefault)
       : 0;
-  const rules: BandwidthScheduleRule[] = Array.isArray(obj.rules)
-    ? obj.rules
-        .filter((r): r is BandwidthScheduleRule => Boolean(r && typeof r === 'object'))
-        .map((r) => {
-          const action: BandwidthScheduleAction =
-            r.action === 'limit' || r.action === 'unlimited' || r.action === 'pause_queue'
-              ? r.action
-              : 'limit';
-          const days = Array.isArray(r.days)
-            ? Array.from(
-                new Set(r.days.filter((d): d is number => Number.isInteger(d) && d >= 0 && d <= 6))
-              ).sort((a, b) => a - b)
-            : [];
-          const startMin =
-            typeof r.startMin === 'number' && Number.isFinite(r.startMin)
-              ? Math.max(0, Math.min(1439, Math.round(r.startMin)))
-              : 0;
-          const endMin =
-            typeof r.endMin === 'number' && Number.isFinite(r.endMin)
-              ? Math.max(0, Math.min(1439, Math.round(r.endMin)))
-              : 0;
-          const limitKbps =
-            action === 'limit' &&
-            typeof r.limitKbps === 'number' &&
-            Number.isFinite(r.limitKbps) &&
-            r.limitKbps > 0
-              ? Math.round(r.limitKbps)
-              : undefined;
-          const label = typeof r.label === 'string' && r.label.trim() ? r.label.trim() : undefined;
-          return {
-            id: typeof r.id === 'string' ? r.id.trim() : '',
-            days,
-            startMin,
-            endMin,
-            action,
-            ...(limitKbps !== undefined ? { limitKbps } : {}),
-            ...(label !== undefined ? { label } : {}),
-          };
-        })
-    : [];
+  const seenIds = new Set<string>();
+  const rules: BandwidthScheduleRule[] = [];
+  if (Array.isArray(obj.rules)) {
+    for (const r of obj.rules) {
+      if (!r || typeof r !== 'object') continue;
+      const action: BandwidthScheduleAction =
+        r.action === 'limit' || r.action === 'unlimited' || r.action === 'pause_queue'
+          ? r.action
+          : 'limit';
+      const days = Array.isArray(r.days)
+        ? Array.from(
+            new Set(r.days.filter((d): d is number => Number.isInteger(d) && d >= 0 && d <= 6))
+          ).sort((a, b) => a - b)
+        : [];
+      const startMin =
+        typeof r.startMin === 'number' && Number.isFinite(r.startMin)
+          ? Math.max(0, Math.min(1439, Math.round(r.startMin)))
+          : 0;
+      const endMin =
+        typeof r.endMin === 'number' && Number.isFinite(r.endMin)
+          ? Math.max(0, Math.min(1439, Math.round(r.endMin)))
+          : 0;
+      const limitKbps =
+        action === 'limit' &&
+        typeof r.limitKbps === 'number' &&
+        Number.isFinite(r.limitKbps) &&
+        r.limitKbps > 0
+          ? Math.round(r.limitKbps)
+          : undefined;
+      const label = typeof r.label === 'string' && r.label.trim() ? r.label.trim() : undefined;
+      const id = typeof r.id === 'string' ? r.id.trim() : '';
+      if (!id || seenIds.has(id) || days.length === 0) continue;
+      if (action === 'limit' && limitKbps === undefined) continue;
+      seenIds.add(id);
+      rules.push({
+        id,
+        days,
+        startMin,
+        endMin,
+        action,
+        ...(limitKbps !== undefined ? { limitKbps } : {}),
+        ...(label !== undefined ? { label } : {}),
+      });
+    }
+  }
 
-  const candidate: BandwidthScheduleConfig = { enabled, defaultLimitKbps, rules };
-  return validateBandwidthSchedule(candidate) === null
-    ? candidate
-    : { enabled: false, defaultLimitKbps, rules: [] };
+  return { enabled, defaultLimitKbps, rules };
 }

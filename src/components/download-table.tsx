@@ -329,7 +329,13 @@ export function DownloadTable({ downloads }: DownloadTableProps) {
                           className="h-6 w-6 text-muted-foreground hover:text-amber-500 hover:bg-amber-500/10"
                           title="Pause"
                           aria-label="Pause download"
-                          onClick={() => { if (!isMuxing) pauseDownload(download.gid); }}
+                          onClick={() => {
+                            if (!isMuxing) {
+                              void pauseDownload(download.gid).catch((err) =>
+                                setActionError(formatInvokeError(err, "Failed to pause download."))
+                              );
+                            }
+                          }}
                         >
                           <Pause className="h-3 w-3" />
                         </Button>
@@ -343,7 +349,13 @@ export function DownloadTable({ downloads }: DownloadTableProps) {
                           className="h-6 w-6 text-muted-foreground hover:text-emerald-500 hover:bg-emerald-500/10"
                           title="Resume"
                           aria-label="Resume download"
-                          onClick={() => { if (!isMuxing) resumeDownload(download.gid); }}
+                          onClick={() => {
+                            if (!isMuxing) {
+                              void resumeDownload(download.gid).catch((err) =>
+                                setActionError(formatInvokeError(err, "Failed to resume download."))
+                              );
+                            }
+                          }}
                         >
                           <Play className="h-3 w-3" />
                         </Button>
@@ -356,7 +368,11 @@ export function DownloadTable({ downloads }: DownloadTableProps) {
                           className="h-6 w-6 text-muted-foreground hover:text-red-500 hover:bg-red-500/10"
                           title="Cancel"
                           aria-label="Cancel download"
-                          onClick={() => cancelDownload(download.gid)}
+                          onClick={() => {
+                            void cancelDownload(download.gid).catch((err) =>
+                              setActionError(formatInvokeError(err, "Failed to cancel download."))
+                            );
+                          }}
                         >
                           <X className="h-3 w-3" />
                         </Button>
@@ -382,7 +398,11 @@ export function DownloadTable({ downloads }: DownloadTableProps) {
                             className="h-6 w-6 text-muted-foreground hover:text-primary hover:bg-primary/10"
                             title="Show in Folder"
                             aria-label="Show download in folder"
-                            onClick={() => void revealDownloadInFolder(filePath, download.dir)}
+                            onClick={() => {
+                              void revealDownloadInFolder(filePath, download.dir).catch((err) =>
+                                setActionError(formatInvokeError(err, "Failed to show download in folder."))
+                              );
+                            }}
                           >
                             <FolderOpen className="h-3 w-3" />
                           </Button>
@@ -463,8 +483,16 @@ export function DownloadTable({ downloads }: DownloadTableProps) {
             );
           }
         }}
-        onOpenFile={(path) => void openDownloadFile(path)}
-        onOpenFolder={(path) => void revealDownloadInFolder(path, contextMenuDownload?.dir)}
+        onOpenFile={(path) => {
+          void openDownloadFile(path).catch((err) =>
+            setActionError(formatInvokeError(err, "Failed to open download file."))
+          );
+        }}
+        onOpenFolder={(path) => {
+          void revealDownloadInFolder(path, contextMenuDownload?.dir).catch((err) =>
+            setActionError(formatInvokeError(err, "Failed to show download in folder."))
+          );
+        }}
         onRedownload={(gid) => void handleRedownload(gid)}
         onRefreshAddress={(gid) => setRefreshTargetGid(gid)}
         onViewDetails={(gid) => setSelectedDownload(gid)}

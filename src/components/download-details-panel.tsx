@@ -309,7 +309,7 @@ function DownloadDetailsPanelContent({ selectedDownloadId }: { selectedDownloadI
     <section
       role="region"
       aria-label="Download Details Inspector"
-      className="h-[340px] max-h-[50vh] min-h-[260px] shrink-0 border-t border-border bg-card/95 backdrop-blur-xl shadow-2xl flex flex-col z-30 animate-in slide-in-from-bottom duration-200 ease-out overflow-hidden"
+      className="h-[340px] max-h-[50vh] min-h-[180px] shrink-0 border-t border-border bg-card/95 backdrop-blur-xl shadow-2xl flex flex-col z-30 animate-in slide-in-from-bottom duration-200 ease-out overflow-hidden"
     >
       {/* STREAMLINED COMPACT HEADER */}
       <div className="px-4 py-2 border-b border-border bg-card/60 flex items-center justify-between gap-3 shrink-0">
@@ -406,7 +406,7 @@ function DownloadDetailsPanelContent({ selectedDownloadId }: { selectedDownloadI
       </div>
 
       {/* TAB CONTROLLER (Pill Segmented Style) & QUICK ACTIONS */}
-      <div className="px-4 py-2 border-b border-border bg-background/60 flex items-center justify-between shrink-0">
+      <div className="px-4 py-2 border-b border-border bg-background/60 flex flex-wrap items-center justify-between gap-2 shrink-0">
         <div
           role="tablist"
           aria-label="Download details sections"

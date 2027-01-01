@@ -156,6 +156,26 @@ export function ProxyRoutingCard() {
     return false;
   };
 
+  const handleToggleEnabled = async (checked: boolean) => {
+    const nextStored: ProxyConfig = { ...storedConfig, enabled: checked };
+    const validationErr = validateProxyConfig(nextStored);
+    if (validationErr) {
+      setError(validationErr);
+      return;
+    }
+    setSaving(true);
+    setError("");
+    try {
+      await setProxyConfig(nextStored);
+      setEditedDraft((prev) => (prev ? { ...prev, enabled: checked } : null));
+      setSavedNotice(true);
+    } catch (err) {
+      setError(formatInvokeError(err, "Failed to update proxy routing."));
+    } finally {
+      setSaving(false);
+    }
+  };
+
   const handleSave = async () => {
     const validationErr = validateProxyConfig(draft);
     if (validationErr) {
@@ -230,9 +250,9 @@ export function ProxyRoutingCard() {
           <Switch
             id="proxy-enabled"
             checked={draft.enabled}
+            disabled={saving}
             onCheckedChange={(checked) => {
-              setError("");
-              setDraft((prev) => ({ ...prev, enabled: checked }));
+              void handleToggleEnabled(checked);
             }}
             aria-label="Toggle proxy routing"
           />

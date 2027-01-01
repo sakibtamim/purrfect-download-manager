@@ -187,6 +187,8 @@ export function DownloadContextMenu({
 
   const posX = position?.x;
   const posY = position?.y;
+  const downloadStatus = download?.status;
+  const downloadFileMissing = download?.fileMissing;
 
   useIsomorphicLayoutEffect(() => {
     if (posX === undefined || posY === undefined) return;
@@ -201,7 +203,25 @@ export function DownloadContextMenu({
     setCoords((prev) =>
       prev.x === nextCoords.x && prev.y === nextCoords.y ? prev : nextCoords
     );
-  }, [posX, posY]);
+  }, [posX, posY, isOpen, downloadStatus, downloadFileMissing, isPlayful, isRedownloading]);
+
+  useEffect(() => {
+    if (!isOpen || posX === undefined || posY === undefined) return;
+    const menuEl = menuRef.current;
+    if (!menuEl || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(() => {
+      const nextCoords = clampPosition(
+        { x: posX, y: posY },
+        { width: menuEl.offsetWidth, height: menuEl.offsetHeight },
+        { width: window.innerWidth, height: window.innerHeight }
+      );
+      setCoords((prev) =>
+        prev.x === nextCoords.x && prev.y === nextCoords.y ? prev : nextCoords
+      );
+    });
+    observer.observe(menuEl);
+    return () => observer.disconnect();
+  }, [isOpen, posX, posY]);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -300,7 +320,7 @@ export function DownloadContextMenu({
         e.stopPropagation();
       }}
       style={{ left: `${coords.x}px`, top: `${coords.y}px` }}
-      className="fixed z-50 min-w-[210px] max-w-[280px] rounded-xl border border-border/80 bg-popover/95 dark:bg-slate-900/95 backdrop-blur-md p-1.5 shadow-2xl text-popover-foreground text-xs animate-in fade-in-0 zoom-in-95 select-none"
+      className="fixed z-50 min-w-[210px] max-w-[280px] max-h-[calc(100vh-16px)] overflow-y-auto rounded-xl border border-border/80 bg-popover/95 dark:bg-slate-900/95 backdrop-blur-md p-1.5 shadow-2xl text-popover-foreground text-xs animate-in fade-in-0 zoom-in-95 select-none"
     >
       {/* 1. Resume */}
       {actions.canResume && (

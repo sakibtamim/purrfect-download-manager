@@ -104,6 +104,7 @@ export function DashboardHeader() {
   const queueTriggerRef = useRef<HTMLButtonElement>(null);
   const whenDoneMenuRef = useRef<HTMLDivElement>(null);
   const whenDoneTriggerRef = useRef<HTMLButtonElement>(null);
+  const limitInputRef = useRef<HTMLInputElement>(null);
   const limitOnFocusRef = useRef("");
 
   useEffect(() => {
@@ -144,7 +145,11 @@ export function DashboardHeader() {
         const initial = await invoke<SchedulerStatus>("get_scheduler_status");
         if (isMounted && initial) {
           setSchedulerStatus(initial);
-          if (initial.windowKey !== "disabled" && initial.action !== "pause_queue") {
+          if (
+            initial.windowKey !== "disabled" &&
+            initial.action !== "pause_queue" &&
+            document.activeElement !== limitInputRef.current
+          ) {
             const val = initial.limitKbps > 0 ? String(initial.limitKbps) : "";
             setLimitInput(val);
             limitOnFocusRef.current = val;
@@ -153,7 +158,11 @@ export function DashboardHeader() {
         const stop = await listen<SchedulerStatus>("scheduler-state-changed", (event) => {
           if (!isMounted || !event.payload) return;
           setSchedulerStatus(event.payload);
-          if (event.payload.windowKey !== "disabled" && event.payload.action !== "pause_queue") {
+          if (
+            event.payload.windowKey !== "disabled" &&
+            event.payload.action !== "pause_queue" &&
+            document.activeElement !== limitInputRef.current
+          ) {
             const val = event.payload.limitKbps > 0 ? String(event.payload.limitKbps) : "";
             setLimitInput(val);
             limitOnFocusRef.current = val;
@@ -538,6 +547,7 @@ export function DashboardHeader() {
         <div className="relative flex items-center bg-muted/50 rounded-md border border-border px-1.5 lg:px-2 py-0.5 focus-within:border-primary/50 focus-within:ring-1 focus-within:ring-primary/20 transition-all text-xs h-7">
           <Gauge className="w-3.5 h-3.5 text-muted-foreground mr-1 shrink-0" />
           <input
+            ref={limitInputRef}
             type="number"
             min="0"
             placeholder="KB/s"

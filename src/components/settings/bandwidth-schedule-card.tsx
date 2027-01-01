@@ -88,6 +88,26 @@ export function BandwidthScheduleCard() {
     }));
   };
 
+  const handleToggleEnabled = async (checked: boolean) => {
+    const nextStored: BandwidthScheduleConfig = { ...storedSchedule, enabled: checked };
+    const validationErr = validateBandwidthSchedule(nextStored);
+    if (validationErr) {
+      setError(validationErr);
+      return;
+    }
+    setSaving(true);
+    setError("");
+    try {
+      await setBandwidthSchedule(nextStored);
+      setEditedDraft((prev) => (prev ? { ...prev, enabled: checked } : null));
+      setSavedNotice(true);
+    } catch (err) {
+      setError(formatInvokeError(err, "Failed to update bandwidth scheduler."));
+    } finally {
+      setSaving(false);
+    }
+  };
+
   const handleSave = async () => {
     const validationErr = validateBandwidthSchedule(draft);
     if (validationErr) {
@@ -123,9 +143,9 @@ export function BandwidthScheduleCard() {
           <Switch
             id="scheduler-enabled"
             checked={draft.enabled}
+            disabled={saving}
             onCheckedChange={(checked) => {
-              setError("");
-              setDraft((prev) => ({ ...prev, enabled: checked }));
+              void handleToggleEnabled(checked);
             }}
             aria-label="Toggle bandwidth scheduler"
           />

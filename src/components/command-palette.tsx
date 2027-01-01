@@ -588,7 +588,7 @@ function CommandPaletteBody({ onClose }: CommandPaletteBodyProps) {
       data-pdm-command-palette=""
       showCloseButton={false}
       onKeyDown={handleKeyDown}
-      className="top-[10%] translate-y-0 flex flex-col gap-0 p-0 overflow-hidden max-h-[calc(100vh-4rem)] w-full max-w-[calc(100%-2rem)] sm:max-w-lg"
+      className="top-[10%] translate-y-0 flex flex-col gap-0 p-0 overflow-hidden max-h-[calc(90vh-2rem)] w-full max-w-[calc(100%-2rem)] sm:max-w-lg"
     >
       <DialogHeader className="sr-only">
         <DialogTitle>Command Palette</DialogTitle>
