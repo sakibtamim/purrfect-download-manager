@@ -388,8 +388,8 @@ export default function SettingsPage() {
 
                 <div className="flex items-center justify-between py-2">
                   <div className="space-y-0.5">
-                    <Label htmlFor="auto-start" className="text-xs font-medium text-foreground cursor-pointer">Launch on System Startup</Label>
-                    <p className="text-[11px] text-muted-foreground">Automatically launch Purrfect DL on system boot.</p>
+                    <Label htmlFor="auto-start" className="text-xs font-medium text-foreground cursor-pointer">Launch at Startup</Label>
+                    <p className="text-[11px] text-muted-foreground">Automatically launch Purrfect Download Manager on system boot.</p>
                   </div>
                   <Switch id="auto-start" checked={autoStart} onCheckedChange={setAutoStart} aria-label="Toggle launch on startup" />
                 </div>
@@ -432,12 +432,12 @@ export default function SettingsPage() {
                 {/* Default Directory */}
                 <div className="space-y-1">
                   <Label htmlFor="default-download-dir" className="text-xs font-medium text-foreground">
-                    Default Download Directory
+                    Download Folder
                   </Label>
                   <div className="flex gap-2">
                     <Input
                       id="default-download-dir"
-                      aria-label="Default Download Directory"
+                      aria-label="Download Folder"
                       value={defaultDownloadDir || "OS Default Downloads"}
                       readOnly
                       className="bg-background border-border text-foreground text-xs h-8 font-medium"
@@ -615,7 +615,7 @@ export default function SettingsPage() {
               </div>
 
               <p className="text-[11px] text-muted-foreground">
-                Automatically intercepts browser downloads and enables right-click &quot;Download with Purrfect DL&quot;.
+                Automatically intercepts browser downloads and enables right-click &quot;Download with Purrfect Download Manager&quot;.
               </p>
 
               <div

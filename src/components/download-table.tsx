@@ -380,8 +380,8 @@ export function DownloadTable({ downloads }: DownloadTableProps) {
                             variant="ghost"
                             size="icon-xs"
                             className="h-6 w-6 text-muted-foreground hover:text-primary hover:bg-primary/10"
-                            title="Open Folder"
-                            aria-label="Open download folder"
+                            title="Show in Folder"
+                            aria-label="Show download in folder"
                             onClick={() => void revealDownloadInFolder(filePath, download.dir)}
                           >
                             <FolderOpen className="h-3 w-3" />
@@ -407,8 +407,8 @@ export function DownloadTable({ downloads }: DownloadTableProps) {
                         variant="ghost"
                         size="icon-xs"
                         className="h-6 w-6 text-muted-foreground hover:text-red-500 hover:bg-red-500/10"
-                        title="Delete"
-                        aria-label="Delete download"
+                        title="Remove"
+                        aria-label="Remove download"
                         onClick={() => setDeleteTargetGid(download.gid)}
                       >
                         <Trash2 className="h-3 w-3" />

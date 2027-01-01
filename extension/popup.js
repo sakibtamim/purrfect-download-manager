@@ -171,17 +171,17 @@ document.addEventListener("DOMContentLoaded", async () => {
     try {
       const res = await sendRuntimeMessage({ type: "GET_CONNECTION_STATUS" });
       if (!res || !res.ok) {
-        setStatus("offline", "Offline", "Could not reach PDM extension worker");
+        setStatus("offline", "Offline", "Could not connect to Purrfect Download Manager");
         return;
       }
 
       if (res.connected && res.transport === "native") {
-        setStatus("online", "Ready", "Connected via Native Messaging");
+        setStatus("online", "Ready", "Connected to Purrfect Download Manager");
         return;
       }
 
       const tooltip = res.nativeHostAvailable
-        ? "Native host available; start the PDM desktop app"
+        ? "Purrfect Download Manager is installed — open the desktop app to connect."
         : "PDM desktop app is unreachable. Make sure Purrfect Download Manager is installed and running.";
       setStatus("offline", "Offline", tooltip);
     } finally {

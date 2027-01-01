@@ -192,7 +192,7 @@ export function ConfirmDownloadMediaOptions({
             </div>
             {selectedSubtitleLangs.length > 0 && (
               <span className="text-[10px] text-primary font-medium">
-                {subtitleMode === "embed" ? "Embed" : "Sidecar"}
+                {subtitleMode === "embed" ? "Embed" : "Separate file"}
               </span>
             )}
           </button>
@@ -211,14 +211,14 @@ export function ConfirmDownloadMediaOptions({
                       : "text-muted-foreground hover:text-foreground"
                   )}
                 >
-                  Sidecar .srt/.vtt
+                  Separate .srt/.vtt file
                 </button>
                 <button
                   type="button"
                   onClick={() => canEmbedSubtitles && onSubtitleModeChange?.("embed")}
                   disabled={!canEmbedSubtitles}
                   aria-pressed={canEmbedSubtitles && subtitleMode === "embed"}
-                  title={!canEmbedSubtitles ? "Embed is available for adaptive/muxed streams" : undefined}
+                  title={!canEmbedSubtitles ? "Embed is available for multi-track video downloads" : undefined}
                   className={cn(
                     "text-[10px] px-2 py-0.5 rounded font-medium transition-colors",
                     !canEmbedSubtitles

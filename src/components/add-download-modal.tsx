@@ -376,7 +376,7 @@ export function AddDownloadModal() {
                   ) : (
                     <Film className="w-3.5 h-3.5" />
                   )}
-                  {isExtracting ? "Extracting..." : "Extract Media"}
+                  {isExtracting ? "Fetching…" : "Fetch Media"}
                 </Button>
                 {looksLikePlaylist && (
                   <Button
@@ -391,7 +391,7 @@ export function AddDownloadModal() {
                     ) : (
                       <ListVideo className="w-3.5 h-3.5" />
                     )}
-                    {isExtractingPlaylist ? "Loading..." : "Extract Playlist"}
+                    {isExtractingPlaylist ? "Loading…" : "Fetch Playlist"}
                   </Button>
                 )}
               </div>
@@ -426,7 +426,7 @@ export function AddDownloadModal() {
                 disabled={isBusy || (mode === "multi" && parsedMulti.items.length === 0)}
               >
                 {mode === "multi"
-                  ? `Stage Batch (${parsedMulti.items.length})`
+                  ? `Review Batch (${parsedMulti.items.length})`
                   : isSubmitting
                     ? "Starting..."
                     : "Start Download"}

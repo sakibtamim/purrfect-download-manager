@@ -46,7 +46,7 @@ import { formatSpeed, cn } from "@/lib/utils";
 const POST_QUEUE_OPTIONS: { value: PostQueueAction; label: string; icon: typeof Bell }[] = [
   { value: "none", label: "Do Nothing", icon: Ban },
   { value: "notify", label: "Notify", icon: Bell },
-  { value: "quit", label: "Quit App", icon: LogOut },
+  { value: "quit", label: "Quit", icon: LogOut },
   { value: "sleep", label: "Sleep", icon: MoonStar },
   { value: "shutdown", label: "Shutdown", icon: Power },
 ];
@@ -203,7 +203,7 @@ export function DashboardHeader() {
       stageBatch({ urls: parsed.items });
       setQueueNotice({
         kind: "ok",
-        text: `Staged ${parsed.items.length} URL(s)${parsed.rejectedCount > 0 ? ` (${parsed.rejectedCount} skipped)` : ""}.`,
+        text: `Loaded ${parsed.items.length} URL(s) for review${parsed.rejectedCount > 0 ? ` (${parsed.rejectedCount} skipped)` : ""}.`,
       });
     } catch (err) {
       setQueueNotice({ kind: "error", text: err instanceof Error ? err.message : String(err) });

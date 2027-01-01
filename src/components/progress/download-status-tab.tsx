@@ -264,7 +264,7 @@ export function DownloadStatusTab({
         <div className="space-y-2 pt-2 border-t border-border/60">
           <div className="space-y-1 shrink-0">
             <p className="text-[11px] font-medium text-muted-foreground">
-              Start positions and download progress by connections
+              Connection progress
             </p>
             {segmentBuckets.length > 0 ? (
               <div
@@ -294,7 +294,7 @@ export function DownloadStatusTab({
               <table className="w-full table-fixed border-collapse text-left text-[11px]">
                 <thead className="bg-muted/95 text-muted-foreground sticky top-0 z-10">
                   <tr className="h-7 border-b border-border">
-                    <th className="px-2 w-8 font-medium leading-none">N.</th>
+                    <th className="px-2 w-8 font-medium leading-none">#</th>
                     <th className="px-2 font-medium leading-none">Server / URI</th>
                     <th className="px-2 w-24 font-medium leading-none">Speed</th>
                     <th className="px-2 w-24 font-medium leading-none">Status</th>

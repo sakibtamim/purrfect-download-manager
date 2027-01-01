@@ -22,7 +22,7 @@ const ACTION_META: Record<
   { title: string; verb: string; icon: typeof Power }
 > = {
   quit: {
-    title: "Quit Application",
+    title: "Quit",
     verb: "quit Purrfect Download Manager",
     icon: LogOut,
   },

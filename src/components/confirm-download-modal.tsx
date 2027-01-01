@@ -518,7 +518,7 @@ function ConfirmDownloadDialogContent({ stagedDownload, onClose }: ConfirmDownlo
                   }
                   className="h-6 px-2 text-[11px]"
                 >
-                  Reveal Existing
+                  Show in Folder
                 </Button>
               )}
             </div>

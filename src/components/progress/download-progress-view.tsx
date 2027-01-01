@@ -458,7 +458,7 @@ export function DownloadProgressView({ gid }: DownloadProgressViewProps) {
           <TitleBar title="Download Progress" showLogo={false} compact />
         </div>
         <div className="flex-1 flex items-center justify-center p-4 text-xs text-muted-foreground">
-          No download GID specified.
+          No download selected.
         </div>
       </div>
     );
@@ -511,8 +511,8 @@ export function DownloadProgressView({ gid }: DownloadProgressViewProps) {
         {(
           [
             { id: "status", label: "Download status" },
-            { id: "limiter", label: "Speed Limiter" },
-            { id: "completion", label: "Options on completion" },
+            { id: "limiter", label: "Speed limit" },
+            { id: "completion", label: "Completion options" },
           ] as const
         ).map((tab) => (
           <button

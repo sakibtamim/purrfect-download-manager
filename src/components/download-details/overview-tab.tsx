@@ -110,21 +110,21 @@ export function OverviewTab({
             </span>
           </div>
           <div>
-            <span className="text-muted-foreground block text-[10px] uppercase font-semibold">Elapsed / ETA</span>
+            <span className="text-muted-foreground block text-[10px] uppercase font-semibold">ETA</span>
             <span className="font-mono font-medium text-foreground">
               {download.status === "complete"
                 ? "Completed"
                 : isMuxing
-                ? "Finalizing..."
+                ? "Finalizing…"
                 : eta
                 ? `${eta} remaining`
                 : "--"}
             </span>
           </div>
           <div>
-            <span className="text-muted-foreground block text-[10px] uppercase font-semibold">Engine</span>
+            <span className="text-muted-foreground block text-[10px] uppercase font-semibold">Connection</span>
             <span className="font-mono font-medium text-emerald-500">
-              {parseInt(download.connections || "0", 10) > 1 ? "Aria2 Multi-Chunk" : "Aria2 Direct Stream"}
+              {parseInt(download.connections || "0", 10) > 1 ? "Multi-connection" : "Direct"}
             </span>
           </div>
         </div>
@@ -170,7 +170,7 @@ export function OverviewTab({
         <div className="p-3 rounded-xl bg-background border border-border space-y-2">
           <div className="flex items-center justify-between">
             <span className="text-[10px] font-bold uppercase tracking-wider text-muted-foreground">
-              Storage Location
+              Download Folder
             </span>
             <span
               className={`text-[10px] font-mono ${
@@ -260,32 +260,28 @@ export function OverviewTab({
             </span>
           </div>
 
-          {/* Hash row */}
+          {/* Hash row — only shown when a checksum is present */}
+          {checksumOpt && (
           <div className="flex items-center gap-2 text-[11px] pt-1 border-t border-border/60">
             <span className="text-muted-foreground w-20 shrink-0 whitespace-nowrap font-medium">{hashAlgo}:</span>
             <span className="font-mono text-foreground truncate flex-1 opacity-80 text-[10px]" title={hashDigest}>
               {hashDigest}
             </span>
-            {checksumOpt ? (
-              isChecksumError ? (
-                <span className="px-1.5 py-0.5 rounded text-[9px] bg-red-500/10 text-red-500 font-bold border border-red-500/20">
-                  MISMATCH
-                </span>
-              ) : download.status === "complete" ? (
-                <span className="px-1.5 py-0.5 rounded text-[9px] bg-emerald-500/10 text-emerald-500 font-bold border border-emerald-500/20">
-                  MATCH
-                </span>
-              ) : (
-                <span className="px-1.5 py-0.5 rounded text-[9px] bg-blue-500/10 text-blue-400 font-bold border border-blue-500/20">
-                  CHECKING
-                </span>
-              )
+            {isChecksumError ? (
+              <span className="px-1.5 py-0.5 rounded text-[9px] bg-red-500/10 text-red-500 font-bold border border-red-500/20">
+                MISMATCH
+              </span>
+            ) : download.status === "complete" ? (
+              <span className="px-1.5 py-0.5 rounded text-[9px] bg-emerald-500/10 text-emerald-500 font-bold border border-emerald-500/20">
+                MATCH
+              </span>
             ) : (
-              <span className="px-1.5 py-0.5 rounded text-[9px] bg-muted text-muted-foreground font-mono">
-                OPTIONAL
+              <span className="px-1.5 py-0.5 rounded text-[9px] bg-blue-500/10 text-blue-400 font-bold border border-blue-500/20">
+                CHECKING
               </span>
             )}
           </div>
+          )}
         </div>
       </div>
     </div>

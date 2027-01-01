@@ -420,7 +420,7 @@
         const pageRow = document.createElement("button");
         pageRow.type = "button";
         pageRow.className = "pdm-stream-item";
-        pageRow.title = `Extract full video with audio via yt-dlp (${pageHref})`;
+        pageRow.title = `Download full video with audio (${pageHref})`;
 
         const pageBadge = document.createElement("span");
         pageBadge.className = "pdm-stream-badge";
@@ -574,7 +574,7 @@
       mediaTipEl.className = "pdm-media-tip";
       const tipText = document.createElement("div");
       tipText.textContent =
-        "Sends this video/audio stream (or page URL for yt-dlp) to Purrfect Download Manager.";
+        "Sends this video or audio to Purrfect Download Manager.";
       const muteBtn = document.createElement("button");
       muteBtn.type = "button";
       muteBtn.className = "pdm-media-mute";

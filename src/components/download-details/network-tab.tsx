@@ -29,7 +29,7 @@ export function resolveConnectionEndpoint(
       }
     }
     return {
-      host: "Local Range Proxy",
+      host: "Accelerated",
       protocol: "HTTPS",
       port: "443",
       viaProxy: true,
@@ -149,7 +149,7 @@ export function NetworkTab({ download, speed, speedUnit, metadata }: NetworkTabP
                             variant="outline"
                             className="shrink-0 bg-blue-500/10 text-blue-500 border-blue-500/20 text-[10px] py-0 font-sans font-normal"
                           >
-                            Range Turbo
+                            Accelerated
                           </Badge>
                         )}
                       </div>

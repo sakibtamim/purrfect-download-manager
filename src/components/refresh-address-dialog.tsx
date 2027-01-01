@@ -35,7 +35,7 @@ export function validateRefreshUrl(rawUrl: string): string | null {
     return "Only valid HTTP/HTTPS URLs are supported.";
   }
   if (LOOPBACK_RANGE_PROXY_RE.test(trimmed)) {
-    return "Local range-proxy URLs cannot be used as a download address.";
+    return "This temporary accelerated link cannot be used as a download address.";
   }
   return null;
 }
@@ -128,7 +128,7 @@ function RefreshAddressDialogBody({
       const sanitized = parseHeaderTextarea(headersText);
       if (sanitized.length === 0) {
         setErrorMessage(
-          "No valid headers found. Use one 'Name: Value' header per line (blocked hop-by-hop headers like Host are ignored)."
+          "No valid headers found. Use one 'Name: Value' header per line (restricted headers like Host are ignored)."
         );
         return;
       }
@@ -249,8 +249,8 @@ function RefreshAddressDialogBody({
             <div className="flex items-start gap-2 rounded-md border border-amber-500/30 bg-amber-500/10 px-2.5 py-2 text-[11px] text-amber-700 dark:text-amber-300">
               <ShieldAlert className="h-3.5 w-3.5 shrink-0 mt-0.5" />
               <span>
-                Origin changed. Existing Cookie and Authorization headers will be stripped
-                unless you explicitly enter new headers in the optional section{" "}
+                Website changed. Existing cookies and login headers will be cleared
+                unless you enter new headers in the optional section{" "}
                 {showHeaders ? "above" : "here"}.
               </span>
             </div>

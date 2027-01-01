@@ -308,7 +308,7 @@ export function FolderRoutingCard() {
       </div>
 
       <p className="text-[11px] text-muted-foreground">
-        Precedence: manual choice &gt; domain rule &gt; extension rule &gt; category folder &gt; default directory.
+        Priority order: manual choice, then domain rule, extension rule, category folder, and default folder.
       </p>
 
       {/* Category Folders */}

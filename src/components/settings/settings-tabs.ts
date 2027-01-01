@@ -17,7 +17,7 @@ export const SETTINGS_TABS: readonly SettingsTabMeta[] = [
   {
     id: "downloads",
     label: "Downloads",
-    description: "Save directory, concurrency, speed unit, and folder routing.",
+    description: "Download folder, concurrency, speed unit, and folder routing.",
   },
   {
     id: "network",
@@ -27,7 +27,7 @@ export const SETTINGS_TABS: readonly SettingsTabMeta[] = [
   {
     id: "extension",
     label: "Extension",
-    description: "Browser companion setup and native messaging bridge.",
+    description: "Browser companion setup and connection status.",
   },
   {
     id: "advanced",

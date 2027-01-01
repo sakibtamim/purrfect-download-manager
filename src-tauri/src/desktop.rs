@@ -851,7 +851,7 @@ pub(crate) fn show_or_activate_main_window(app: &tauri::AppHandle) {
 }
 
 pub(crate) fn setup_tray(app: &mut tauri::App) -> tauri::Result<tauri::tray::TrayIcon<tauri::Wry>> {
-    let status_i = MenuItem::with_id(app, "status", "Purrfect DL — Ready", false, None::<&str>)?;
+    let status_i = MenuItem::with_id(app, "status", "Purrfect Download Manager — Ready", false, None::<&str>)?;
     app.manage(TrayStatusItem(status_i.clone()));
     let show_i = MenuItem::with_id(app, "show", "Open Dashboard", true, None::<&str>)?;
     let new_download_i =
@@ -871,14 +871,14 @@ pub(crate) fn setup_tray(app: &mut tauri::App) -> tauri::Result<tauri::tray::Tra
     let start_on_boot_i = CheckMenuItem::with_id(
         app,
         "start-on-boot",
-        "Start on Boot",
+        "Launch at Startup",
         true,
         is_autostart,
         None::<&str>,
     )?;
     app.manage(TrayStartOnBootItem(start_on_boot_i.clone()));
 
-    let quit_i = MenuItem::with_id(app, "quit", "Exit", true, None::<&str>)?;
+    let quit_i = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
     let separator = PredefinedMenuItem::separator(app)?;
 
     let menu = Menu::with_items(

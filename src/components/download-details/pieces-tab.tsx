@@ -37,15 +37,15 @@ export function PiecesTab({ download }: PiecesTabProps) {
     <div className="space-y-3">
       <div className="p-3 rounded-xl bg-background border border-border space-y-2">
         <div className="flex items-center justify-between text-xs">
-          <span className="font-semibold text-foreground">Chunk Piece Bitfield</span>
+          <span className="font-semibold text-foreground">Download Progress Map</span>
           <span className="text-[11px] font-mono text-muted-foreground">
             {numPieces > 0
               ? `${completedPieces} / ${numPieces} Blocks Downloaded (${formatBytes(pieceLength)}/piece)`
-              : "Continuous Stream"}
+              : "Single-stream"}
           </span>
         </div>
         <p className="text-[11px] text-muted-foreground">
-          Visual representation of downloaded file chunks across multi-thread segments:
+          Visual representation of downloaded file chunks across parallel segments:
         </p>
         {numPieces > 0 ? (
           <div className="flex flex-wrap gap-[3px] p-2.5 rounded-lg bg-card border border-border max-h-[160px] overflow-y-auto">
@@ -62,7 +62,7 @@ export function PiecesTab({ download }: PiecesTabProps) {
         ) : (
           <div className="p-4 border border-dashed border-border rounded-lg bg-card/30 text-center">
             <p className="text-xs text-muted-foreground">
-              Direct streaming active. File downloaded as a continuous sequential byte-stream.
+              Single-stream download (progress map unavailable).
             </p>
           </div>
         )}

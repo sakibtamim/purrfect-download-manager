@@ -362,8 +362,8 @@ export function AppInitializer() {
 
     const tooltip =
       active.length > 0
-        ? `Purrfect DL: ${active.length} active (${formatSpeed(globalSpeed, speedUnit)})`
-        : "Purrfect DL — Ready";
+        ? `Purrfect Download Manager: ${active.length} active (${formatSpeed(globalSpeed, speedUnit)})`
+        : "Purrfect Download Manager — Ready";
     invoke("update_tray_tooltip", { tooltip }).catch(console.warn);
   }, [active, globalSpeed, speedUnit, showTaskbarProgress]);
 

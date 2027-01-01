@@ -22,10 +22,10 @@ import {
 
 function formatCredentialBackendLabel(backend: string | null): string {
   if (backend === "file-0600") {
-    return "Stored (0600 file — OS keychain unavailable)";
+    return "Saved locally (restricted to your user account)";
   }
   const trimmed = backend?.trim();
-  return trimmed ? `Stored (${trimmed})` : "Stored";
+  return trimmed ? `Saved (${trimmed})` : "Saved";
 }
 
 function makeId(prefix: string): string {
@@ -240,8 +240,8 @@ export function ProxyRoutingCard() {
       </div>
 
       <p className="text-[11px] text-muted-foreground">
-        Route downloads, yt-dlp extractions, and metadata fetches through HTTP/HTTPS proxies with ordered domain rules.
-        SOCKS5 is disabled in this build (requires Gate G3 feature approval).
+        Route downloads and metadata requests through HTTP/HTTPS proxies with ordered domain rules.
+        Only HTTP and HTTPS proxies are supported.
       </p>
 
       <div className="flex items-center justify-between gap-3 py-1.5 border-t border-border/50">
@@ -409,9 +409,9 @@ export function ProxyRoutingCard() {
                     className="h-7 text-xs w-40"
                   />
                   <Input
-                    aria-label="Proxy password (write-only)"
+                    aria-label="Proxy password (optional)"
                     type="password"
-                    placeholder={proxy.hasPassword ? "•••••••• (replace)" : "Password (write-only)"}
+                    placeholder={proxy.hasPassword ? "•••••••• (replace)" : "Password (optional)"}
                     value={passwordDrafts[proxy.id] || ""}
                     onChange={(e) =>
                       setPasswordDrafts((prev) => ({ ...prev, [proxy.id]: e.target.value }))

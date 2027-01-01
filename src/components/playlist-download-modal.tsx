@@ -534,7 +534,7 @@ function PlaylistDownloadDialogContent({
           className="h-8 text-xs font-medium gap-1.5"
         >
           {isSubmitting && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-          {isSubmitting ? "Queueing..." : `Queue Selected (${selectedCount})`}
+          {isSubmitting ? "Starting…" : `Download Selected (${selectedCount})`}
         </Button>
       </DialogFooter>
     </DialogContent>

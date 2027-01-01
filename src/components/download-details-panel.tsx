@@ -57,16 +57,16 @@ export function resolveActiveTransferDisplay(
   }
   if (completedLength > 0) {
     return {
-      primary: 'Buffering / Flushing disk...',
+      primary: 'Writing to disk…',
       secondary:
         connections > 0
-          ? `• ${connections} active socket${connections > 1 ? 's' : ''} • Waiting on I/O`
-          : '• Waiting on disk/network I/O',
+          ? `• ${connections} connection${connections > 1 ? 's' : ''} • Waiting for server…`
+          : '• Waiting for server…',
     };
   }
   return {
-    primary: 'Connecting...',
-    secondary: connections > 0 ? '• Negotiating stream...' : '',
+    primary: 'Connecting…',
+    secondary: connections > 0 ? '• Connecting…' : '',
   };
 }
 
@@ -493,7 +493,7 @@ function DownloadDetailsPanelContent({ selectedDownloadId }: { selectedDownloadI
                 className="px-2.5 py-1 rounded-md text-xs font-medium bg-blue-600 hover:bg-blue-500 text-white flex items-center gap-1 shadow-xs transition-colors cursor-pointer"
               >
                 <Play className="w-3.5 h-3.5 fill-current" />
-                Play File
+                Open File
               </button>
             )
           )}
@@ -581,9 +581,6 @@ function DownloadDetailsPanelContent({ selectedDownloadId }: { selectedDownloadI
             {download.status === 'complete' && !download.fileMissing && ' • Completed'}
             {download.fileMissing && ' • Missing'}
           </span>
-        </div>
-        <div className="font-mono text-[10px] opacity-80">
-          GID: {download.gid}
         </div>
       </div>
 

@@ -61,13 +61,13 @@ describe('resolveConnectionEndpoint', () => {
     });
   });
 
-  it('falls back to Local Range Proxy when no upstream URL parses cleanly', () => {
+  it('falls back to Accelerated when no upstream URL parses cleanly', () => {
     const endpoint = resolveConnectionEndpoint('http://127.0.0.1:38901/stream/abc', {
       downloadUrl: 'http://127.0.0.1:38901/stream/other',
     });
 
     expect(endpoint).toEqual({
-      host: 'Local Range Proxy',
+      host: 'Accelerated',
       protocol: 'HTTPS',
       port: '443',
       viaProxy: true,
@@ -118,31 +118,31 @@ describe('resolveActiveTransferDisplay', () => {
     });
   });
 
-  it('shows Buffering / Flushing disk... when speed === 0 and completedLength > 0', () => {
+  it('shows Writing to disk… when speed === 0 and completedLength > 0', () => {
     expect(resolveActiveTransferDisplay(0, 1024 * 1024, 16, 'MBps')).toEqual({
-      primary: 'Buffering / Flushing disk...',
-      secondary: '• 16 active sockets • Waiting on I/O',
+      primary: 'Writing to disk…',
+      secondary: '• 16 connections • Waiting for server…',
     });
 
     expect(resolveActiveTransferDisplay(0, 512, 1, 'MBps')).toEqual({
-      primary: 'Buffering / Flushing disk...',
-      secondary: '• 1 active socket • Waiting on I/O',
+      primary: 'Writing to disk…',
+      secondary: '• 1 connection • Waiting for server…',
     });
 
     expect(resolveActiveTransferDisplay(0, 512, 0, 'MBps')).toEqual({
-      primary: 'Buffering / Flushing disk...',
-      secondary: '• Waiting on disk/network I/O',
+      primary: 'Writing to disk…',
+      secondary: '• Waiting for server…',
     });
   });
 
-  it('shows Connecting... only when speed === 0 and completedLength === 0', () => {
+  it('shows Connecting… only when speed === 0 and completedLength === 0', () => {
     expect(resolveActiveTransferDisplay(0, 0, 4, 'MBps')).toEqual({
-      primary: 'Connecting...',
-      secondary: '• Negotiating stream...',
+      primary: 'Connecting…',
+      secondary: '• Connecting…',
     });
 
     expect(resolveActiveTransferDisplay(0, 0, 0, 'MBps')).toEqual({
-      primary: 'Connecting...',
+      primary: 'Connecting…',
       secondary: '',
     });
   });
@@ -264,13 +264,13 @@ describe('DownloadDetailsPanel URL sanitization, keying & ARIA', () => {
     expect(html1).toContain('aria-label="Delete Download"');
     expect(html1).toContain('aria-label="Close details panel"');
     expect(html1).toContain('href="https://example.com/archive.zip"');
-    expect(html1).toContain('GID: gid-alpha');
+    expect(html1).not.toContain('GID: gid-alpha');
 
     mockStoreState.selectedDownloadId = 'gid-beta';
 
     const element2 = React.createElement(DownloadDetailsPanel);
     const html2 = renderToStaticMarkup(element2);
-    expect(html2).toContain('GID: gid-beta');
+    expect(html2).not.toContain('GID: gid-beta');
     expect(html2).not.toContain('href="javascript:');
     expect(html2).not.toContain('<a ');
   });

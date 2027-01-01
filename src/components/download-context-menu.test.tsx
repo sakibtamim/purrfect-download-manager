@@ -188,7 +188,7 @@ describe("DownloadContextMenu - Component Rendering", () => {
     );
     expect(html).toContain("Pause");
     expect(html).not.toContain("Resume");
-    expect(html).toContain("Open Destination Folder");
+    expect(html).toContain("Show in Folder");
     expect(html).not.toContain("Redownload");
     expect(html).not.toContain("Copy Download Link");
     expect(html).toContain("Copy File Path");

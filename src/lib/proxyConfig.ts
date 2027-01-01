@@ -88,10 +88,10 @@ export function validateProxyEntry(entry: ProxyEntry, allowLocalProxy: boolean):
     return 'Proxy name is required.';
   }
   if (entry.protocol !== 'http' && entry.protocol !== 'https') {
-    return 'Only HTTP and HTTPS proxies are supported in this build (SOCKS5 requires Gate G3 approval).';
+    return 'Only HTTP and HTTPS proxies are supported.';
   }
   if (!isValidProxyHost(entry.host)) {
-    return `Proxy "${entry.name}": invalid host (use bare hostname or IP without scheme, path, or userinfo).`;
+    return `Proxy "${entry.name}": invalid host (enter a hostname or IP address without http:// or a path).`;
   }
   if (!allowLocalProxy && isLocalOrPrivateProxyHost(entry.host)) {
     return `Proxy "${entry.name}": local/LAN host "${entry.host}" is blocked unless "Allow local/LAN proxy" is enabled.`;
@@ -100,7 +100,7 @@ export function validateProxyEntry(entry: ProxyEntry, allowLocalProxy: boolean):
     return `Proxy "${entry.name}": port must be between 1 and 65535.`;
   }
   if (entry.username && (entry.username.includes(':') || /[\x00-\x1f\x7f]/.test(entry.username))) {
-    return `Proxy "${entry.name}": username must not contain ':' or control characters.`;
+    return `Proxy "${entry.name}": username must not contain ':' or invalid characters.`;
   }
   return null;
 }
@@ -137,7 +137,7 @@ export function validateProxyConfig(config: ProxyConfig): string | null {
         return `Default proxy "${defaultId}" does not exist.`;
       }
     } else if (config.enabled) {
-      return 'Default proxy is required when defaultMode is "proxy" and proxy routing is enabled.';
+      return 'Select a default proxy when Default Route is set to Specific Proxy.';
     }
   }
 

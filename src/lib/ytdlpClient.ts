@@ -247,7 +247,7 @@ export function groupAudioTracksByLanguage(formats: RawFormat[], durationSec?: n
 
 function assertTauriRuntime(): void {
   if (typeof window !== 'undefined' && !isTauri()) {
-    throw new Error('yt-dlp sidecar commands require the Tauri desktop runtime.');
+    throw new Error('Requires the desktop app.');
   }
 }
 
