@@ -606,6 +606,7 @@ fn save_credentials_file(
 struct ForwarderInstance {
     port: u16,
     revision: u64,
+    auth_token: String,
     shutdown: Arc<AtomicBool>,
     handle: Option<thread::JoinHandle<()>>,
 }
@@ -698,11 +699,41 @@ fn has_disallowed_browser_origin_headers(lines: &[&str]) -> bool {
     })
 }
 
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn has_valid_proxy_auth(header_lines: &[&str], expected_value: &str) -> bool {
+    let mut found = false;
+    for line in header_lines {
+        if let Some((name, val)) = line.split_once(':') {
+            if name.trim().eq_ignore_ascii_case("proxy-authorization") {
+                if found {
+                    return false;
+                }
+                if !constant_time_eq(val.trim().as_bytes(), expected_value.as_bytes()) {
+                    return false;
+                }
+                found = true;
+            }
+        }
+    }
+    found
+}
+
 fn handle_forwarder_connection(
     mut client: TcpStream,
     upstream_host: String,
     upstream_port: u16,
     auth_header: Option<String>,
+    expected_client_auth: String,
     allow_local_proxy: bool,
     active_conns: Arc<AtomicUsize>,
 ) {
@@ -755,6 +786,12 @@ fn handle_forwarder_connection(
         let _ = client.write_all(b"HTTP/1.1 403 Forbidden\r\n\r\n");
         return;
     }
+    if !has_valid_proxy_auth(header_lines, &expected_client_auth) {
+        let _ = client.write_all(
+            b"HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"PDM\"\r\n\r\n",
+        );
+        return;
+    }
 
     let request_line = lines[0];
     let mut req_parts = request_line.split_whitespace();
@@ -775,7 +812,15 @@ fn handle_forwarder_connection(
     } else {
         target.to_string()
     };
-    if crate::net_security::validate_public_url_syntax(&target_url_to_validate).is_err() {
+    let parsed_target =
+        match crate::net_security::validate_public_url_syntax(&target_url_to_validate) {
+            Ok(u) => u,
+            Err(_) => {
+                let _ = client.write_all(b"HTTP/1.1 403 Forbidden\r\n\r\n");
+                return;
+            }
+        };
+    if !allow_local_proxy && crate::net_security::validate_public_url_dns(&parsed_target).is_err() {
         let _ = client.write_all(b"HTTP/1.1 403 Forbidden\r\n\r\n");
         return;
     }
@@ -923,6 +968,13 @@ fn spawn_forwarder(proxy: &ResolvedProxy, revision: u64) -> Result<ForwarderInst
         .map_err(|e| format!("Failed to read forwarder port: {}", e))?
         .port();
 
+    let auth_token = crate::bridge::generate_ephemeral_token()
+        .map_err(|e| format!("Failed to generate proxy forwarder token: {}", e))?;
+    let expected_client_auth = format!(
+        "Basic {}",
+        base64_encode(format!("pdm:{}", auth_token).as_bytes())
+    );
+
     let shutdown = Arc::new(AtomicBool::new(false));
     let shutdown_for_thread = Arc::clone(&shutdown);
     let upstream_host = proxy.host.clone();
@@ -972,6 +1024,7 @@ fn spawn_forwarder(proxy: &ResolvedProxy, revision: u64) -> Result<ForwarderInst
             active_conns.fetch_add(1, Ordering::AcqRel);
             let host = upstream_host.clone();
             let auth = auth_header.clone();
+            let client_auth = expected_client_auth.clone();
             let conns = Arc::clone(&active_conns);
             let spawn_res = thread::Builder::new()
                 .name("pdm-proxy-fwd-conn".to_string())
@@ -981,6 +1034,7 @@ fn spawn_forwarder(proxy: &ResolvedProxy, revision: u64) -> Result<ForwarderInst
                         host,
                         upstream_port,
                         auth,
+                        client_auth,
                         allow_local,
                         conns,
                     );
@@ -994,6 +1048,7 @@ fn spawn_forwarder(proxy: &ResolvedProxy, revision: u64) -> Result<ForwarderInst
     Ok(ForwarderInstance {
         port,
         revision,
+        auth_token,
         shutdown,
         handle: Some(handle),
     })
@@ -1287,7 +1342,10 @@ impl ProxyRouterState {
         ))
     }
 
-    pub fn ensure_aria2_forwarder(&self, proxy: &ResolvedProxy) -> Result<String, String> {
+    pub fn ensure_aria2_forwarder(
+        &self,
+        proxy: &ResolvedProxy,
+    ) -> Result<(String, Option<String>), String> {
         if proxy.protocol == ProxyProtocol::Https {
             return Err(
                 "HTTPS-upstream proxies are not supported by aria2c (it does not speak TLS to proxies); use an HTTP proxy for aria2c downloads."
@@ -1296,7 +1354,7 @@ impl ProxyRouterState {
         }
         if !proxy.has_credentials() {
             resolve_checked_upstream_addrs(&proxy.host, proxy.port, proxy.allow_local_proxy)?;
-            return Ok(proxy.sanitized_url());
+            return Ok((proxy.sanitized_url(), None));
         }
 
         let current_rev = self.revision();
@@ -1307,7 +1365,10 @@ impl ProxyRouterState {
                 .map_err(|_| "Proxy forwarder map lock poisoned".to_string())?;
             if let Some(existing) = guard.get(&proxy.id) {
                 if existing.revision == current_rev {
-                    return Ok(format!("http://127.0.0.1:{}", existing.port));
+                    return Ok((
+                        format!("http://127.0.0.1:{}", existing.port),
+                        Some(existing.auth_token.clone()),
+                    ));
                 }
             }
             guard.remove(&proxy.id)
@@ -1324,8 +1385,9 @@ impl ProxyRouterState {
         proxy_id: &str,
         instance: ForwarderInstance,
         expected_rev: u64,
-    ) -> Result<String, String> {
+    ) -> Result<(String, Option<String>), String> {
         let new_url = format!("http://127.0.0.1:{}", instance.port);
+        let new_token = instance.auth_token.clone();
         let mut to_shutdown: Option<ForwarderInstance> = None;
         let result = {
             let mut guard = match self.forwarders.lock() {
@@ -1342,15 +1404,16 @@ impl ProxyRouterState {
             } else if let Some(existing) = guard.get(proxy_id) {
                 if existing.revision == expected_rev {
                     let existing_url = format!("http://127.0.0.1:{}", existing.port);
+                    let existing_token = existing.auth_token.clone();
                     to_shutdown = Some(instance);
-                    Ok(existing_url)
+                    Ok((existing_url, Some(existing_token)))
                 } else {
                     to_shutdown = guard.insert(proxy_id.to_string(), instance);
-                    Ok(new_url)
+                    Ok((new_url, Some(new_token)))
                 }
             } else {
                 guard.insert(proxy_id.to_string(), instance);
-                Ok(new_url)
+                Ok((new_url, Some(new_token)))
             }
         };
         // Shut down stale/duplicate forwarders outside the map lock.
@@ -1454,9 +1517,13 @@ pub async fn resolve_aria2_proxy_options(
         let Some(proxy) = state_arc.resolve_for_url(&target_url)? else {
             return Ok(None);
         };
-        let proxy_url = state_arc.ensure_aria2_forwarder(&proxy)?;
+        let (proxy_url, forwarder_token) = state_arc.ensure_aria2_forwarder(&proxy)?;
         let mut opts = HashMap::new();
         opts.insert("all-proxy".to_string(), proxy_url);
+        if let Some(token) = forwarder_token {
+            opts.insert("all-proxy-user".to_string(), "pdm".to_string());
+            opts.insert("all-proxy-passwd".to_string(), token);
+        }
         Ok(Some(opts))
     })
     .await
@@ -1646,17 +1713,26 @@ mod tests {
             allow_local_proxy: true,
         };
 
-        let fwd_url = state
+        let (fwd_url, fwd_token) = state
             .ensure_aria2_forwarder(&proxy)
             .expect("start forwarder");
+        let fwd_token = fwd_token.expect("ephemeral forwarder auth token");
         assert!(!fwd_url.contains("alice"));
         assert!(!fwd_url.contains("pw123"));
+        assert!(!fwd_url.contains(&fwd_token));
         assert!(fwd_url.starts_with("http://127.0.0.1:"));
 
         let fwd_port: u16 = fwd_url.rsplit(':').next().unwrap().parse().unwrap();
+        let client_auth = base64_encode(format!("pdm:{}", fwd_token).as_bytes());
         let mut client = TcpStream::connect(("127.0.0.1", fwd_port)).expect("connect forwarder");
         client
-            .write_all(b"GET http://example.com/test HTTP/1.1\r\nHost: example.com\r\n\r\n")
+            .write_all(
+                format!(
+                    "GET http://example.com/test HTTP/1.1\r\nHost: example.com\r\nProxy-Authorization: Basic {}\r\n\r\n",
+                    client_auth
+                )
+                .as_bytes(),
+            )
             .expect("send request");
         let mut resp = String::new();
         client.read_to_string(&mut resp).expect("read response");
@@ -1668,7 +1744,9 @@ mod tests {
             "Proxy-Authorization: Basic {}",
             base64_encode(b"alice:pw123")
         );
-        assert_eq!(*captured_auth.lock().unwrap(), expected);
+        let received = captured_auth.lock().unwrap().clone();
+        assert_eq!(received, expected);
+        assert!(!received.contains(&client_auth));
 
         state.shutdown_all_forwarders();
     }
@@ -1796,24 +1874,120 @@ mod tests {
             password: Some("p".to_string()),
             allow_local_proxy: true,
         };
-        let fwd_url = state.ensure_aria2_forwarder(&proxy).expect("start");
+        let (fwd_url, fwd_token) = state.ensure_aria2_forwarder(&proxy).expect("start");
+        let fwd_token = fwd_token.expect("ephemeral token");
         let fwd_port: u16 = fwd_url.rsplit(':').next().unwrap().parse().unwrap();
+        let valid_auth = base64_encode(format!("pdm:{}", fwd_token).as_bytes());
+        let wrong_auth = base64_encode(b"pdm:wrong-token");
 
-        let mut c1 = TcpStream::connect(("127.0.0.1", fwd_port)).unwrap();
-        c1.write_all(b"GET http://example.com/ HTTP/1.1\r\nOrigin: http://evil.com\r\n\r\n")
+        // Missing auth -> 407
+        let mut c0 = TcpStream::connect(("127.0.0.1", fwd_port)).unwrap();
+        c0.write_all(b"GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\n\r\n")
             .unwrap();
+        let mut r0 = String::new();
+        c0.read_to_string(&mut r0).unwrap();
+        assert!(r0.contains("407 Proxy Authentication Required"));
+
+        // Wrong auth -> 407
+        let mut c0_bad = TcpStream::connect(("127.0.0.1", fwd_port)).unwrap();
+        c0_bad
+            .write_all(
+                format!(
+                    "GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\nProxy-Authorization: Basic {}\r\n\r\n",
+                    wrong_auth
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+        let mut r0_bad = String::new();
+        c0_bad.read_to_string(&mut r0_bad).unwrap();
+        assert!(r0_bad.contains("407 Proxy Authentication Required"));
+
+        // Origin header -> 403
+        let mut c1 = TcpStream::connect(("127.0.0.1", fwd_port)).unwrap();
+        c1.write_all(
+            format!(
+                "GET http://example.com/ HTTP/1.1\r\nOrigin: http://evil.com\r\nProxy-Authorization: Basic {}\r\n\r\n",
+                valid_auth
+            )
+            .as_bytes(),
+        )
+        .unwrap();
         let mut r1 = String::new();
         c1.read_to_string(&mut r1).unwrap();
         assert!(r1.contains("403 Forbidden"));
 
+        // Bare \r/\n smuggling -> 400
         let mut c2 = TcpStream::connect(("127.0.0.1", fwd_port)).unwrap();
-        c2.write_all(b"GET http://example.com/ HTTP/1.1\r\nX-Smuggle: a\nb\r\n\r\n")
-            .unwrap();
+        c2.write_all(
+            format!(
+                "GET http://example.com/ HTTP/1.1\r\nX-Smuggle: a\nb\r\nProxy-Authorization: Basic {}\r\n\r\n",
+                valid_auth
+            )
+            .as_bytes(),
+        )
+        .unwrap();
         let mut r2 = String::new();
         c2.read_to_string(&mut r2).unwrap();
         assert!(r2.contains("400 Bad Request"));
 
         state.shutdown_all_forwarders();
+    }
+
+    #[test]
+    fn test_forwarder_constant_time_auth_and_non_public_target_rejection() {
+        assert!(constant_time_eq(b"secret", b"secret"));
+        assert!(!constant_time_eq(b"secret", b"secrex"));
+        assert!(!constant_time_eq(b"short", b"longer"));
+
+        let expected = format!("Basic {}", base64_encode(b"pdm:tok123"));
+        assert!(has_valid_proxy_auth(
+            &[&format!("Proxy-Authorization: {}", expected)],
+            &expected
+        ));
+        assert!(!has_valid_proxy_auth(&[], &expected));
+        assert!(!has_valid_proxy_auth(
+            &[&format!(
+                "Proxy-Authorization: Basic {}",
+                base64_encode(b"pdm:bad")
+            )],
+            &expected
+        ));
+        // Duplicate Proxy-Authorization headers must be rejected
+        assert!(!has_valid_proxy_auth(
+            &[
+                &format!("Proxy-Authorization: {}", expected),
+                &format!("Proxy-Authorization: {}", expected),
+            ],
+            &expected
+        ));
+
+        // Direct test of forwarder rejecting non-public target when allow_local_proxy=false
+        let proxy = ResolvedProxy {
+            id: "ssrf-check".to_string(),
+            protocol: ProxyProtocol::Http,
+            host: "1.1.1.1".to_string(),
+            port: 8080,
+            username: Some("u".to_string()),
+            password: Some("p".to_string()),
+            allow_local_proxy: false,
+        };
+        let instance = spawn_forwarder(&proxy, 1).expect("spawn forwarder");
+        let auth = base64_encode(format!("pdm:{}", instance.auth_token).as_bytes());
+        let mut client = TcpStream::connect(("127.0.0.1", instance.port)).unwrap();
+        client
+            .write_all(
+                format!(
+                    "GET http://127.0.0.1:6800/jsonrpc HTTP/1.1\r\nHost: 127.0.0.1:6800\r\nProxy-Authorization: Basic {}\r\n\r\n",
+                    auth
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+        let mut resp = String::new();
+        client.read_to_string(&mut resp).unwrap();
+        assert!(resp.contains("403 Forbidden"));
+        drop(instance);
     }
 
     #[test]

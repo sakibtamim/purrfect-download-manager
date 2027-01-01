@@ -140,21 +140,72 @@ impl reqwest::dns::Resolve for PublicIpOnlyResolver {
     }
 }
 
+pub(crate) fn is_redirect_scheme_downgrade(
+    previous: &[reqwest::Url],
+    target: &reqwest::Url,
+) -> bool {
+    target.scheme() == "http" && previous.iter().any(|u| u.scheme() == "https")
+}
+
+fn same_origin(a: &reqwest::Url, b: &reqwest::Url) -> bool {
+    a.scheme() == b.scheme()
+        && a.host_str()
+            .zip(b.host_str())
+            .is_some_and(|(ha, hb)| ha.eq_ignore_ascii_case(hb))
+        && a.port_or_known_default() == b.port_or_known_default()
+}
+
+pub(crate) fn should_strip_auth_header_on_redirect(
+    header_name_lower: &str,
+    origin_url: &reqwest::Url,
+    target_url: &reqwest::Url,
+) -> bool {
+    if same_origin(origin_url, target_url) {
+        return false;
+    }
+    matches!(
+        header_name_lower,
+        "authorization" | "proxy-authorization" | "cookie" | "x-api-key" | "x-auth-token"
+    )
+}
+
+pub(crate) fn should_validate_url_dns(proxy: Option<&crate::proxy::ResolvedProxy>) -> bool {
+    proxy.map(|p| !p.allow_local_proxy).unwrap_or(true)
+}
+
+fn is_redirect_status(status: reqwest::StatusCode) -> bool {
+    matches!(
+        status,
+        reqwest::StatusCode::MOVED_PERMANENTLY
+            | reqwest::StatusCode::FOUND
+            | reqwest::StatusCode::SEE_OTHER
+            | reqwest::StatusCode::TEMPORARY_REDIRECT
+            | reqwest::StatusCode::PERMANENT_REDIRECT
+    )
+}
+
 pub(crate) fn build_reqwest_client_with_proxy(
     timeout: Duration,
     max_redirects: usize,
     proxy: Option<&crate::proxy::ResolvedProxy>,
 ) -> Result<reqwest::Client, String> {
-    let redirect_policy = reqwest::redirect::Policy::custom(move |attempt| {
-        if attempt.previous().len() >= max_redirects {
-            return attempt.stop();
-        }
-        if validate_public_url_syntax(attempt.url().as_str()).is_ok() {
-            attempt.follow()
-        } else {
-            attempt.error("Blocked redirect to disallowed or non-public URL")
-        }
-    });
+    let redirect_policy = if max_redirects == 0 {
+        reqwest::redirect::Policy::none()
+    } else {
+        reqwest::redirect::Policy::custom(move |attempt| {
+            if attempt.previous().len() >= max_redirects {
+                return attempt.stop();
+            }
+            if is_redirect_scheme_downgrade(attempt.previous(), attempt.url()) {
+                return attempt.error("Blocked redirect scheme downgrade from https to http");
+            }
+            if validate_public_url_syntax(attempt.url().as_str()).is_ok() {
+                attempt.follow()
+            } else {
+                attempt.error("Blocked redirect to disallowed or non-public URL")
+            }
+        })
+    };
 
     let mut builder = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(10))
@@ -411,33 +462,93 @@ pub async fn fetch_public_url(
     }
 
     let resolved_proxy = proxy_state.resolve_for_url(parsed_url.as_str())?;
-    if resolved_proxy.is_none() {
+    if should_validate_url_dns(resolved_proxy.as_ref()) {
         let url_for_dns = parsed_url.clone();
         tauri::async_runtime::spawn_blocking(move || validate_public_url_dns(&url_for_dns))
             .await
             .map_err(|e| format!("DNS validation task failed: {}", e))??;
     }
 
+    // Use manual redirect handling so we can enforce https->http downgrade blocking,
+    // per-hop DNS validation, and stripping of custom auth headers on cross-origin hops.
     let client = build_reqwest_client_with_proxy(
         std::time::Duration::from_secs(15),
-        10,
+        0,
         resolved_proxy.as_ref(),
     )?;
 
-    let mut req = client.request(req_method, parsed_url);
-    for (hn, hv) in sanitized_headers {
-        req = req.header(hn, hv);
-    }
-    if let Some(b) = body {
-        req = req.body(b);
-    }
+    const MAX_MANUAL_REDIRECTS: usize = 10;
+    let mut current_url = parsed_url;
+    let mut current_method = req_method;
+    let mut current_headers = sanitized_headers;
+    let mut current_body = body;
+    let mut previous_urls: Vec<reqwest::Url> = Vec::new();
 
-    let mut resp = req.send().await.map_err(|e| {
-        format!(
-            "Public URL request failed: {}",
-            crate::proxy::redact_proxy_userinfo(&e.to_string())
-        )
-    })?;
+    let mut resp = loop {
+        let mut req = client.request(current_method.clone(), current_url.clone());
+        for (hn, hv) in &current_headers {
+            req = req.header(hn.clone(), hv.clone());
+        }
+        if let Some(ref b) = current_body {
+            req = req.body(b.clone());
+        }
+
+        let response = req.send().await.map_err(|e| {
+            format!(
+                "Public URL request failed: {}",
+                crate::proxy::redact_proxy_userinfo(&e.to_string())
+            )
+        })?;
+
+        if !is_redirect_status(response.status()) {
+            break response;
+        }
+        if previous_urls.len() >= MAX_MANUAL_REDIRECTS {
+            break response;
+        }
+        let Some(location_raw) = response
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .and_then(|v| v.to_str().ok())
+        else {
+            break response;
+        };
+        let next_url = current_url
+            .join(location_raw)
+            .map_err(|e| format!("Invalid redirect Location URL: {}", e))?;
+        let next_url = validate_public_url_syntax(next_url.as_str())?;
+
+        previous_urls.push(current_url.clone());
+        if is_redirect_scheme_downgrade(&previous_urls, &next_url) {
+            return Err("Blocked redirect scheme downgrade from https to http".to_string());
+        }
+        if should_validate_url_dns(resolved_proxy.as_ref()) {
+            let url_for_dns = next_url.clone();
+            tauri::async_runtime::spawn_blocking(move || validate_public_url_dns(&url_for_dns))
+                .await
+                .map_err(|e| format!("DNS validation task failed: {}", e))??;
+        }
+
+        current_headers.retain(|(hn, _)| {
+            !should_strip_auth_header_on_redirect(
+                &hn.as_str().to_ascii_lowercase(),
+                &current_url,
+                &next_url,
+            )
+        });
+        if matches!(
+            response.status(),
+            reqwest::StatusCode::SEE_OTHER
+                | reqwest::StatusCode::MOVED_PERMANENTLY
+                | reqwest::StatusCode::FOUND
+        ) && current_method != reqwest::Method::GET
+            && current_method != reqwest::Method::HEAD
+        {
+            current_method = reqwest::Method::GET;
+            current_body = None;
+        }
+        current_url = next_url;
+    };
 
     let status = resp.status();
     let final_url = resp.url().to_string();
@@ -564,5 +675,74 @@ mod tests {
         assert!(validate_public_url_syntax("http://[64:ff9b::127.0.0.1]/").is_err());
         assert!(validate_public_url_syntax("http://[2002:7f00:0001::]/").is_err());
         assert!(validate_public_url_syntax("http://[2001:0000::1]/").is_err());
+    }
+
+    #[test]
+    fn test_redirect_downgrade_and_auth_header_stripping_and_proxied_dns() {
+        let https_url = reqwest::Url::parse("https://api.example.com/start").unwrap();
+        let http_url = reqwest::Url::parse("http://api.example.com/next").unwrap();
+        let other_https = reqwest::Url::parse("https://cdn.other.org/asset").unwrap();
+        let same_https = reqwest::Url::parse("https://api.example.com/other").unwrap();
+
+        assert!(is_redirect_scheme_downgrade(
+            std::slice::from_ref(&https_url),
+            &http_url
+        ));
+        assert!(!is_redirect_scheme_downgrade(
+            std::slice::from_ref(&https_url),
+            &other_https
+        ));
+        assert!(!is_redirect_scheme_downgrade(
+            std::slice::from_ref(&http_url),
+            &https_url
+        ));
+
+        for hdr in [
+            "authorization",
+            "proxy-authorization",
+            "cookie",
+            "x-api-key",
+            "x-auth-token",
+        ] {
+            assert!(
+                should_strip_auth_header_on_redirect(hdr, &https_url, &other_https),
+                "expected '{}' to be stripped on cross-origin redirect",
+                hdr
+            );
+            assert!(
+                !should_strip_auth_header_on_redirect(hdr, &https_url, &same_https),
+                "expected '{}' to be preserved on same-origin redirect",
+                hdr
+            );
+        }
+        assert!(!should_strip_auth_header_on_redirect(
+            "accept",
+            &https_url,
+            &other_https
+        ));
+
+        // Proxied DNS validation must still run for remote proxies unless allow_local_proxy is true.
+        assert!(should_validate_url_dns(None));
+        let remote_proxy = crate::proxy::ResolvedProxy {
+            id: "remote".to_string(),
+            protocol: crate::proxy::ProxyProtocol::Http,
+            host: "1.1.1.1".to_string(),
+            port: 8080,
+            username: None,
+            password: None,
+            allow_local_proxy: false,
+        };
+        assert!(should_validate_url_dns(Some(&remote_proxy)));
+
+        let local_proxy = crate::proxy::ResolvedProxy {
+            id: "local".to_string(),
+            protocol: crate::proxy::ProxyProtocol::Http,
+            host: "127.0.0.1".to_string(),
+            port: 7890,
+            username: None,
+            password: None,
+            allow_local_proxy: true,
+        };
+        assert!(!should_validate_url_dns(Some(&local_proxy)));
     }
 }
