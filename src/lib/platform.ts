@@ -171,10 +171,19 @@ export async function fetchPublicUrl(request: PublicUrlRequest): Promise<PublicU
   };
 }
 
+export function canOpenProgressWindow(gid: string): boolean {
+  const trimmed = gid.trim();
+  if (!trimmed || trimmed.startsWith('ytdlp:')) return false;
+  return /^[0-9a-fA-F]{1,64}$/.test(trimmed);
+}
+
 export async function openProgressWindow(gid: string): Promise<void> {
   if (!isTauri()) return;
   const trimmed = gid.trim();
   if (!trimmed) return;
+  if (!canOpenProgressWindow(trimmed)) {
+    throw new Error('Standalone progress window is only available for direct downloads.');
+  }
   await invoke<void>('open_progress_window', { gid: trimmed });
 }
 

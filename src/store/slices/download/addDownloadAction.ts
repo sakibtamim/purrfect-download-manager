@@ -216,15 +216,8 @@ export function createAddDownloadAction(ctx: DownloadSliceContext) {
         ...(addOptions?.embedChapters ? { embedChapters: true } : {}),
         ...(addOptions?.embedThumbnail ? { embedThumbnail: true } : {}),
       });
-      if (
-        !addOptions?.skipProgressWindow &&
-        get().autoOpenProgressWindow !== false &&
-        isTauri()
-      ) {
-        openProgressWindow(ytdlpGid).catch((err) => {
-          console.warn('Failed to open progress window:', err);
-        });
-      }
+      // Standalone progress windows poll aria2 RPC and only support hex aria2 GIDs,
+      // so skip auto-opening them for ytdlp:* downloads.
       await get().fetchDownloads();
       return;
     }

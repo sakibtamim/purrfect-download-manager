@@ -36,6 +36,15 @@ import { DownloadStatusTab } from "./download-status-tab";
 import { DownloadCompleteView } from "./download-complete-view";
 import { TitleBar } from "@/components/title-bar";
 
+export const MAX_CONSECUTIVE_POLL_ERRORS = 5;
+
+export function getNextPollDelayOnError(consecutiveErrors: number): number | null {
+  if (consecutiveErrors >= MAX_CONSECUTIVE_POLL_ERRORS) {
+    return null;
+  }
+  return Math.min(1000 * 2 ** Math.max(0, consecutiveErrors - 1), 15000);
+}
+
 const PROGRESS_STATUS_KEYS = [
   "gid",
   "status",
@@ -122,6 +131,7 @@ export function DownloadProgressView({ gid }: DownloadProgressViewProps) {
     if (!gid) return;
     let active = true;
     let optionLoaded = false;
+    let consecutiveErrors = 0;
     let timer: ReturnType<typeof setTimeout> | undefined;
 
     const poll = async () => {
@@ -130,6 +140,7 @@ export function DownloadProgressView({ gid }: DownloadProgressViewProps) {
       try {
         const statusData = await aria2Client.tellStatus(gid, PROGRESS_STATUS_KEYS);
         if (!active) return;
+        consecutiveErrors = 0;
         setDownload(statusData);
         setError(null);
 
@@ -183,12 +194,13 @@ export function DownloadProgressView({ gid }: DownloadProgressViewProps) {
         }
       } catch (err) {
         if (!active) return;
+        consecutiveErrors += 1;
         setError(formatInvokeError(err, "Unable to load download status."));
         if (!optionLoaded) {
           optionLoaded = true;
           setLimiterLoaded(true);
         }
-        nextDelayMs = null;
+        nextDelayMs = getNextPollDelayOnError(consecutiveErrors);
       }
 
       if (active && nextDelayMs !== null) {

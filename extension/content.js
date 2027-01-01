@@ -5,7 +5,9 @@
 
   const {
     MAX_CHECKSUM_FETCHES_PER_PAGE,
+    MAX_CHECKSUM_DOM_SCANS,
     getChecksumFetchCount,
+    getChecksumDomScanCount,
     isHttpUrl,
     findChecksumForLink,
     sendHash,
@@ -484,8 +486,15 @@
   }
 
   let scanTimeout = null;
+  const shouldStopChecksumObserver = () =>
+    getChecksumFetchCount() >= MAX_CHECKSUM_FETCHES_PER_PAGE ||
+    getChecksumDomScanCount() >= MAX_CHECKSUM_DOM_SCANS;
   const observer = new MutationObserver(() => {
-    if (getChecksumFetchCount() >= MAX_CHECKSUM_FETCHES_PER_PAGE) {
+    if (shouldStopChecksumObserver()) {
+      if (scanTimeout) {
+        clearTimeout(scanTimeout);
+        scanTimeout = null;
+      }
       observer.disconnect();
       return;
     }
@@ -500,7 +509,7 @@
     scanPageForRawHashes();
   }, 3000);
 
-  if (document.body && getChecksumFetchCount() < MAX_CHECKSUM_FETCHES_PER_PAGE) {
+  if (document.body && !shouldStopChecksumObserver()) {
     observer.observe(document.body, { childList: true, subtree: true });
   }
 })(globalThis);

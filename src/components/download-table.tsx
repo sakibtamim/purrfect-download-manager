@@ -13,7 +13,7 @@ import { Play, Pause, X, FolderOpen, RefreshCw, Trash2, AlertCircle, ArrowUp, Ar
 import { parseAria2LimitToKbps } from "@/components/progress/progressHelpers";
 import { formatSpeed, cn } from "@/lib/utils";
 import { formatInvokeError } from "@/lib/diagnostics";
-import { openProgressWindow } from "@/lib/platform";
+import { canOpenProgressWindow, openProgressWindow } from "@/lib/platform";
 import {
   copyTextToClipboard,
   dedupeDownloadsByGid,
@@ -54,6 +54,23 @@ export function DownloadTable({ downloads }: DownloadTableProps) {
     gid: string;
     position: { x: number; y: number };
   } | null>(null);
+
+  const handleOpenProgressWindow = useCallback(
+    (gid: string) => {
+      if (!canOpenProgressWindow(gid)) {
+        setSelectedDownload(gid);
+        setActionError(
+          "Standalone progress window is only available for direct downloads; showing details here."
+        );
+        return;
+      }
+      setActionError(null);
+      void openProgressWindow(gid).catch((err) => {
+        setActionError(formatInvokeError(err, "Failed to open progress window."));
+      });
+    },
+    [setSelectedDownload]
+  );
 
   const uniqueDownloads = useMemo(() => dedupeDownloadsByGid(downloads), [downloads]);
 
@@ -179,7 +196,7 @@ export function DownloadTable({ downloads }: DownloadTableProps) {
                   }
                 }}
                 onClick={() => setSelectedDownload(isSelected ? null : download.gid)}
-                onDoubleClick={() => void openProgressWindow(download.gid)}
+                onDoubleClick={() => handleOpenProgressWindow(download.gid)}
                 className={cn(
                   "h-10 transition-colors cursor-pointer group focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-primary",
                   isSelected
@@ -451,7 +468,7 @@ export function DownloadTable({ downloads }: DownloadTableProps) {
         onRedownload={(gid) => void handleRedownload(gid)}
         onRefreshAddress={(gid) => setRefreshTargetGid(gid)}
         onViewDetails={(gid) => setSelectedDownload(gid)}
-        onOpenProgressWindow={(gid) => void openProgressWindow(gid)}
+        onOpenProgressWindow={handleOpenProgressWindow}
         onCopyPath={(path) => void copyTextToClipboard(path)}
         onMovePosition={(gid, pos, how) => {
           void moveDownloadPosition(gid, pos, how).catch((err) =>

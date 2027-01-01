@@ -14,7 +14,7 @@ import { Play, Pause, X, FolderOpen, RefreshCw, Trash2, AlertCircle, ArrowUp, Ar
 import { parseAria2LimitToKbps } from "@/components/progress/progressHelpers";
 import { cn, formatSpeed } from "@/lib/utils";
 import { formatInvokeError } from "@/lib/diagnostics";
-import { openProgressWindow } from "@/lib/platform";
+import { canOpenProgressWindow, openProgressWindow } from "@/lib/platform";
 import {
   copyTextToClipboard,
   formatAddedAt,
@@ -55,6 +55,23 @@ export function DownloadCard({ download }: { download: Aria2Download }) {
   const handleCloseContextMenu = useCallback(() => {
     setContextMenuPos(null);
   }, []);
+
+  const handleOpenProgressWindow = useCallback(
+    (gid: string) => {
+      if (!canOpenProgressWindow(gid)) {
+        setSelectedDownload(gid);
+        setActionError(
+          "Standalone progress window is only available for direct downloads; showing details here."
+        );
+        return;
+      }
+      setActionError(null);
+      void openProgressWindow(gid).catch((err) => {
+        setActionError(formatInvokeError(err, "Failed to open progress window."));
+      });
+    },
+    [setSelectedDownload]
+  );
 
   const handleRedownload = useCallback(async () => {
     if (isRedownloadingRef.current) return;
@@ -138,7 +155,7 @@ export function DownloadCard({ download }: { download: Aria2Download }) {
       aria-label={`Download ${fileName}`}
       data-selected={isSelected || undefined}
       onClick={() => setSelectedDownload(isSelected ? null : download.gid)}
-      onDoubleClick={() => void openProgressWindow(download.gid)}
+      onDoubleClick={() => handleOpenProgressWindow(download.gid)}
       onContextMenu={(e) => {
         e.preventDefault();
         e.stopPropagation();
@@ -362,7 +379,7 @@ export function DownloadCard({ download }: { download: Aria2Download }) {
         onRedownload={() => void handleRedownload()}
         onRefreshAddress={() => setIsRefreshAddressOpen(true)}
         onViewDetails={(gid) => setSelectedDownload(gid)}
-        onOpenProgressWindow={(gid) => void openProgressWindow(gid)}
+        onOpenProgressWindow={handleOpenProgressWindow}
         onCopyPath={(path) => void copyTextToClipboard(path)}
         onMovePosition={(gid, pos, how) => {
           void moveDownloadPosition(gid, pos, how).catch((err) =>

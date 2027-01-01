@@ -42,20 +42,23 @@ function sendRuntimeMessage(message) {
   });
 }
 
-function sendTabMessage(tabId, message) {
+function sendTabMessage(tabId, message, options) {
   return new Promise((resolve) => {
     if (!chrome.tabs || typeof chrome.tabs.sendMessage !== "function") {
       resolve({ ok: false });
       return;
     }
     try {
-      const maybePromise = chrome.tabs.sendMessage(tabId, message, (response) => {
+      const callback = (response) => {
         if (chrome.runtime.lastError) {
           resolve({ ok: false, error: chrome.runtime.lastError.message });
           return;
         }
         resolve(response || { ok: false });
-      });
+      };
+      const maybePromise = options
+        ? chrome.tabs.sendMessage(tabId, message, options, callback)
+        : chrome.tabs.sendMessage(tabId, message, callback);
       if (maybePromise && typeof maybePromise.then === "function") {
         maybePromise.then(
           (res) => resolve(res || { ok: false }),
@@ -205,7 +208,7 @@ document.addEventListener("DOMContentLoaded", async () => {
     updateMutedUi();
 
     const [res, streamRes] = await Promise.all([
-      sendTabMessage(activeTab.id, { type: "COUNT_PAGE_LINKS" }),
+      sendTabMessage(activeTab.id, { type: "COUNT_PAGE_LINKS" }, { frameId: 0 }),
       sendRuntimeMessage({ type: "GET_TAB_MEDIA_STREAMS", tabId: activeTab.id }),
     ]);
     const tabCount = res && res.ok && typeof res.count === "number" ? res.count : 0;
@@ -296,7 +299,7 @@ document.addEventListener("DOMContentLoaded", async () => {
     setActionFeedback("Scanning page...", "muted");
 
     const [scanRes, streamRes] = await Promise.all([
-      sendTabMessage(activeTab.id, { type: "SCAN_PAGE_LINKS" }),
+      sendTabMessage(activeTab.id, { type: "SCAN_PAGE_LINKS" }, { frameId: 0 }),
       sendRuntimeMessage({ type: "GET_TAB_MEDIA_STREAMS", tabId: activeTab.id }),
     ]);
     const sniffed =
