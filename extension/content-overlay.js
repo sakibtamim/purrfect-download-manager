@@ -134,6 +134,7 @@
     let chipUrls = [];
     let dismissedSelectionKey = "";
     let chipHideTimer = null;
+    let chipTamperObserver = null;
 
     let mediaHost = null;
     let mediaWrap = null;
@@ -144,10 +145,48 @@
     let mediaStreamMenu = null;
     let mediaTipEl = null;
     let mediaStatusTimer = null;
+    let mediaTamperObserver = null;
     let mediaHovering = false;
     let dropdownOpen = false;
 
     const getSelectionKey = (urls) => urls.map((u) => u.url).join("|");
+    const TAMPERED_STYLE_REGEX = /\b(?:opacity|transform|clip-path|filter|visibility|display|z-index)\s*:/i;
+
+    function detachTamperObserver(kind) {
+      if (kind === "chip" && chipTamperObserver) {
+        chipTamperObserver.disconnect();
+        chipTamperObserver = null;
+      } else if (kind === "media" && mediaTamperObserver) {
+        mediaTamperObserver.disconnect();
+        mediaTamperObserver = null;
+      }
+    }
+
+    function attachTamperObserver(host, kind, onTamper) {
+      if (!host || typeof MutationObserver !== "function") return;
+      detachTamperObserver(kind);
+      const baselineStyle = host.getAttribute("style") || "";
+      const observer = new MutationObserver((mutations) => {
+        for (const mutation of mutations) {
+          if (mutation.type !== "attributes") continue;
+          const currentStyle = host.getAttribute("style") || "";
+          const styleChanged = mutation.attributeName === "style" && currentStyle !== baselineStyle;
+          const classChanged = mutation.attributeName === "class" && Boolean(host.getAttribute("class"));
+          if (styleChanged || classChanged || (styleChanged && TAMPERED_STYLE_REGEX.test(currentStyle))) {
+            detachTamperObserver(kind);
+            onTamper();
+            return;
+          }
+        }
+      });
+      try {
+        observer.observe(host, { attributes: true, attributeFilter: ["style", "class"] });
+        if (kind === "chip") chipTamperObserver = observer;
+        else mediaTamperObserver = observer;
+      } catch {
+        // ignore observer failures
+      }
+    }
 
     function updateChipLabel() {
       if (!chipDownloadLabel) return;
@@ -185,7 +224,8 @@
       chipDownloadBtn.appendChild(chipGlyphEl);
       chipDownloadBtn.appendChild(chipDownloadLabel);
 
-      chipDownloadBtn.addEventListener("click", async () => {
+      chipDownloadBtn.addEventListener("click", async (e) => {
+        if (!e || !e.isTrusted) return;
         if (chipUrls.length === 0) return;
         clearTimeout(chipHideTimer);
         chipDownloadBtn.disabled = true;
@@ -224,7 +264,8 @@
       helpBtn.textContent = "?";
       helpBtn.title = "Selection chip help";
       helpBtn.setAttribute("aria-label", "Selection chip help");
-      helpBtn.addEventListener("click", () => {
+      helpBtn.addEventListener("click", (e) => {
+        if (!e || !e.isTrusted) return;
         if (chipTipEl) chipTipEl.classList.toggle("visible");
       });
 
@@ -235,6 +276,7 @@
       closeBtn.title = "Dismiss (Shift+click to hide on this site)";
       closeBtn.setAttribute("aria-label", "Dismiss PDM selection chip");
       closeBtn.addEventListener("click", async (e) => {
+        if (!e || !e.isTrusted) return;
         if (e.shiftKey) {
           await deps.muteCurrentSite();
           return;
@@ -256,7 +298,10 @@
       muteBtn.type = "button";
       muteBtn.className = "pdm-mute-link";
       muteBtn.textContent = "Hide on this site";
-      muteBtn.addEventListener("click", deps.muteCurrentSite);
+      muteBtn.addEventListener("click", (e) => {
+        if (!e || !e.isTrusted) return;
+        deps.muteCurrentSite();
+      });
       chipTipEl.appendChild(tipText);
       chipTipEl.appendChild(muteBtn);
 
@@ -269,6 +314,7 @@
 
     function hideSelectionChip() {
       clearTimeout(chipHideTimer);
+      detachTamperObserver("chip");
       if (chipContainer) chipContainer.classList.remove("visible");
       if (chipTipEl) chipTipEl.classList.remove("visible");
       if (chipDownloadBtn) {
@@ -308,6 +354,7 @@
       chipContainer.style.top = `${Math.round(top)}px`;
       chipContainer.style.left = `${Math.round(left)}px`;
       chipContainer.classList.add("visible");
+      attachTamperObserver(chipHost, "chip", hideSelectionChip);
     }
 
     function resetMediaButtonIdle() {
@@ -439,6 +486,7 @@
         pageRow.appendChild(pageName);
         pageRow.appendChild(pageKind);
         pageRow.addEventListener("click", (e) => {
+          if (!e || !e.isTrusted) return;
           e.preventDefault();
           e.stopPropagation();
           sendGrabPayload({
@@ -475,6 +523,7 @@
         row.appendChild(name);
         row.appendChild(size);
         row.addEventListener("click", (e) => {
+          if (!e || !e.isTrusted) return;
           e.preventDefault();
           e.stopPropagation();
           sendGrabPayload(buildStreamGrabPayload(stream));
@@ -518,6 +567,7 @@
       mediaPillBtn.appendChild(mediaCountPill);
 
       mediaPillBtn.addEventListener("click", (e) => {
+        if (!e || !e.isTrusted) return;
         e.preventDefault();
         e.stopPropagation();
         if (isYtDlpHostPage()) {
@@ -549,6 +599,7 @@
       helpBtn.textContent = "?";
       helpBtn.title = "Help";
       helpBtn.addEventListener("click", (e) => {
+        if (!e || !e.isTrusted) return;
         e.preventDefault();
         e.stopPropagation();
         closeDropdown();
@@ -561,6 +612,7 @@
       closeBtn.textContent = "×";
       closeBtn.title = "Hide (Shift+click to mute this site)";
       closeBtn.addEventListener("click", (e) => {
+        if (!e || !e.isTrusted) return;
         e.preventDefault();
         e.stopPropagation();
         if (e.shiftKey) deps.muteCurrentSite();
@@ -580,6 +632,7 @@
       muteBtn.className = "pdm-media-mute";
       muteBtn.textContent = "Hide on this site";
       muteBtn.addEventListener("click", (e) => {
+        if (!e || !e.isTrusted) return;
         e.preventDefault();
         e.stopPropagation();
         deps.muteCurrentSite();
@@ -631,12 +684,14 @@
         return false;
       }
       mediaWrap.classList.add("visible");
+      attachTamperObserver(mediaHost, "media", hideMediaPill);
       return true;
     }
 
     function hideMediaPill() {
       mediaHovering = false;
       clearTimeout(mediaStatusTimer);
+      detachTamperObserver("media");
       closeDropdown();
       if (mediaWrap) mediaWrap.classList.remove("visible");
       if (mediaTipEl) mediaTipEl.classList.remove("visible");

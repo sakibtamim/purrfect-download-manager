@@ -3,16 +3,27 @@
   if (global.__pdmContentInitDone) return;
   global.__pdmContentInitDone = true;
 
+  const content = global.__pdmContent || {};
+  const MAX_CHECKSUM_FETCHES_PER_PAGE = content.MAX_CHECKSUM_FETCHES_PER_PAGE || 0;
+  const MAX_CHECKSUM_DOM_SCANS = content.MAX_CHECKSUM_DOM_SCANS || 0;
+  const getChecksumFetchCount = content.getChecksumFetchCount || (() => 0);
+  const getChecksumDomScanCount = content.getChecksumDomScanCount || (() => 0);
+  const isHttpUrl =
+    content.isHttpUrl ||
+    ((rawUrl) => {
+      if (!rawUrl || typeof rawUrl !== "string") return false;
+      try {
+        const parsed = new URL(rawUrl.trim(), typeof window !== "undefined" ? window.location.href : undefined);
+        return parsed.protocol === "http:" || parsed.protocol === "https:";
+      } catch {
+        return false;
+      }
+    });
+  const findChecksumForLink = content.findChecksumForLink || (() => null);
+  const sendHash = content.sendHash || (() => {});
+  const scanForChecksumFiles = content.scanForChecksumFiles || (() => {});
+  const scanPageForRawHashes = content.scanPageForRawHashes || (() => {});
   const {
-    MAX_CHECKSUM_FETCHES_PER_PAGE,
-    MAX_CHECKSUM_DOM_SCANS,
-    getChecksumFetchCount,
-    getChecksumDomScanCount,
-    isHttpUrl,
-    findChecksumForLink,
-    sendHash,
-    scanForChecksumFiles,
-    scanPageForRawHashes,
     sanitizeMutedHosts,
     getCurrentHost,
     sendMessageAsync,
@@ -27,7 +38,7 @@
     mergeStreamsWithPageItems,
     scanPageLinks,
     createOverlayManager,
-  } = global.__pdmContent;
+  } = content;
 
   const SELECTION_DEBOUNCE_MS = 120;
   const MEDIA_HIDE_DELAY_MS = 260;
@@ -306,8 +317,22 @@
     selectionTimer = setTimeout(evaluateSelection, SELECTION_DEBOUNCE_MS);
   }
 
-  document.addEventListener("mouseup", scheduleSelectionCheck, true);
-  document.addEventListener("keyup", scheduleSelectionCheck, true);
+  document.addEventListener(
+    "mouseup",
+    (event) => {
+      if (!event || !event.isTrusted) return;
+      scheduleSelectionCheck();
+    },
+    true
+  );
+  document.addEventListener(
+    "keyup",
+    (event) => {
+      if (!event || !event.isTrusted) return;
+      scheduleSelectionCheck();
+    },
+    true
+  );
   document.addEventListener("selectionchange", scheduleSelectionCheck);
 
   function evaluatePointerAt(x, y) {
@@ -436,6 +461,7 @@
   document.addEventListener(
     "click",
     (event) => {
+      if (!event || !event.isTrusted) return;
       const { chipHost, mediaHost } = overlay.getHosts();
       if (overlay.isDropdownOpen() && event.target !== mediaHost) {
         overlay.closeDropdown();
@@ -485,31 +511,41 @@
     });
   }
 
-  let scanTimeout = null;
-  const shouldStopChecksumObserver = () =>
-    getChecksumFetchCount() >= MAX_CHECKSUM_FETCHES_PER_PAGE ||
-    getChecksumDomScanCount() >= MAX_CHECKSUM_DOM_SCANS;
-  const observer = new MutationObserver(() => {
-    if (shouldStopChecksumObserver()) {
-      if (scanTimeout) {
-        clearTimeout(scanTimeout);
-        scanTimeout = null;
-      }
-      observer.disconnect();
-      return;
+  const isTopFrame = (() => {
+    try {
+      return typeof window !== "undefined" && window.top === window;
+    } catch {
+      return false;
     }
-    if (scanTimeout) clearTimeout(scanTimeout);
-    scanTimeout = setTimeout(() => scanForChecksumFiles(observer), 1000);
-  });
+  })();
 
-  scanForChecksumFiles(observer);
-  scanPageForRawHashes();
-  setTimeout(() => {
+  if (isTopFrame && MAX_CHECKSUM_FETCHES_PER_PAGE > 0) {
+    let scanTimeout = null;
+    const shouldStopChecksumObserver = () =>
+      getChecksumFetchCount() >= MAX_CHECKSUM_FETCHES_PER_PAGE ||
+      getChecksumDomScanCount() >= MAX_CHECKSUM_DOM_SCANS;
+    const observer = new MutationObserver(() => {
+      if (shouldStopChecksumObserver()) {
+        if (scanTimeout) {
+          clearTimeout(scanTimeout);
+          scanTimeout = null;
+        }
+        observer.disconnect();
+        return;
+      }
+      if (scanTimeout) clearTimeout(scanTimeout);
+      scanTimeout = setTimeout(() => scanForChecksumFiles(observer), 1000);
+    });
+
     scanForChecksumFiles(observer);
     scanPageForRawHashes();
-  }, 3000);
+    setTimeout(() => {
+      scanForChecksumFiles(observer);
+      scanPageForRawHashes();
+    }, 3000);
 
-  if (document.body && !shouldStopChecksumObserver()) {
-    observer.observe(document.body, { childList: true, subtree: true });
+    if (document.body && !shouldStopChecksumObserver()) {
+      observer.observe(document.body, { childList: true, subtree: true });
+    }
   }
 })(globalThis);

@@ -8,11 +8,11 @@
   const SESSION_PERSIST_DEBOUNCE_MS = 150;
 
   const CONTENT_SCRIPT_FILES = [
-    "content-checksums.js",
     "content-grabber.js",
     "content-overlay.js",
     "content.js",
   ];
+  const TOP_FRAME_SCRIPT_FILES = ["content-checksums.js"];
 
   const NOISE_CONTENT_TYPES = ["image/", "text/html", "text/plain", "application/json"];
   const NOISE_EXT_REGEX = /\.(?:vtt|srt|ass|webp|gif)$/i;
@@ -70,6 +70,8 @@
             contentType: entry.contentType,
             size: entry.size,
             isManifest: entry.isManifest,
+            frameId: typeof entry.frameId === "number" ? entry.frameId : 0,
+            origin: typeof entry.origin === "string" ? entry.origin : "",
             updatedAt: entry.updatedAt,
           },
         ]);
@@ -156,6 +158,8 @@
                 size:
                   typeof entry.size === "number" && Number.isFinite(entry.size) ? entry.size : 0,
                 isManifest: Boolean(entry.isManifest),
+                frameId: typeof entry.frameId === "number" && Number.isInteger(entry.frameId) ? entry.frameId : 0,
+                origin: typeof entry.origin === "string" ? entry.origin : "",
                 updatedAt:
                   typeof entry.updatedAt === "number" && Number.isFinite(entry.updatedAt)
                     ? entry.updatedAt
@@ -243,10 +247,21 @@
   }
 
   function sanitizeCleanName(raw) {
+    if (typeof global.__pdmBg?.sanitizeFilename === "function") {
+      return global.__pdmBg.sanitizeFilename(raw);
+    }
     if (!raw || typeof raw !== "string") return "";
-    const cleaned = (raw.split(/[/\\]/).pop() || "").replace(/[\u0000-\u001f\u007f"<>:|?*]+/g, "").trim();
-    if (cleaned === "." || cleaned === "..") return "";
-    return cleaned.slice(0, 255);
+    let cleaned = (raw.split(/[/\\]/).pop() || "")
+      .replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff\p{Cf}]+/gu, "")
+      .replace(/["<>:|?*]+/g, "")
+      .trim()
+      .replace(/[.\s]+$/, "");
+    if (!cleaned || cleaned === "." || cleaned === "..") return "";
+    if (cleaned.length > 200) cleaned = cleaned.slice(0, 200).replace(/[.\s]+$/, "");
+    if (/^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\..*)?$/i.test(cleaned)) {
+      cleaned = `_${cleaned}`.slice(0, 200);
+    }
+    return cleaned;
   }
 
   function parseContentDispositionFilename(headerValue) {
@@ -478,10 +493,38 @@
     });
   }
 
-  function getTabStreams(tabId) {
+  function getOriginSafe(rawUrl) {
+    if (!rawUrl || typeof rawUrl !== "string") return "";
+    try {
+      const parsed = new URL(rawUrl.trim());
+      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return "";
+      return parsed.origin;
+    } catch {
+      return "";
+    }
+  }
+
+  function getTabStreams(tabId, filter) {
     const bucket = tabBuckets.get(tabId);
     if (!bucket) return [];
-    return sortStreams(bucket.streams.values()).map((entry) => ({
+    const hasFilter = filter && typeof filter === "object";
+    const filterFrameId = hasFilter && typeof filter.frameId === "number" ? filter.frameId : null;
+    const filterOrigin = hasFilter && typeof filter.frameOrigin === "string" ? filter.frameOrigin : "";
+    const filtered = [];
+    for (const entry of bucket.streams.values()) {
+      if (filterFrameId !== null) {
+        const entryFrameId = typeof entry.frameId === "number" ? entry.frameId : 0;
+        if (filterFrameId === 0) {
+          if (entryFrameId !== 0) continue;
+        } else {
+          const sameFrame = entryFrameId === filterFrameId;
+          const sameOrigin = Boolean(filterOrigin && entry.origin && entry.origin === filterOrigin);
+          if (!sameFrame && !sameOrigin) continue;
+        }
+      }
+      filtered.push(entry);
+    }
+    return sortStreams(filtered).map((entry) => ({
       url: entry.url,
       basePath: entry.basePath,
       filename: entry.filename,
@@ -516,14 +559,25 @@
       pushTimers.delete(tabId);
       const tabsApi = typeof chrome !== "undefined" ? chrome.tabs : null;
       if (!tabsApi || typeof tabsApi.sendMessage !== "function") return;
-      try {
-        const res = tabsApi.sendMessage(tabId, {
-          type: "MEDIA_STREAMS_UPDATED",
-          streams: getTabStreams(tabId),
-        });
-        if (res && typeof res.catch === "function") res.catch(() => {});
-      } catch {
-        // Tab closed or has no content script
+      const bucket = tabBuckets.get(tabId);
+      if (!bucket) return;
+      const frameIds = new Set([0]);
+      for (const entry of bucket.streams.values()) {
+        if (typeof entry.frameId === "number" && entry.frameId > 0) {
+          frameIds.add(entry.frameId);
+        }
+      }
+      for (const frameId of frameIds) {
+        try {
+          const payload = {
+            type: "MEDIA_STREAMS_UPDATED",
+            streams: getTabStreams(tabId, { frameId }),
+          };
+          const res = tabsApi.sendMessage(tabId, payload, { frameId });
+          if (res && typeof res.catch === "function") res.catch(() => {});
+        } catch {
+          // Tab closed or frame has no content script
+        }
       }
     }, PUSH_DEBOUNCE_MS);
     pushTimers.set(tabId, timer);
@@ -602,6 +656,12 @@
       dispositionName ||
       (existing?.filename && !isGenericMediaFilename(existing.filename) ? existing.filename : filename);
 
+    const entryFrameId = typeof details.frameId === "number" && details.frameId >= 0 ? details.frameId : 0;
+    const entryOrigin =
+      getOriginSafe(details.documentUrl) ||
+      getOriginSafe(details.initiator) ||
+      getOriginSafe(bucket.url) ||
+      "";
     const entry = {
       url: mergeKey === normalized.url ? normalized.url : (size >= (existing?.size || 0) ? normalized.url : existing.url),
       basePath: normalized.basePath,
@@ -612,6 +672,8 @@
       contentType: rawContentType.split(";")[0].trim().toLowerCase(),
       size: bestSize,
       isManifest: mediaInfo.isManifest,
+      frameId: entryFrameId,
+      origin: entryOrigin,
       updatedAt: now,
     };
 
@@ -641,6 +703,10 @@
       for (const tab of tabs) {
         if (!tab || typeof tab.id !== "number") continue;
         try {
+          await scriptingApi.executeScript({
+            target: { tabId: tab.id, allFrames: false },
+            files: TOP_FRAME_SCRIPT_FILES,
+          });
           await scriptingApi.executeScript({
             target: { tabId: tab.id, allFrames: true },
             files: CONTENT_SCRIPT_FILES,
@@ -729,6 +795,7 @@
 
   global.__pdmBg = Object.assign(global.__pdmBg || {}, {
     CONTENT_SCRIPT_FILES,
+    TOP_FRAME_SCRIPT_FILES,
     SESSION_BUCKETS_KEY,
     parseContentRangeTotal,
     parseContentDispositionFilename,
