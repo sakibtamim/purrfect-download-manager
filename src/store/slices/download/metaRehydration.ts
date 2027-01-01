@@ -351,6 +351,20 @@ export async function verifyCompletedFilesOnDisk(params: {
           const exists = await invoke<boolean>('check_downloaded_file_exists', { path: p });
           recordFileExists(p, exists, nowMs);
           dl.fileMissing = !exists;
+          if (exists && newlyCompletedGids.has(dl.gid)) {
+            const sourceUrl = dl.files?.[0]?.uris?.[0]?.uri || '';
+            if (/^https?:\/\//i.test(sourceUrl)) {
+              try {
+                await invoke('mark_download_quarantine', {
+                  path: p,
+                  sourceUrl,
+                  referrerUrl: null,
+                });
+              } catch (qErr) {
+                console.warn(`Failed to apply quarantine metadata for ${p}:`, qErr);
+              }
+            }
+          }
         } catch (err) {
           console.warn(`Failed to verify completed file existence for ${p}:`, err);
         }

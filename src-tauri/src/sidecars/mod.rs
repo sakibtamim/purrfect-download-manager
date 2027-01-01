@@ -551,6 +551,17 @@ pub async fn ytdlp_download_media_stream(
 
     match res {
         Ok(out) => {
+            if out.code == 0 {
+                if let Some(ref p) = resolved_path {
+                    if let Err(err) = crate::quarantine::apply_download_quarantine(
+                        Path::new(p),
+                        validated_url.as_str(),
+                        referrer.as_deref(),
+                    ) {
+                        log::warn!("Failed to apply quarantine metadata to '{}': {}", p, err);
+                    }
+                }
+            }
             let safe_stderr = crate::proxy::redact_proxy_userinfo(&out.stderr);
             let status = if out.code == 0 { "complete" } else { "error" };
             let _ = app.emit(
@@ -656,6 +667,18 @@ pub async fn ffmpeg_mux(
         "ffmpeg-progress",
     )
     .await?;
+
+    if out.code == 0 {
+        if let Err(err) =
+            crate::quarantine::apply_download_quarantine(Path::new(&safe_final_path), "", None)
+        {
+            log::warn!(
+                "Failed to apply quarantine metadata to muxed output '{}': {}",
+                safe_final_path,
+                err
+            );
+        }
+    }
 
     Ok(out.code)
 }
