@@ -5,13 +5,13 @@ mod readers;
 use std::collections::HashMap;
 #[cfg(test)]
 use std::collections::HashSet;
+use std::io;
 #[cfg(test)]
 use std::io::Read;
-#[cfg(test)]
-use std::net::SocketAddr;
-use std::io;
 #[cfg(not(test))]
 use std::net::IpAddr;
+#[cfg(test)]
+use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
@@ -26,19 +26,19 @@ use crate::net_security::{
     is_allowed_loopback_host, is_allowed_sec_fetch_site, is_public_ip, PublicIpOnlyResolver,
 };
 
-#[allow(unused_imports)]
-pub use http::{MAX_FORWARDED_HEADERS, MAX_HEADER_LINE_BYTES};
 pub(crate) use http::is_allowed_proxy_url;
 use http::{
     extract_content_type, make_header, parse_content_range, parse_content_range_total,
     parse_range_header, push_nosniff_header, respond_416, respond_status,
     sanitize_upstream_content_type, validate_and_sanitize_forwarded_headers, ContentRange,
 };
+#[allow(unused_imports)]
+pub use http::{MAX_FORWARDED_HEADERS, MAX_HEADER_LINE_BYTES};
 pub use pool::MAX_CONCURRENT_PROXY_REQUESTS;
 use pool::{try_acquire_request_slot, ActiveRequestGuard, ProxyWorkerPool};
-use readers::{send_stream_response, ChunkedRangeReader, UnboundedStreamReader};
 #[cfg(test)]
 use readers::record_empty_chunk;
+use readers::{send_stream_response, ChunkedRangeReader, UnboundedStreamReader};
 
 pub const RANGE_CHUNK_SIZE_BYTES: u64 = 9 * 1024 * 1024; // 9 MiB (9_437_184 bytes)
 pub const MAX_PROXY_TARGETS: usize = 256;
@@ -85,7 +85,6 @@ impl Drop for ProbeFlightGuard<'_> {
     }
 }
 
-
 type DedupIndex = HashMap<(String, Vec<String>), String>;
 
 pub struct RangeProxyState {
@@ -111,7 +110,6 @@ impl Drop for RangeProxyState {
         self.server.unblock();
     }
 }
-
 
 impl RangeProxyState {
     #[cfg(test)]
@@ -589,7 +587,6 @@ impl RangeProxyState {
     }
 }
 
-
 fn dispatch_request_to_pool(state: &Arc<RangeProxyState>, request: tiny_http::Request) {
     let pool = &state.worker_pool;
     if !try_acquire_request_slot(&pool.active_requests) {
@@ -686,7 +683,6 @@ fn run_worker_loop(state: Arc<RangeProxyState>) {
         handle_request(Arc::clone(&state), req);
     }
 }
-
 
 fn handle_request(state: Arc<RangeProxyState>, request: tiny_http::Request) {
     // Enforce loopback-only client address
@@ -1180,8 +1176,6 @@ fn handle_get(state: Arc<RangeProxyState>, request: tiny_http::Request, target: 
         );
     }
 }
-
-
 
 #[cfg(test)]
 mod tests;

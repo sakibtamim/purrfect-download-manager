@@ -29,10 +29,12 @@ const MAX_YTDLP_BINARY_BYTES: u64 = 64 * 1024 * 1024; // 64 MiB
 const GITHUB_API_TIMEOUT: Duration = Duration::from_secs(10);
 const YTDLP_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(120);
 const YTDLP_LATEST_RELEASE_URL: &str = "https://api.github.com/repos/yt-dlp/yt-dlp/releases/latest";
-pub(super) const YTDLP_RELEASE_DOWNLOAD_PREFIX: &str = "https://github.com/yt-dlp/yt-dlp/releases/download/";
+pub(super) const YTDLP_RELEASE_DOWNLOAD_PREFIX: &str =
+    "https://github.com/yt-dlp/yt-dlp/releases/download/";
 const PDM_LATEST_RELEASE_URL: &str =
     "https://api.github.com/repos/sakibtamim/purrfect-download-manager/releases/latest";
-pub(super) const PDM_RELEASE_URL_PREFIX: &str = "https://github.com/sakibtamim/purrfect-download-manager/";
+pub(super) const PDM_RELEASE_URL_PREFIX: &str =
+    "https://github.com/sakibtamim/purrfect-download-manager/";
 const YTDLP_WRITE_FLUSH_BYTES: usize = 256 * 1024;
 
 static YTDLP_OP_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
@@ -58,7 +60,6 @@ impl Drop for YtdlpOpGuard {
     }
 }
 
-
 // ============================================================================
 // GitHub Host Allowlist & Client Builder
 // ============================================================================
@@ -73,7 +74,10 @@ pub fn is_allowed_github_host(host: &str) -> bool {
     is_allowed_host(host, ALLOWED_GITHUB_HOSTS)
 }
 
-pub(super) fn validate_allowed_https_url(raw_url: &str, allowlist: &[&str]) -> Result<reqwest::Url, String> {
+pub(super) fn validate_allowed_https_url(
+    raw_url: &str,
+    allowlist: &[&str],
+) -> Result<reqwest::Url, String> {
     let parsed = validate_public_url_syntax(raw_url)?;
     if parsed.scheme() != "https" {
         return Err(format!(
@@ -312,7 +316,6 @@ pub fn is_newer_semver(current: &str, latest: &str) -> bool {
     }
 }
 
-
 // ============================================================================
 // Managed Temp File Cleanup Guard
 // ============================================================================
@@ -339,7 +342,6 @@ impl Drop for TempFileGuard {
         }
     }
 }
-
 
 #[derive(Deserialize)]
 struct GitHubRelease {
@@ -403,7 +405,6 @@ pub(super) fn remove_managed_ytdlp_at(target_path: &Path) -> Result<bool, String
         .map_err(|e| format!("Failed to remove managed yt-dlp override: {}", e))?;
     Ok(true)
 }
-
 
 pub(super) async fn update_ytdlp_managed_impl(
     app: tauri::AppHandle,
@@ -639,7 +640,6 @@ pub(super) async fn update_ytdlp_managed_impl(
     })
 }
 
-
 pub(super) async fn reset_ytdlp_managed_impl(
     app: tauri::AppHandle,
     log_buf: tauri::State<'_, DiagnosticsLogBuffer>,
@@ -660,7 +660,6 @@ pub(super) async fn reset_ytdlp_managed_impl(
     }
     Ok(removed)
 }
-
 
 pub(super) async fn check_pdm_latest_release_impl(
     log_buf: tauri::State<'_, DiagnosticsLogBuffer>,
@@ -724,4 +723,3 @@ pub(super) async fn check_pdm_latest_release_impl(
         release_url: validated_release_url.to_string(),
     })
 }
-

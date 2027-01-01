@@ -9,34 +9,34 @@ use crate::aria2::{Aria2Config, Aria2ErrorState};
 use crate::native_messaging;
 use crate::sidecars;
 
-pub use log_buffer::{redact_log_line, DiagnosticLogEntry, DiagnosticsLogBuffer};
 #[allow(unused_imports)]
 pub use log_buffer::MAX_LOG_ENTRIES;
+pub use log_buffer::{redact_log_line, DiagnosticLogEntry, DiagnosticsLogBuffer};
+#[allow(unused_imports)]
+pub(crate) use probe::run_probe_with_timeout;
 #[allow(unused_imports)]
 pub use probe::{
     parse_aria2_version_string, parse_deno_version_string, parse_ffmpeg_version_string,
     parse_node_version_string, parse_ytdlp_version_string,
 };
-#[allow(unused_imports)]
-pub(crate) use probe::run_probe_with_timeout;
+#[cfg(test)]
+pub use sha256::sha256_hex;
 #[allow(unused_imports)]
 pub use sha256::Sha256;
 #[cfg(test)]
-pub use sha256::sha256_hex;
+pub use ytdlp_updater::is_allowed_github_host;
 #[allow(unused_imports)]
 pub use ytdlp_updater::{
     is_allowed_host, is_newer_semver, parse_sha256_sums_for_asset, select_ytdlp_asset_name,
 };
-#[cfg(test)]
-pub use ytdlp_updater::is_allowed_github_host;
 
 use log_buffer::current_home_dir;
-use probe::{
-    probe_aria2_diagnostic, probe_deno_diagnostic, probe_ffmpeg_diagnostic,
-    probe_node_diagnostic, probe_ytdlp_diagnostic,
-};
 #[cfg(test)]
 use log_buffer::{format_timestamp, now_local_timestamp};
+use probe::{
+    probe_aria2_diagnostic, probe_deno_diagnostic, probe_ffmpeg_diagnostic, probe_node_diagnostic,
+    probe_ytdlp_diagnostic,
+};
 #[cfg(test)]
 use ytdlp_updater::{remove_managed_ytdlp_at, validate_ytdlp_release_download_url};
 
@@ -116,7 +116,6 @@ pub struct PdmReleaseCheck {
     pub release_url: String,
 }
 
-
 // ============================================================================
 // Tauri IPC Commands
 // ============================================================================
@@ -187,8 +186,6 @@ pub async fn get_diagnostics_report(
         logs: log_buf.entries(),
     })
 }
-
-
 
 #[tauri::command]
 pub async fn update_ytdlp_managed(

@@ -942,53 +942,51 @@ fn spawn_forwarder(proxy: &ResolvedProxy, revision: u64) -> Result<ForwarderInst
     let active_conns = Arc::new(AtomicUsize::new(0));
     let handle = thread::Builder::new()
         .name(format!("pdm-proxy-fwd-{}", proxy.id))
-        .spawn(move || {
-            loop {
-                if shutdown_for_thread.load(Ordering::Acquire) {
-                    break;
-                }
-                let stream = match listener.accept() {
-                    Ok((s, _)) => s,
-                    Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(20));
-                        continue;
-                    }
-                    Err(_) => {
-                        if shutdown_for_thread.load(Ordering::Acquire) {
-                            break;
-                        }
-                        thread::sleep(Duration::from_millis(10));
-                        continue;
-                    }
-                };
-                if shutdown_for_thread.load(Ordering::Acquire) {
-                    break;
-                }
-                if stream.set_nonblocking(false).is_err() {
+        .spawn(move || loop {
+            if shutdown_for_thread.load(Ordering::Acquire) {
+                break;
+            }
+            let stream = match listener.accept() {
+                Ok((s, _)) => s,
+                Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(20));
                     continue;
                 }
-                if active_conns.load(Ordering::Acquire) >= MAX_CONCURRENT_FORWARDER_CONNS {
+                Err(_) => {
+                    if shutdown_for_thread.load(Ordering::Acquire) {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(10));
                     continue;
                 }
-                active_conns.fetch_add(1, Ordering::AcqRel);
-                let host = upstream_host.clone();
-                let auth = auth_header.clone();
-                let conns = Arc::clone(&active_conns);
-                let spawn_res = thread::Builder::new()
-                    .name("pdm-proxy-fwd-conn".to_string())
-                    .spawn(move || {
-                        handle_forwarder_connection(
-                            stream,
-                            host,
-                            upstream_port,
-                            auth,
-                            allow_local,
-                            conns,
-                        );
-                    });
-                if spawn_res.is_err() {
-                    active_conns.fetch_sub(1, Ordering::AcqRel);
-                }
+            };
+            if shutdown_for_thread.load(Ordering::Acquire) {
+                break;
+            }
+            if stream.set_nonblocking(false).is_err() {
+                continue;
+            }
+            if active_conns.load(Ordering::Acquire) >= MAX_CONCURRENT_FORWARDER_CONNS {
+                continue;
+            }
+            active_conns.fetch_add(1, Ordering::AcqRel);
+            let host = upstream_host.clone();
+            let auth = auth_header.clone();
+            let conns = Arc::clone(&active_conns);
+            let spawn_res = thread::Builder::new()
+                .name("pdm-proxy-fwd-conn".to_string())
+                .spawn(move || {
+                    handle_forwarder_connection(
+                        stream,
+                        host,
+                        upstream_port,
+                        auth,
+                        allow_local,
+                        conns,
+                    );
+                });
+            if spawn_res.is_err() {
+                active_conns.fetch_sub(1, Ordering::AcqRel);
             }
         })
         .map_err(|e| format!("Failed to spawn proxy forwarder thread: {}", e))?;

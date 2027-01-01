@@ -98,7 +98,8 @@ for (var i = 0; i < workspace.windowList().length; i++) {
                 .filter(|p| p.is_dir()) // agyis: no-mutant
                 .unwrap_or_else(std::env::temp_dir); // agyis: no-mutant
             let seq = RAISE_SCRIPT_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let temp_path = runtime_dir.join(format!("pdm_raise_{}_{}.js", std::process::id(), seq));
+            let temp_path =
+                runtime_dir.join(format!("pdm_raise_{}_{}.js", std::process::id(), seq));
 
             // Use atomic create_new with 0o600 mode to eliminate symlink races and restrict access
             use std::os::unix::fs::OpenOptionsExt;
@@ -851,7 +852,13 @@ pub(crate) fn show_or_activate_main_window(app: &tauri::AppHandle) {
 }
 
 pub(crate) fn setup_tray(app: &mut tauri::App) -> tauri::Result<tauri::tray::TrayIcon<tauri::Wry>> {
-    let status_i = MenuItem::with_id(app, "status", "Purrfect Download Manager — Ready", false, None::<&str>)?;
+    let status_i = MenuItem::with_id(
+        app,
+        "status",
+        "Purrfect Download Manager — Ready",
+        false,
+        None::<&str>,
+    )?;
     app.manage(TrayStatusItem(status_i.clone()));
     let show_i = MenuItem::with_id(app, "show", "Open Dashboard", true, None::<&str>)?;
     let new_download_i =

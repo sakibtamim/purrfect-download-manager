@@ -170,7 +170,6 @@ fn find_executable_on_path(names: &[&str]) -> Option<PathBuf> {
     None
 }
 
-
 // ============================================================================
 // Probe Helpers
 // ============================================================================
@@ -326,4 +325,3 @@ pub(super) fn probe_deno_diagnostic() -> Option<BinaryDiagnostic> {
         version,
     })
 }
-

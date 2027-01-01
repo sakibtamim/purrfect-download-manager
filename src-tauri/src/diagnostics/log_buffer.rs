@@ -606,4 +606,3 @@ impl DiagnosticsLogBuffer {
         guard.iter().cloned().collect()
     }
 }
-

@@ -175,7 +175,6 @@ pub(crate) fn sanitize_ffmpeg_label(label: Option<&str>) -> String {
         .to_string()
 }
 
-
 pub(super) fn build_ffmpeg_mux_args(
     v_path: &str,
     audio_inputs: &[ValidatedFfmpegAudio],
@@ -280,4 +279,3 @@ pub(super) fn build_ffmpeg_mux_args(
     args.push(final_path.to_string());
     args
 }
-

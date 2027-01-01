@@ -102,7 +102,6 @@ pub(super) fn validate_and_sanitize_forwarded_headers(
     Ok(parsed)
 }
 
-
 pub(super) fn parse_range_header(raw: &str) -> Result<(u64, Option<u64>), ()> {
     let trimmed = raw.trim();
     let Some(prefix) = trimmed.as_bytes().get(..6) else {
@@ -256,4 +255,3 @@ pub(super) fn extract_content_type(resp: &reqwest::Response) -> Option<String> {
         .and_then(|v| v.to_str().ok());
     Some(sanitize_upstream_content_type(raw))
 }
-

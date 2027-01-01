@@ -808,10 +808,7 @@ pub(crate) fn start_aria2_daemon(
                                     }
                                 })
                             {
-                                log::warn!(
-                                    "Failed to spawn pdm-aria2-resched thread: {}",
-                                    err
-                                );
+                                log::warn!("Failed to spawn pdm-aria2-resched thread: {}", err);
                             }
                             log::info!(
                                 "aria2 daemon restarted successfully (attempt {}/{}) on port {}",

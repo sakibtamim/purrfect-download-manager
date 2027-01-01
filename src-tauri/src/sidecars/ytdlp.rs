@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -9,7 +9,10 @@ use tauri::{Emitter, Manager};
 use tauri_plugin_shell::process::CommandEvent;
 use tauri_plugin_shell::ShellExt;
 
-use super::registry::{kill_child_process_tree, wait_for_signal_or_deadline, RegistryCleanupGuard, SidecarProcessRegistry};
+use super::registry::{
+    kill_child_process_tree, wait_for_signal_or_deadline, RegistryCleanupGuard,
+    SidecarProcessRegistry,
+};
 use super::{path_for_cli, SidecarExecOutput, SidecarProgressPayload};
 
 pub(super) const MAX_SIDECAR_OUTPUT_BYTES: usize = 512 * 1024;
@@ -338,7 +341,6 @@ pub(crate) fn build_ytdlp_download_args_with_node(
     )
 }
 
-
 pub(super) fn append_bounded_line_with_limit(buf: &mut String, line: &str, max_bytes: usize) {
     if buf.len() >= max_bytes {
         return;
@@ -568,7 +570,9 @@ pub(super) fn is_command_not_found_error(err: &str) -> bool {
         || lower.contains("cannot find the file")
 }
 
-pub(super) fn format_system_only_ytdlp_error(system_res: &Result<SidecarExecOutput, String>) -> String {
+pub(super) fn format_system_only_ytdlp_error(
+    system_res: &Result<SidecarExecOutput, String>,
+) -> String {
     match system_res {
         Ok(out) => {
             let detail = concise_stderr(&out.stderr);
@@ -601,7 +605,9 @@ pub(super) fn is_non_fallback_sidecar_error(err: &str) -> bool {
         || lower.contains("stalled")
 }
 
-pub(super) fn should_fallback_to_system_ytdlp(sidecar_res: &Result<SidecarExecOutput, String>) -> bool {
+pub(super) fn should_fallback_to_system_ytdlp(
+    sidecar_res: &Result<SidecarExecOutput, String>,
+) -> bool {
     // Only fall back to system yt-dlp when the bundled sidecar fails to spawn / is missing,
     // not on normal non-zero exits (e.g. HTTP 404 or video unavailable), timeouts, overflows,
     // cancellations, or idle stalls.
@@ -1217,4 +1223,3 @@ pub(super) async fn run_sidecar_streaming(
         }
     }
 }
-

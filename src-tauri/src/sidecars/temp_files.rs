@@ -365,4 +365,3 @@ pub(crate) fn format_netscape_cookies(
         Ok(Some(out))
     }
 }
-

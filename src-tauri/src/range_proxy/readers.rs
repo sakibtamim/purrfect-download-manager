@@ -5,8 +5,9 @@ use tauri_plugin_http::reqwest;
 use tiny_http::{Response, StatusCode};
 
 use super::http::{
-    make_header, parse_content_range, push_nosniff_header, respond_status, sanitize_upstream_content_type, ContentRange,
-    MAX_CONSECUTIVE_EMPTY_CHUNKS, MAX_TOTAL_RANGE_RETRIES, RETRY_RESET_PROGRESS_BYTES,
+    make_header, parse_content_range, push_nosniff_header, respond_status,
+    sanitize_upstream_content_type, ContentRange, MAX_CONSECUTIVE_EMPTY_CHUNKS,
+    MAX_TOTAL_RANGE_RETRIES, RETRY_RESET_PROGRESS_BYTES,
 };
 use super::{ProxyTarget, RangeProxyState, RANGE_CHUNK_SIZE_BYTES};
 
@@ -54,7 +55,6 @@ pub(super) fn send_stream_response<R: Read + Send + 'static>(
         .with_chunked_threshold(usize::MAX);
     let _ = request.respond(resp);
 }
-
 
 pub(super) struct UnboundedStreamReader {
     state: Arc<RangeProxyState>,
@@ -395,4 +395,3 @@ impl Read for ChunkedRangeReader {
         }
     }
 }
-

@@ -14,21 +14,21 @@ use tauri_plugin_http::reqwest;
 use crate::net_security::{validate_public_url_dns, validate_public_url_syntax};
 use crate::range_proxy::RangeProxyState;
 
-pub use ffmpeg::{
-    FfmpegAudioInput, FfmpegSubtitleInput,
-};
+use ffmpeg::{build_ffmpeg_mux_args, ValidatedFfmpegAudio, ValidatedFfmpegSubtitle};
 pub(crate) use ffmpeg::{
     sanitize_ffmpeg_label, validate_ffmpeg_input_file, validate_ffmpeg_language,
     validate_ffmpeg_output_path, validate_subtitle_lang,
 };
-use ffmpeg::{build_ffmpeg_mux_args, ValidatedFfmpegAudio, ValidatedFfmpegSubtitle};
+pub use ffmpeg::{FfmpegAudioInput, FfmpegSubtitleInput};
 
+#[cfg(test)]
+use registry::parse_proc_children_pids;
 pub use registry::SidecarProcessRegistry;
 #[cfg(test)]
 use registry::{wait_for_signal_or_deadline, RegistryCleanupGuard};
-#[cfg(test)]
-use registry::parse_proc_children_pids;
 
+#[cfg(test)]
+use temp_files::MAX_COOKIE_HEADER_BYTES;
 #[allow(unused_imports)]
 pub(crate) use temp_files::{
     cookie_domain_for_host, format_netscape_cookies, prune_orphaned_cookie_files,
@@ -36,9 +36,19 @@ pub(crate) use temp_files::{
     prune_orphaned_proxy_config_files_in_dir,
 };
 use temp_files::{TempCookieFile, TempProxyConfigFile};
-#[cfg(test)]
-use temp_files::MAX_COOKIE_HEADER_BYTES;
 
+#[cfg(test)]
+use ytdlp::MAX_EXTRACT_HEADER_VALUE_BYTES;
+#[cfg(test)]
+use ytdlp::{
+    append_bounded_line, select_ytdlp_outcome, should_fallback_to_system_ytdlp,
+    MAX_SIDECAR_OUTPUT_BYTES, YTDLP_PROGRESS_TEMPLATE,
+};
+#[cfg(test)]
+pub(crate) use ytdlp::{
+    build_ytdlp_download_args_with_node, build_ytdlp_extract_args,
+    build_ytdlp_extract_args_with_node,
+};
 #[allow(unused_imports)]
 pub(crate) use ytdlp::{
     build_ytdlp_download_args_with_options, build_ytdlp_extract_args_with_options,
@@ -48,21 +58,9 @@ pub(crate) use ytdlp::{
     should_use_bundled_ffmpeg_location, validate_playlist_max_items, YtdlpBinarySource,
     YtdlpDownloadOptions, YtdlpExtractOptions, YTDLP_MANAGED_BIN_NAME,
 };
-#[cfg(test)]
-pub(crate) use ytdlp::{
-    build_ytdlp_download_args_with_node, build_ytdlp_extract_args,
-    build_ytdlp_extract_args_with_node,
-};
 use ytdlp::{
     concise_stderr, has_node_on_path, has_system_ffmpeg_and_ffprobe, run_sidecar_streaming,
     run_ytdlp_with_fallback,
-};
-#[cfg(test)]
-use ytdlp::MAX_EXTRACT_HEADER_VALUE_BYTES;
-#[cfg(test)]
-use ytdlp::{
-    append_bounded_line, select_ytdlp_outcome, should_fallback_to_system_ytdlp,
-    MAX_SIDECAR_OUTPUT_BYTES, YTDLP_PROGRESS_TEMPLATE,
 };
 
 const MAX_TASK_ID_LEN: usize = 64;
@@ -93,7 +91,6 @@ struct SidecarTerminalPayload {
     code: Option<i32>,
     error: Option<String>,
 }
-
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct SidecarExecOutput {
@@ -286,7 +283,6 @@ pub(crate) fn validate_output_dir(
     }
     Ok(canon)
 }
-
 
 #[tauri::command]
 pub async fn ytdlp_extract_info(
@@ -664,8 +660,6 @@ pub async fn ffmpeg_mux(
 
     Ok(out.code)
 }
-
-
 
 #[cfg(test)]
 mod tests;

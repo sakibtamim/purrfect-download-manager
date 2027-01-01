@@ -129,7 +129,6 @@ impl Drop for RegistryCleanupGuard<'_> {
     }
 }
 
-
 pub(super) fn parse_proc_children_pids(raw: &str, self_pid: u32) -> Vec<u32> {
     raw.split_whitespace()
         .filter_map(|tok| tok.parse::<u32>().ok())
@@ -235,4 +234,3 @@ pub(super) fn wait_for_signal_or_deadline(
     }
     true
 }
-

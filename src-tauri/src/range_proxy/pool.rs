@@ -47,7 +47,6 @@ impl Drop for ActiveRequestGuard {
     }
 }
 
-
 pub(super) fn try_acquire_request_slot(active_requests: &AtomicUsize) -> bool {
     let mut current = active_requests.load(Ordering::Acquire);
     loop {
@@ -65,4 +64,3 @@ pub(super) fn try_acquire_request_slot(active_requests: &AtomicUsize) -> bool {
         }
     }
 }
-
