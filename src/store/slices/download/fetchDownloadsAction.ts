@@ -26,6 +26,7 @@ import {
   launchWaitingMuxes,
 } from './muxLifecycle';
 import {
+  applyDownloadQuarantineBestEffort,
   deduplicateDownloadLists,
   rehydrateMissingDownloads,
   verifyCompletedFilesOnDisk,
@@ -333,12 +334,20 @@ async function executeFetchDownloads(ctx: DownloadSliceContext, myGen: number): 
           freshMeta = undefined;
         }
         const effectiveMeta = freshMeta || (await getCachedMeta(dl.gid));
+        const storeMeta = get().downloadMetadata[dl.gid];
+        const targetFilePath = effectiveMeta?.path || getDownloadFilePath(dl);
+        if (isTauri()) {
+          await applyDownloadQuarantineBestEffort(dl, targetFilePath, {
+            downloadUrl: effectiveMeta?.downloadUrl || storeMeta?.downloadUrl,
+            sourceUrl: effectiveMeta?.sourceUrl || storeMeta?.sourceUrl,
+          });
+        }
         const opts = effectiveMeta?.completionOptions;
         if (opts) {
           await runCompletionActionsOnce(
             dl.gid,
             effectiveMeta?.title || getDownloadFileName(dl),
-            effectiveMeta?.path || getDownloadFilePath(dl),
+            targetFilePath,
             dl.dir || effectiveMeta?.dir,
             {
               ...opts,

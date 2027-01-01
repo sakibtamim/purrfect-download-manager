@@ -181,17 +181,16 @@ fn validate_ytdlp_stream_url(
 pub(crate) fn sanitize_filesystem_filename(raw: &str) -> Result<String, String> {
     let mut cleaned = String::with_capacity(raw.len());
     for ch in raw.chars() {
-        #[cfg(windows)]
-        let is_disallowed_sep = matches!(ch, '/' | '\\' | ':');
-        #[cfg(not(windows))]
-        let is_disallowed_sep = matches!(ch, '/' | '\\');
-
+        let is_disallowed_sep = matches!(ch, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|');
         if ch.is_control() || is_disallowed_sep {
             continue;
         }
         cleaned.push(ch);
     }
-    let trimmed = cleaned.trim().trim_start_matches(['-', '.']);
+    let trimmed = cleaned
+        .trim()
+        .trim_start_matches(['-', '.'])
+        .trim_end_matches(['.', ' ']);
     if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
         return Err("Invalid output filename".to_string());
     }
@@ -199,6 +198,34 @@ pub(crate) fn sanitize_filesystem_filename(raw: &str) -> Result<String, String> 
         return Err("Output filename exceeds 255 bytes".to_string());
     }
     Ok(trimmed.to_string())
+}
+
+pub(crate) fn parse_ytdlp_printed_filepath(
+    stdout: &str,
+    allowed_roots: &[PathBuf],
+) -> Option<String> {
+    const PREFIX: &str = "PDM_FILEPATH:";
+    let raw = stdout
+        .lines()
+        .rev()
+        .find_map(|line| line.trim().strip_prefix(PREFIX))?
+        .trim();
+    if raw.is_empty() || raw.chars().any(|c| c.is_control()) {
+        return None;
+    }
+    let path = Path::new(raw);
+    if !path.is_absolute() || path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return None;
+    }
+    let meta = fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return None;
+    }
+    let canon = fs::canonicalize(path).ok()?;
+    if !canon.is_file() || !allowed_roots.iter().any(|root| canon.starts_with(root)) {
+        return None;
+    }
+    Some(path_for_cli(&canon))
 }
 
 pub(crate) fn sanitize_sidecar_filename(raw: &str) -> Result<String, String> {
@@ -296,7 +323,7 @@ pub async fn ytdlp_extract_info(
 ) -> Result<String, String> {
     let parsed_syntax = validate_public_url_syntax(&video_url)?;
     let resolved_proxy = proxy_state.resolve_for_url(parsed_syntax.as_str())?;
-    let parsed = if resolved_proxy.is_none() {
+    let parsed = if crate::net_security::should_validate_url_dns(resolved_proxy.as_ref()) {
         validate_public_http_url_with_dns(&video_url).await?
     } else {
         parsed_syntax
@@ -350,7 +377,7 @@ pub async fn ytdlp_extract_playlist(
     let validated_cap = validate_playlist_max_items(max_items)?;
     let parsed_syntax = validate_public_url_syntax(&url)?;
     let resolved_proxy = proxy_state.resolve_for_url(parsed_syntax.as_str())?;
-    let parsed = if resolved_proxy.is_none() {
+    let parsed = if crate::net_security::should_validate_url_dns(resolved_proxy.as_ref()) {
         validate_public_http_url_with_dns(&url).await?
     } else {
         parsed_syntax
@@ -440,7 +467,7 @@ pub async fn ytdlp_download_media_stream(
     } else {
         proxy_state.resolve_for_url(validated_url.as_str())?
     };
-    if !using_range_proxy && resolved_proxy.is_none() {
+    if !using_range_proxy && crate::net_security::should_validate_url_dns(resolved_proxy.as_ref()) {
         let parsed_for_dns = validated_url.clone();
         tauri::async_runtime::spawn_blocking(move || validate_public_url_dns(&parsed_for_dns))
             .await
@@ -547,10 +574,27 @@ pub async fn ytdlp_download_media_stream(
     drop(cookie_file);
     drop(proxy_config_file);
 
-    let resolved_path = resolved_fs_filename.map(|name| path_for_cli(&canon_dir.join(name)));
+    let fallback_path = resolved_fs_filename.map(|name| path_for_cli(&canon_dir.join(name)));
 
     match res {
         Ok(out) => {
+            let final_path = if out.code == 0 {
+                parse_ytdlp_printed_filepath(&out.stdout, std::slice::from_ref(&canon_dir))
+                    .or_else(|| fallback_path.clone())
+            } else {
+                fallback_path
+            };
+            if out.code == 0 {
+                if let Some(ref p) = final_path {
+                    if let Err(err) = crate::quarantine::apply_download_quarantine(
+                        Path::new(p),
+                        validated_url.as_str(),
+                        referrer.as_deref(),
+                    ) {
+                        log::warn!("Failed to apply quarantine metadata to '{}': {}", p, err);
+                    }
+                }
+            }
             let safe_stderr = crate::proxy::redact_proxy_userinfo(&out.stderr);
             let status = if out.code == 0 { "complete" } else { "error" };
             let _ = app.emit(
@@ -570,7 +614,7 @@ pub async fn ytdlp_download_media_stream(
                 code: out.code,
                 stdout: out.stdout,
                 stderr: safe_stderr,
-                path: resolved_path,
+                path: final_path,
             })
         }
         Err(err) => {
@@ -595,6 +639,7 @@ pub async fn ytdlp_download_media_stream(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn ffmpeg_mux(
     app: tauri::AppHandle,
     task_id: String,
@@ -602,6 +647,8 @@ pub async fn ffmpeg_mux(
     audio_inputs: Vec<FfmpegAudioInput>,
     subtitle_inputs: Option<Vec<FfmpegSubtitleInput>>,
     final_path: String,
+    source_url: Option<String>,
+    referrer_url: Option<String>,
 ) -> Result<i32, String> {
     let validated_task_id = validate_task_id(&task_id)?;
     if audio_inputs.is_empty() {
@@ -656,6 +703,37 @@ pub async fn ffmpeg_mux(
         "ffmpeg-progress",
     )
     .await?;
+
+    if out.code == 0 {
+        let explicit_source = source_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let explicit_ref = referrer_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let (propagated_source, propagated_ref) = if explicit_source.is_none() {
+            crate::quarantine::read_xdg_xattr_urls(Path::new(&safe_v_path))
+        } else {
+            (None, None)
+        };
+        let effective_source = explicit_source
+            .or(propagated_source.as_deref())
+            .unwrap_or("");
+        let effective_ref = explicit_ref.or(propagated_ref.as_deref());
+        if let Err(err) = crate::quarantine::apply_download_quarantine(
+            Path::new(&safe_final_path),
+            effective_source,
+            effective_ref,
+        ) {
+            log::warn!(
+                "Failed to apply quarantine metadata to muxed output '{}': {}",
+                safe_final_path,
+                err
+            );
+        }
+    }
 
     Ok(out.code)
 }

@@ -12,6 +12,7 @@ mod fs_ops;
 pub mod native_messaging;
 mod net_security;
 mod proxy;
+mod quarantine;
 mod range_proxy;
 mod scheduler;
 mod sidecars;
@@ -257,6 +258,7 @@ pub fn run() {
             fs_ops::import_queue_file,
             fs_ops::export_queue_file,
             fs_ops::validate_download_folder,
+            quarantine::mark_download_quarantine,
             desktop::raise_window,
             desktop::open_progress_window,
             desktop::execute_post_queue_action,

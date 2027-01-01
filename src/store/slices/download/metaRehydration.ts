@@ -321,6 +321,43 @@ export async function rehydrateMissingDownloads(params: {
   return true;
 }
 
+function isNonLoopbackHttpUrl(raw: string | undefined): raw is string {
+  if (!raw) return false;
+  const trimmed = raw.trim();
+  if (!/^https?:\/\//i.test(trimmed)) return false;
+  return !LOOPBACK_RANGE_PROXY_RE.test(trimmed);
+}
+
+export function resolveQuarantineUrls(
+  dl: Aria2Download,
+  meta: Pick<DownloadMetadata, 'downloadUrl' | 'sourceUrl'> | null | undefined
+): { sourceUrl: string | null; referrerUrl: string | null } {
+  const candidates = [meta?.downloadUrl, dl.files?.[0]?.uris?.[0]?.uri, meta?.sourceUrl];
+  const sourceUrl = candidates.find(isNonLoopbackHttpUrl)?.trim() ?? null;
+  const rawReferrer = isNonLoopbackHttpUrl(meta?.sourceUrl) ? meta.sourceUrl.trim() : null;
+  const referrerUrl = rawReferrer && rawReferrer !== sourceUrl ? rawReferrer : null;
+  return { sourceUrl, referrerUrl };
+}
+
+export async function applyDownloadQuarantineBestEffort(
+  dl: Aria2Download,
+  filePath: string | undefined,
+  meta: Pick<DownloadMetadata, 'downloadUrl' | 'sourceUrl'> | null | undefined
+): Promise<void> {
+  if (!filePath) return;
+  const { sourceUrl, referrerUrl } = resolveQuarantineUrls(dl, meta);
+  if (!sourceUrl) return;
+  try {
+    await invoke('mark_download_quarantine', {
+      path: filePath,
+      sourceUrl,
+      referrerUrl,
+    });
+  } catch (qErr) {
+    console.warn(`Failed to apply quarantine metadata for ${filePath}:`, qErr);
+  }
+}
+
 export async function verifyCompletedFilesOnDisk(params: {
   ctx: DownloadSliceContext;
   myGen: number;

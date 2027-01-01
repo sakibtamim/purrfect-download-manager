@@ -420,6 +420,16 @@ export async function launchWaitingMuxes(params: {
             const aTotal = aCompletes.reduce((sum, a) => sum + parseSafeInt(a.totalLength), 0);
             const totalBytesToMux = vTotal + aTotal || 1;
 
+            const cachedVideoMeta = await getCachedMeta(mux.videoGid);
+            const muxSourceUrl =
+              cachedVideoMeta?.downloadUrl ||
+              get().downloadMetadata[mux.videoGid]?.downloadUrl ||
+              undefined;
+            const muxReferrerUrl =
+              cachedVideoMeta?.sourceUrl ||
+              get().downloadMetadata[mux.videoGid]?.sourceUrl ||
+              undefined;
+
             launchedMux = true;
             runFfmpegMux({
               vPath,
@@ -439,6 +449,8 @@ export async function launchWaitingMuxes(params: {
                   }
                 : {}),
               finalPath,
+              ...(muxSourceUrl ? { sourceUrl: muxSourceUrl } : {}),
+              ...(muxReferrerUrl ? { referrerUrl: muxReferrerUrl } : {}),
               totalBytesToMux,
               onProgress: (pct) => {
                 mux.progress = pct;
