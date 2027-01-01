@@ -233,7 +233,7 @@ fn validate_and_sanitize_forwarded_headers(
 }
 
 impl RangeProxyState {
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn start() -> Result<Arc<Self>, String> {
         Self::start_with_options(true, None)
     }
@@ -411,7 +411,7 @@ impl RangeProxyState {
         false
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn revoke_target(&self, token_or_url: &str) -> bool {
         let token = token_or_url.trim().rsplit('/').next().unwrap_or("").trim();
         if token.is_empty() {

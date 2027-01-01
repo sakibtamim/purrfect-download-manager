@@ -2,6 +2,7 @@ import { type Store, load } from '@tauri-apps/plugin-store';
 import type { StoreApi } from 'zustand';
 import type { Aria2Download } from '@/lib/aria2Client';
 import { hasTauriIpc } from '@/lib/platform';
+import { createId } from '@/lib/utils';
 import type { DownloadState } from '../../types';
 import type { CachedMeta } from '../muxRunner';
 import { clearReboundProxyGids } from '../rangeProxyHelpers';
@@ -30,10 +31,7 @@ export function extractYtdlpTaskId(gid: string): string {
 }
 
 export function createYtdlpTaskId(): string {
-  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
-    return crypto.randomUUID();
-  }
-  return `ytdlp-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+  return createId('ytdlp');
 }
 
 const mockMetaStore = new Map<string, unknown>();
@@ -48,7 +46,7 @@ function isLiveYtdlpEntry(dl: Aria2Download | undefined): boolean {
   return Boolean(dl && (dl.status === 'active' || dl.status === 'waiting'));
 }
 
-export function pruneYtdlpTrackedEntries(): void {
+function pruneYtdlpTrackedEntries(): void {
   if (activeYtdlpDownloads.size > MAX_YTDLP_TRACKED_ENTRIES) {
     for (const [gid, dl] of activeYtdlpDownloads) {
       if (activeYtdlpDownloads.size <= MAX_YTDLP_TRACKED_ENTRIES) {

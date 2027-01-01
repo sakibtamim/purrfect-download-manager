@@ -59,15 +59,6 @@ export function isMainTauriWindow(): boolean {
 }
 
 /**
- * Returns true on Windows user agents / platforms.
- */
-export function isWindows(): boolean {
-  if (typeof navigator === 'undefined') return false;
-  const platform = (navigator as Navigator & { userAgentData?: { platform?: string } }).userAgentData?.platform || navigator.platform || '';
-  return /win/i.test(platform) || /windows/i.test(navigator.userAgent);
-}
-
-/**
  * Returns true on macOS user agents / platforms.
  */
 export function isMac(): boolean {
@@ -190,11 +181,4 @@ export async function openProgressWindow(gid: string): Promise<void> {
 export async function getNativeMessagingStatus(): Promise<NativeMessagingStatus | null> {
   if (!isTauri()) return null;
   return invoke<NativeMessagingStatus>('get_native_messaging_status');
-}
-
-export async function registerNativeMessagingOrigins(origins: string[]): Promise<string[]> {
-  if (!isTauri()) {
-    throw new Error('Native messaging registration requires the Tauri desktop runtime.');
-  }
-  return invoke<string[]>('register_native_messaging_origins', { origins });
 }

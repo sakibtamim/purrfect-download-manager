@@ -12,7 +12,7 @@ import {
   type UniqueFilenameResolution,
 } from './runtimeState';
 
-export function makeReservationKey(dirPath: string, fileName: string): string {
+function makeReservationKey(dirPath: string, fileName: string): string {
   return `${dirPath.replace(/\\/g, '/').replace(/\/+$/, '')}/${fileName}`;
 }
 

@@ -12,9 +12,8 @@ import {
 import { useAppStore } from "@/store";
 import type { DownloadState } from "@/store/types";
 
-export const COMMAND_PALETTE_SELECTOR = "[data-pdm-command-palette]";
-export const SEARCH_INPUT_SELECTOR = "[data-pdm-search-input]";
-export const SHORTCUT_RECORDER_SELECTOR = "[data-pdm-shortcut-recorder]";
+const SEARCH_INPUT_SELECTOR = "[data-pdm-search-input]";
+const SHORTCUT_RECORDER_SELECTOR = "[data-pdm-shortcut-recorder]";
 const DIALOG_SELECTOR = '[role="dialog"], [aria-modal="true"]';
 const OTHER_DIALOG_SELECTOR =
   '[role="dialog"]:not([data-pdm-command-palette]), [aria-modal="true"]:not([data-pdm-command-palette])';
@@ -106,7 +105,7 @@ export function isEditableTarget(target: EventTarget | TargetLike | null | undef
   return false;
 }
 
-export function isInteractiveTarget(target: EventTarget | TargetLike | null | undefined): boolean {
+function isInteractiveTarget(target: EventTarget | TargetLike | null | undefined): boolean {
   if (isEditableTarget(target)) return true;
 
   const el = asTargetLike(target);

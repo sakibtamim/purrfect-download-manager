@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use crate::bridge::{
     resolve_rust_config_dir, validate_batch_download_payload, validate_download_payload_value,
-    validate_grab_media_payload, write_secure_file_0600,
+    validate_grab_media_payload,
 };
 
 pub const NATIVE_HOST_NAME: &str = "com.purrfectsoftwareltd.pdm";
@@ -19,6 +19,7 @@ const NMH_CONFIG_FILE: &str = "native-messaging-config.json";
 const NMH_MANIFEST_FILENAME: &str = "com.purrfectsoftwareltd.pdm.json";
 #[cfg(unix)]
 const NMH_WRAPPER_SCRIPT: &str = "pdm-native-host.sh";
+#[cfg(test)]
 const MAX_EXTRA_ORIGINS: usize = 64;
 #[cfg(unix)]
 const DETACHED_POLL_ATTEMPTS: usize = 50;
@@ -128,6 +129,7 @@ pub(crate) fn validate_chrome_origin(raw: &str) -> Result<String, String> {
     Ok(lower)
 }
 
+#[cfg(test)]
 pub(crate) fn validate_chrome_origins(origins: Vec<String>) -> Result<Vec<String>, String> {
     if origins.len() > MAX_EXTRA_ORIGINS {
         return Err(format!(
@@ -458,12 +460,6 @@ fn load_nmh_config(config_path: &Path) -> NativeMessagingConfigFile {
     parsed
 }
 
-fn save_nmh_config(config_path: &Path, cfg: &NativeMessagingConfigFile) -> Result<(), String> {
-    let serialized = serde_json::to_vec_pretty(cfg)
-        .map_err(|err| format!("Failed to serialize native messaging config: {}", err))?;
-    write_secure_file_0600(config_path, &serialized)
-}
-
 pub(crate) fn register_manifests_for_home(
     home_dir: &Path,
     config_dir: &Path,
@@ -563,24 +559,6 @@ pub fn get_native_messaging_status(app: tauri::AppHandle) -> Result<NativeMessag
         manifest_paths,
         extra_origins: cfg.extra_origins,
     })
-}
-
-#[tauri::command]
-pub fn register_native_messaging_origins(
-    app: tauri::AppHandle,
-    origins: Vec<String>,
-) -> Result<Vec<String>, String> {
-    let validated = validate_chrome_origins(origins)?;
-    let config_dir = resolve_rust_config_dir(&app)?;
-    let config_path = config_dir.join(NMH_CONFIG_FILE);
-    save_nmh_config(
-        &config_path,
-        &NativeMessagingConfigFile {
-            extra_origins: validated.clone(),
-        },
-    )?;
-    register_native_messaging_manifests(&app, Some(&validated))?;
-    Ok(validated)
 }
 
 #[cfg(unix)]

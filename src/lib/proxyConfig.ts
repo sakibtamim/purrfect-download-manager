@@ -46,7 +46,7 @@ export const DEFAULT_PROXY_CONFIG: ProxyConfig = {
 
 const PROXY_ID_RE = /^[a-zA-Z0-9_-]{1,64}$/;
 
-export function isValidProxyHost(host: string): boolean {
+function isValidProxyHost(host: string): boolean {
   const trimmed = host.trim();
   if (!trimmed) return false;
   if (/[\s\x00-\x1f\x7f@\/\\?#]/.test(trimmed)) return false;

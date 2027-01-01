@@ -115,9 +115,6 @@ export function createAddDownloadAction(ctx: DownloadSliceContext) {
 
     let resolvedFileSize = fileSize;
     const { split, maxConnectionPerServer, minSplitSize } = calculateOptimalSplit({
-      fileSize: resolvedFileSize,
-      url: cleanUrl,
-      sourceUrl: safeSourceUrl,
       userSetting: get().splitConnections,
       dynamicEnabled: get().dynamicConnections,
     });
@@ -567,18 +564,6 @@ export function createAddDownloadAction(ctx: DownloadSliceContext) {
                   const parsed = parseSafeInt(cl);
                   if (parsed > 0) {
                     resolvedFileSize = parsed;
-                    const recomputed = calculateOptimalSplit({
-                      fileSize: resolvedFileSize,
-                      url: cleanUrl,
-                      sourceUrl: safeSourceUrl,
-                      userSetting: get().splitConnections,
-                      dynamicEnabled: get().dynamicConnections,
-                    });
-                    options['split'] = String(recomputed.split);
-                    options['max-connection-per-server'] = String(
-                      recomputed.maxConnectionPerServer
-                    );
-                    options['min-split-size'] = recomputed.minSplitSize;
                   }
                 }
                 const dispHeader = res.headers['content-disposition'];

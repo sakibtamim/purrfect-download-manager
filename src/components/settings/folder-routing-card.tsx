@@ -14,6 +14,7 @@ import {
 import { useDownloadStore } from "@/store/downloadStore";
 import { formatInvokeError } from "@/lib/diagnostics";
 import { isTauri } from "@/lib/platform";
+import { createId } from "@/lib/utils";
 import { Switch } from "@/components/ui/switch";
 import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
@@ -41,7 +42,7 @@ const SAMPLE_TEMPLATE_CTX = {
 };
 
 function makeRuleId(): string {
-  return `frule-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+  return createId("frule");
 }
 
 async function validateFolderIfTauri(rawPath: string): Promise<string> {

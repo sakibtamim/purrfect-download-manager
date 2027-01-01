@@ -2,6 +2,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { toIso639_2 } from '@/lib/audioLanguages';
 import { isTauri } from '@/lib/platform';
+import { createId } from '@/lib/utils';
 
 export interface MuxTrackDescriptor {
   gid: string;
@@ -272,10 +273,7 @@ export function deleteMuxArtifactPaths(paths: string[], customDir: string | unde
 }
 
 function createMuxTaskId(): string {
-  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
-    return crypto.randomUUID();
-  }
-  return `mux-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+  return createId('mux');
 }
 
 /**

@@ -1483,11 +1483,6 @@ pub(crate) fn managed_ytdlp_path(app: &tauri::AppHandle) -> Option<PathBuf> {
         .map(|d| d.join("bin").join(YTDLP_MANAGED_BIN_NAME))
 }
 
-#[allow(dead_code)]
-pub(crate) fn is_managed_ytdlp_present(app: &tauri::AppHandle) -> bool {
-    managed_ytdlp_path(app).is_some_and(|p| is_valid_managed_binary(&p))
-}
-
 /// Resolution order for `yt-dlp`: (1) managed override -> (2) bundled `pdm-yt-dlp` -> (3) system `yt-dlp`.
 pub(crate) fn resolve_ytdlp_binary_order(
     managed: Option<&Path>,

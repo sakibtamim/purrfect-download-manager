@@ -18,10 +18,10 @@ import {
   type BandwidthScheduleConfig,
   type BandwidthScheduleRule,
 } from "@/lib/bandwidthSchedule";
-import { cn } from "@/lib/utils";
+import { cn, createId } from "@/lib/utils";
 
 function makeRuleId(): string {
-  return `rule-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+  return createId("rule");
 }
 
 export function BandwidthScheduleCard() {

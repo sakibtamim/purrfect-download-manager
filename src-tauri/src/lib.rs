@@ -269,7 +269,6 @@ pub fn run() {
             aria2::get_aria2_config,
             aria2::get_aria2_error,
             native_messaging::get_native_messaging_status,
-            native_messaging::register_native_messaging_origins,
             net_security::fetch_public_url,
             drives::get_system_drives,
             register_range_proxy_target,

@@ -1,8 +1,8 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { getLanguageLabel, normalizeLanguageBase, toIso639_2 } from './audioLanguages';
-import { isTauri, redactUrlForLog } from './platform';
-import { decodeFilename, isManifestUrl, isPublicHttpUrl, isSafeHttpUrl, isYouTubePageUrl, sanitizeHeaderRecord } from './utils';
+import { isTauri } from './platform';
+import { createId, decodeFilename, isManifestUrl, isPublicHttpUrl, isSafeHttpUrl, isYouTubePageUrl, sanitizeHeaderRecord } from './utils';
 
 export type StreamProtocol = 'http' | 'hls' | 'dash';
 
@@ -298,10 +298,7 @@ export function parseResolutionHeight(resolution: string, width?: number, height
 }
 
 function createSidecarTaskId(prefix: string): string {
-  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
-    return crypto.randomUUID();
-  }
-  return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+  return createId(prefix);
 }
 
 export interface ParsedYtdlpProgress {
@@ -395,7 +392,7 @@ function pickPreferredSubtitleEntry(entries: unknown): { ext: 'srt' | 'vtt'; url
   return vttFallback;
 }
 
-export function parseSubtitleTracks(
+function parseSubtitleTracks(
   manualSubtitles: unknown,
   automaticCaptions: unknown
 ): YtDlpSubtitleTrack[] {
@@ -781,8 +778,6 @@ export const ytdlpClient = {
       throw new Error('Invalid video URL: only public HTTP/HTTPS URLs are supported.');
     }
     assertTauriRuntime();
-
-    console.log(`[yt-dlp] Extracting info for ${redactUrlForLog(videoUrl)}...`);
 
     try {
       const stdout = await invoke<string>(

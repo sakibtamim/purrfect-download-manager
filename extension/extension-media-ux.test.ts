@@ -3,7 +3,7 @@ import fs from 'fs';
 import path from 'path';
 import vm from 'vm';
 
-const EXTENSION_DIR = path.resolve(import.meta.dirname, '..', 'extension');
+const EXTENSION_DIR = import.meta.dirname;
 
 function loadBgSniffer() {
   const code = fs.readFileSync(path.join(EXTENSION_DIR, 'bg-media-sniffer.js'), 'utf8');
