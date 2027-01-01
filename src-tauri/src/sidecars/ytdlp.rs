@@ -1074,14 +1074,56 @@ async fn run_command_buffered_once(
     }
 }
 
+/// Returns cleared proxy env vars so child `yt-dlp` never inherits host proxy or
+/// `NO_PROXY` bypass settings.
+pub(crate) fn cleared_ytdlp_proxy_env() -> Vec<(String, String)> {
+    vec![
+        ("HTTP_PROXY".to_string(), String::new()),
+        ("HTTPS_PROXY".to_string(), String::new()),
+        ("ALL_PROXY".to_string(), String::new()),
+        ("http_proxy".to_string(), String::new()),
+        ("https_proxy".to_string(), String::new()),
+        ("all_proxy".to_string(), String::new()),
+        ("NO_PROXY".to_string(), String::new()),
+        ("no_proxy".to_string(), String::new()),
+    ]
+}
+
+/// Builds child-process proxy environment variables for `yt-dlp` so the ephemeral
+/// loopback egress token never appears in OS process `argv` / `ps` listings.
+pub(crate) fn build_ytdlp_proxy_env(proxy_url: &str, token: &str) -> Vec<(String, String)> {
+    let auth_url = if let Some(rest) = proxy_url.strip_prefix("http://") {
+        format!("http://pdm:{}@{}", token, rest)
+    } else if let Some(rest) = proxy_url.strip_prefix("https://") {
+        format!("https://pdm:{}@{}", token, rest)
+    } else {
+        proxy_url.to_string()
+    };
+    vec![
+        ("HTTP_PROXY".to_string(), auth_url.clone()),
+        ("HTTPS_PROXY".to_string(), auth_url.clone()),
+        ("ALL_PROXY".to_string(), auth_url.clone()),
+        ("http_proxy".to_string(), auth_url.clone()),
+        ("https_proxy".to_string(), auth_url.clone()),
+        ("all_proxy".to_string(), auth_url),
+        ("NO_PROXY".to_string(), String::new()),
+        ("no_proxy".to_string(), String::new()),
+    ]
+}
+
 pub(super) async fn run_ytdlp_with_fallback(
     app: &tauri::AppHandle,
     args: &[String],
+    proxy_env: &[(String, String)],
     streaming_progress: Option<(&str, &str, Option<&SidecarProcessRegistry>)>,
 ) -> Result<SidecarExecOutput, String> {
     // 1. User-managed yt-dlp override (never mutates system binaries)
     if let Some(managed_path) = managed_ytdlp_path(app).filter(|p| is_valid_managed_binary(p)) {
-        let managed_cmd = Ok(app.shell().command(managed_path.as_os_str()).args(args));
+        let managed_cmd = Ok(app
+            .shell()
+            .command(managed_path.as_os_str())
+            .args(args)
+            .envs(proxy_env.iter().map(|(k, v)| (k.as_str(), v.as_str()))));
         let res = match streaming_progress {
             Some((task_id, progress_event, registry)) => {
                 run_command_streaming_once(
@@ -1110,7 +1152,10 @@ pub(super) async fn run_ytdlp_with_fallback(
 
     // 2. Bundled pdm-yt-dlp sidecar
     let sidecar_res = if has_usable_sidecar("pdm-yt-dlp") {
-        let sidecar_cmd = app.shell().sidecar("pdm-yt-dlp").map(|cmd| cmd.args(args));
+        let sidecar_cmd = app.shell().sidecar("pdm-yt-dlp").map(|cmd| {
+            cmd.args(args)
+                .envs(proxy_env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+        });
         let res = match streaming_progress {
             Some((task_id, progress_event, registry)) => {
                 run_command_streaming_once(
@@ -1147,7 +1192,11 @@ pub(super) async fn run_ytdlp_with_fallback(
         None
     };
 
-    let system_cmd = Ok(app.shell().command("yt-dlp").args(args));
+    let system_cmd = Ok(app
+        .shell()
+        .command("yt-dlp")
+        .args(args)
+        .envs(proxy_env.iter().map(|(k, v)| (k.as_str(), v.as_str()))));
     let system_res = match streaming_progress {
         Some((task_id, progress_event, registry)) => {
             run_command_streaming_once(

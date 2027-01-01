@@ -234,6 +234,7 @@ pub fn run() {
                 &aria2_conf_for_setup,
                 &aria2_lifecycle_for_setup,
                 &scheduler_state,
+                &proxy_router_for_setup,
             )?;
             app.manage(aria2::Aria2Config {
                 port: aria2_port,
