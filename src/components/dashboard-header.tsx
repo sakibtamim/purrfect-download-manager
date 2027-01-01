@@ -1,7 +1,6 @@
 "use client";
 
 import { useAppStore, type PostQueueAction } from "@/store";
-import { useThemeStore } from "@/store/themeStore";
 import { aria2Client } from "@/lib/aria2Client";
 import { formatInvokeError } from "@/lib/diagnostics";
 import type { SchedulerStatus } from "@/lib/bandwidthSchedule";
@@ -20,13 +19,10 @@ import {
   Play,
   Plus,
   Trash2,
-  Sun,
-  Moon,
-  Cat,
   AlertCircle,
   FileDown,
   FileUp,
-  ArrowUpDown,
+  FolderInput,
   CalendarClock,
   Check,
   Bell,
@@ -64,8 +60,6 @@ export function DashboardHeader() {
   const pauseAllDownloads = useAppStore((state) => state.pauseAllDownloads);
   const resumeAllDownloads = useAppStore((state) => state.resumeAllDownloads);
   const clearCompletedDownloads = useAppStore((state) => state.clearCompletedDownloads);
-  const isPlayfulMode = useAppStore((state) => state.isPlayfulMode);
-  const togglePlayfulMode = useAppStore((state) => state.togglePlayfulMode);
   const engineStatus = useAppStore((state) => state.engineStatus);
   const engineError = useAppStore((state) => state.engineError);
   const setAddDownloadOpen = useAppStore((state) => state.setAddDownloadOpen);
@@ -76,17 +70,16 @@ export function DashboardHeader() {
   const setPostQueueAction = useAppStore((state) => state.setPostQueueAction);
   const bandwidthScheduleEnabled = useAppStore((state) => state.bandwidthSchedule.enabled);
 
-  const resolvedTheme = useThemeStore((state) => state.resolvedTheme);
-  const setTheme = useThemeStore((state) => state.setTheme);
-
   const [limitInput, setLimitInput] = useState("");
   const [schedulerStatus, setSchedulerStatus] = useState<SchedulerStatus | null>(null);
   const [isClearing, setIsClearing] = useState(false);
   const [clearError, setClearError] = useState("");
   const [queueMenuOpen, setQueueMenuOpen] = useState(false);
+  const [whenDoneMenuOpen, setWhenDoneMenuOpen] = useState(false);
   const [queueBusy, setQueueBusy] = useState(false);
   const [queueNotice, setQueueNotice] = useState<{ kind: "ok" | "error"; text: string } | null>(null);
   const queueMenuRef = useRef<HTMLDivElement>(null);
+  const whenDoneMenuRef = useRef<HTMLDivElement>(null);
   const limitOnFocusRef = useRef("");
 
   useEffect(() => {
@@ -159,14 +152,20 @@ export function DashboardHeader() {
   }, []);
 
   useEffect(() => {
-    if (!queueMenuOpen) return;
+    if (!queueMenuOpen && !whenDoneMenuOpen) return;
     const handlePointerDown = (e: MouseEvent) => {
-      if (queueMenuRef.current && !queueMenuRef.current.contains(e.target as Node)) {
+      if (queueMenuOpen && queueMenuRef.current && !queueMenuRef.current.contains(e.target as Node)) {
         setQueueMenuOpen(false);
+      }
+      if (whenDoneMenuOpen && whenDoneMenuRef.current && !whenDoneMenuRef.current.contains(e.target as Node)) {
+        setWhenDoneMenuOpen(false);
       }
     };
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setQueueMenuOpen(false);
+      if (e.key === "Escape") {
+        setQueueMenuOpen(false);
+        setWhenDoneMenuOpen(false);
+      }
     };
     document.addEventListener("mousedown", handlePointerDown);
     document.addEventListener("keydown", handleKeyDown);
@@ -174,7 +173,7 @@ export function DashboardHeader() {
       document.removeEventListener("mousedown", handlePointerDown);
       document.removeEventListener("keydown", handleKeyDown);
     };
-  }, [queueMenuOpen]);
+  }, [queueMenuOpen, whenDoneMenuOpen]);
 
   useEffect(() => {
     if (!queueNotice) return;
@@ -337,32 +336,18 @@ export function DashboardHeader() {
             <Button
               variant="ghost"
               size="icon-sm"
-              className={cn(
-                "relative text-muted-foreground hover:text-foreground",
-                postQueueAction !== "none" && "text-primary"
-              )}
-              title={
-                postQueueAction !== "none"
-                  ? `Queue actions (When done: ${POST_QUEUE_OPTIONS.find((o) => o.value === postQueueAction)?.label ?? postQueueAction})`
-                  : "Import / Export Queue & When Done"
-              }
-              aria-label={
-                postQueueAction !== "none"
-                  ? `Queue actions, when done set to ${postQueueAction}`
-                  : "Import or export queue and post-queue actions"
-              }
+              className="text-muted-foreground hover:text-foreground"
+              title="Import / Export Queue"
+              aria-label="Import or export queue"
               aria-expanded={queueMenuOpen}
               aria-haspopup="menu"
               disabled={queueBusy}
-              onClick={() => setQueueMenuOpen((prev) => !prev)}
+              onClick={() => {
+                setWhenDoneMenuOpen(false);
+                setQueueMenuOpen((prev) => !prev);
+              }}
             >
-              <ArrowUpDown className="h-3.5 w-3.5" />
-              {postQueueAction !== "none" && (
-                <span
-                  aria-hidden="true"
-                  className="absolute top-0.5 right-0.5 h-1.5 w-1.5 rounded-full bg-amber-500 ring-1 ring-background"
-                />
-              )}
+              <FolderInput className="h-3.5 w-3.5" />
             </Button>
 
             {queueMenuOpen && (
@@ -398,7 +383,49 @@ export function DashboardHeader() {
                   <FileDown className="h-3.5 w-3.5 text-muted-foreground shrink-0" />
                   <span>Export Queue (.json)</span>
                 </button>
-                <div className="my-1 h-px bg-border" />
+              </div>
+            )}
+          </div>
+
+          <div ref={whenDoneMenuRef} className="relative">
+            <Button
+              variant="ghost"
+              size="icon-sm"
+              className={cn(
+                "relative text-muted-foreground hover:text-foreground",
+                postQueueAction !== "none" && "text-primary"
+              )}
+              title={
+                postQueueAction !== "none"
+                  ? `When done: ${POST_QUEUE_OPTIONS.find((o) => o.value === postQueueAction)?.label ?? postQueueAction}`
+                  : "When Done"
+              }
+              aria-label={
+                postQueueAction !== "none"
+                  ? `When done action, set to ${postQueueAction}`
+                  : "Action when downloads finish"
+              }
+              aria-expanded={whenDoneMenuOpen}
+              aria-haspopup="menu"
+              onClick={() => {
+                setQueueMenuOpen(false);
+                setWhenDoneMenuOpen((prev) => !prev);
+              }}
+            >
+              <Power className="h-3.5 w-3.5" />
+              {postQueueAction !== "none" && (
+                <span
+                  aria-hidden="true"
+                  className="absolute top-0.5 right-0.5 h-1.5 w-1.5 rounded-full bg-amber-500 ring-1 ring-background"
+                />
+              )}
+            </Button>
+
+            {whenDoneMenuOpen && (
+              <div
+                role="menu"
+                className="absolute left-0 top-full mt-1.5 z-50 w-44 rounded-md border border-border bg-card shadow-lg p-1 text-xs"
+              >
                 <div className="px-2.5 py-1 text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">
                   When Done
                 </div>
@@ -413,12 +440,12 @@ export function DashboardHeader() {
                       aria-checked={selected}
                       onClick={() => {
                         setPostQueueAction(opt.value);
-                        setQueueMenuOpen(false);
+                        setWhenDoneMenuOpen(false);
                         setQueueNotice({
                           kind: "ok",
                           text:
                             opt.value === "none"
-                              ? "Post-queue action cleared."
+                              ? "When done action cleared."
                               : `When done: ${opt.label}`,
                         });
                       }}
@@ -443,7 +470,7 @@ export function DashboardHeader() {
         </div>
       </div>
 
-      {/* Right: Live speed, speed limit, theme toggles, Add Download */}
+      {/* Right: Live speed, speed limit, Add Download */}
       <div className="flex items-center gap-1 lg:gap-1.5 shrink-0">
         <div className="flex items-center gap-1 px-1.5 lg:px-2 py-1 rounded-md bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border border-emerald-500/20 text-xs font-semibold shrink-0 whitespace-nowrap">
           <Activity className={cn("h-3.5 w-3.5 shrink-0", hasLiveSpeed && "animate-pulse")} />
@@ -525,33 +552,6 @@ export function DashboardHeader() {
         </div>
 
         <div className="w-px h-4 bg-border shrink-0 hidden sm:block" />
-
-        <div className="flex items-center gap-0.5">
-          <Button
-            variant="ghost"
-            size="icon-sm"
-            className="text-muted-foreground hover:text-foreground"
-            title={resolvedTheme === "dark" ? "Switch to Light Theme" : "Switch to Dark Theme"}
-            aria-label={resolvedTheme === "dark" ? "Switch to Light Theme" : "Switch to Dark Theme"}
-            onClick={() => void setTheme(resolvedTheme === "dark" ? "light" : "dark")}
-          >
-            {resolvedTheme === "dark" ? <Sun className="h-3.5 w-3.5" /> : <Moon className="h-3.5 w-3.5" />}
-          </Button>
-
-          <Button
-            variant="ghost"
-            size="icon-sm"
-            className={cn(
-              "transition-colors",
-              isPlayfulMode ? "text-primary bg-primary/10 hover:bg-primary/20" : "text-muted-foreground hover:text-foreground"
-            )}
-            title={isPlayfulMode ? "Disable Playful Mode" : "Enable Playful Mode 🐾"}
-            aria-label={isPlayfulMode ? "Disable Playful Mode" : "Enable Playful Mode"}
-            onClick={togglePlayfulMode}
-          >
-            <Cat className="h-3.5 w-3.5" />
-          </Button>
-        </div>
 
         <Button
           size="sm"

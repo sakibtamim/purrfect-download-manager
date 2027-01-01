@@ -151,10 +151,10 @@ export function DownloadTable({ downloads }: DownloadTableProps) {
         <thead className="bg-muted/40 text-muted-foreground border-b border-border font-medium select-none">
           <tr>
             <th className="py-2 px-3 w-auto min-w-0">File Name</th>
-            <th className="py-2 px-2 w-[74px]">Size</th>
+            <th className="py-2 px-2 w-[74px] hidden md:table-cell">Size</th>
             <th className="py-2 px-2 w-[90px] sm:w-[98px]">Progress</th>
             <th className="py-2 px-2 w-[88px] sm:w-[96px]">Speed</th>
-            <th className="py-2 px-2 w-[56px] sm:w-[64px] hidden sm:table-cell">ETA</th>
+            <th className="py-2 px-2 w-[56px] sm:w-[64px] hidden lg:table-cell">ETA</th>
             <th className="py-2 px-2 w-[90px] sm:w-[96px]">Status</th>
             <th className="py-2 pl-1 pr-2 w-[112px] sm:w-[120px] text-right">Actions</th>
           </tr>
@@ -215,7 +215,7 @@ export function DownloadTable({ downloads }: DownloadTableProps) {
                 </td>
 
                 {/* Size */}
-                <td className="py-1.5 px-2 w-[74px] text-muted-foreground whitespace-nowrap">
+                <td className="py-1.5 px-2 w-[74px] text-muted-foreground whitespace-nowrap hidden md:table-cell">
                   {formatBytes(completedLength, 1)}
                   {totalLength > 0 && (
                     <span className="text-muted-foreground/60 text-[11px] block">
@@ -258,7 +258,7 @@ export function DownloadTable({ downloads }: DownloadTableProps) {
                 </td>
 
                 {/* ETA */}
-                <td className="py-1.5 px-2 w-[56px] sm:w-[64px] whitespace-nowrap text-muted-foreground font-mono text-[11px] hidden sm:table-cell">
+                <td className="py-1.5 px-2 w-[56px] sm:w-[64px] whitespace-nowrap text-muted-foreground font-mono text-[11px] hidden lg:table-cell">
                   {etaStr}
                 </td>
 

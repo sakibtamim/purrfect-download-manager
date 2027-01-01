@@ -431,7 +431,7 @@ export function DiagnosticsCard({
                 <p className="text-[11px] text-muted-foreground">
                   {report.nativeMessaging.registered
                     ? "Browser integration ready"
-                    : "Enable in Extension tab"}
+                    : "Set up in Extension tab"}
                 </p>
               </div>
             </div>

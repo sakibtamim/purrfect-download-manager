@@ -187,7 +187,7 @@ describe("DiagnosticsCard", () => {
     expect(html).toContain("Offline");
     expect(html).toContain("RPC port failed to bind");
     expect(html).toContain("Not set up");
-    expect(html).toContain("Enable in Extension tab");
+    expect(html).toContain("Set up in Extension tab");
     expect(html).toContain("Not found on this device");
     expect(html).toContain('aria-label="Copy aria2c path"');
     expect(html).not.toContain('aria-label="Copy deno path"');

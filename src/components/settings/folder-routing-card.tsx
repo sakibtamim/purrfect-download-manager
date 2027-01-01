@@ -5,6 +5,8 @@ import { open } from "@tauri-apps/plugin-dialog";
 import {
   AlertCircle,
   AlertTriangle,
+  ChevronDown,
+  ChevronRight,
   FolderGit2,
   FolderOpen,
   Plus,
@@ -83,6 +85,7 @@ export function FolderRoutingCard() {
   const [newMatchType, setNewMatchType] = useState<FolderRuleMatchType>("domain");
   const [newPattern, setNewPattern] = useState("");
   const [newTargetDir, setNewTargetDir] = useState("");
+  const [advancedOpen, setAdvancedOpen] = useState(false);
 
   const configuredPaths = useMemo(() => {
     const set = new Set<string>();
@@ -319,7 +322,7 @@ export function FolderRoutingCard() {
             const offlineReason = currentDir ? visibleInvalidPaths[currentDir] : undefined;
             return (
               <div key={category} className="flex items-center gap-2">
-                <span className="w-20 shrink-0 text-xs font-medium text-foreground">
+                <span className="w-28 shrink-0 text-xs font-medium text-foreground">
                   {CATEGORY_LABELS[category]}
                 </span>
                 <Input
@@ -367,8 +370,33 @@ export function FolderRoutingCard() {
         </div>
       </div>
 
+      {/* Advanced routing & naming disclosure */}
+      <div className="pt-2 border-t border-border/50 space-y-2.5">
+        <button
+          type="button"
+          onClick={() => setAdvancedOpen((prev) => !prev)}
+          aria-expanded={advancedOpen}
+          aria-controls="folder-routing-advanced"
+          className="inline-flex items-center gap-1.5 rounded-md px-1 py-0.5 text-xs font-medium text-muted-foreground hover:text-foreground hover:bg-muted/50 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        >
+          {advancedOpen ? (
+            <ChevronDown className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+          ) : (
+            <ChevronRight className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+          )}
+          <span>Advanced routing &amp; naming</span>
+          {(folderRules.length > 0 || Boolean(filenameTemplate)) && (
+            <span className="text-[10px] text-muted-foreground/80">
+              ({folderRules.length} rule{folderRules.length === 1 ? "" : "s"}
+              {filenameTemplate ? " · template set" : ""})
+            </span>
+          )}
+        </button>
+
+      {advancedOpen && (
+      <div id="folder-routing-advanced" className="space-y-3">
       {/* Custom Domain & Extension Rules */}
-      <div className="space-y-2 pt-2 border-t border-border/50">
+      <div className="space-y-2">
         <Label className="text-[11px] font-medium text-muted-foreground uppercase tracking-wide">
           Custom Routing Rules
         </Label>
@@ -559,6 +587,9 @@ export function FolderRoutingCard() {
             ))}
           </div>
         )}
+      </div>
+      </div>
+      )}
       </div>
 
       {error && (

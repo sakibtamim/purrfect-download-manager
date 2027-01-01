@@ -13,7 +13,7 @@ import { DriveQuickPicker } from "@/components/drive-quick-picker";
 import { BandwidthScheduleCard } from "@/components/settings/bandwidth-schedule-card";
 import { FolderRoutingCard } from "@/components/settings/folder-routing-card";
 import { ProxyRoutingCard } from "@/components/settings/proxy-routing-card";
-import { ExtensionBridgeCard } from "@/components/settings/extension-bridge-card";
+import { ExtensionBridgeStatusBadge } from "@/components/settings/extension-bridge-card";
 import { DiagnosticsCard } from "@/components/settings/diagnostics-card";
 import { KeyboardShortcutsCard } from "@/components/settings/keyboard-shortcuts-card";
 import {
@@ -78,6 +78,8 @@ export default function SettingsPage() {
     setShowTaskbarProgress,
     autoOpenProgressWindow,
     setAutoOpenProgressWindow,
+    showCompletionDialog,
+    setShowCompletionDialog,
   } = useDownloadStore();
 
   const { theme, setTheme } = useThemeStore();
@@ -353,6 +355,23 @@ export default function SettingsPage() {
 
                 <div className="flex items-center justify-between py-2">
                   <div className="space-y-0.5">
+                    <Label htmlFor="show-completion-dialog" className="text-xs font-medium text-foreground cursor-pointer">
+                      Show dialog when download completes
+                    </Label>
+                    <p className="text-[11px] text-muted-foreground">
+                      Open a summary window with file actions after a download finishes.
+                    </p>
+                  </div>
+                  <Switch
+                    id="show-completion-dialog"
+                    checked={showCompletionDialog}
+                    onCheckedChange={(checked) => void setShowCompletionDialog(checked)}
+                    aria-label="Toggle completion dialog"
+                  />
+                </div>
+
+                <div className="flex items-center justify-between py-2">
+                  <div className="space-y-0.5">
                     <Label htmlFor="close-to-tray" className="text-xs font-medium text-foreground cursor-pointer">Close to System Tray</Label>
                     <p className="text-[11px] text-muted-foreground">Keep app running in system tray when close button (✕) is clicked.</p>
                   </div>
@@ -550,12 +569,13 @@ export default function SettingsPage() {
           <>
             {/* Browser Integration */}
             <section className="bg-card/70 border border-border rounded-xl p-3.5 space-y-3">
-              <div className="flex items-center justify-between">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-2 text-sky-500 dark:text-sky-400">
                   <Globe className="h-4 w-4" />
                   <h2 className="text-xs font-semibold uppercase tracking-wider text-foreground">
                     Browser Companion Extension
                   </h2>
+                  <ExtensionBridgeStatusBadge />
                 </div>
 
                 <div role="tablist" aria-label="Browser Companion Instructions" className="flex items-center bg-muted/60 p-0.5 rounded-lg border border-border h-7">
@@ -619,9 +639,6 @@ export default function SettingsPage() {
                 )}
               </div>
             </section>
-
-            {/* Native Messaging Bridge */}
-            <ExtensionBridgeCard />
           </>
         )}
 

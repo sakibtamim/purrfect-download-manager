@@ -200,8 +200,8 @@ export function getStatusText(status: string, options: StatusTextOptions = {}): 
     case "muxing":
       if (variant === "card") {
         return muxProgress !== undefined
-          ? `Merging Audio & Video (${muxProgress}%)... 🎬`
-          : "Merging Audio & Video... 🎬";
+          ? `Merging Audio & Video (${muxProgress}%)...`
+          : "Merging Audio & Video...";
       }
       return "Merging";
     case "active":

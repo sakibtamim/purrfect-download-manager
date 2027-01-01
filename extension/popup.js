@@ -238,7 +238,7 @@ document.addEventListener("DOMContentLoaded", async () => {
     : [];
 
   interceptToggle.checked = data[STORAGE_KEYS.ENABLED] !== false;
-  overlayToggle.checked = chipEnabled || mediaEnabled;
+  overlayToggle.checked = chipEnabled;
   mediaOverlayToggle.checked = mediaEnabled;
 
   updateMutedUi();
@@ -267,20 +267,11 @@ document.addEventListener("DOMContentLoaded", async () => {
   });
 
   overlayToggle.addEventListener("change", (e) => {
-    const enabled = e.target.checked;
-    mediaOverlayToggle.checked = enabled;
-    chrome.storage.local.set({
-      [STORAGE_KEYS.FLOATING_CHIP_ENABLED]: enabled,
-      [STORAGE_KEYS.MEDIA_OVERLAY_ENABLED]: enabled,
-    });
+    chrome.storage.local.set({ [STORAGE_KEYS.FLOATING_CHIP_ENABLED]: e.target.checked });
   });
 
   mediaOverlayToggle.addEventListener("change", (e) => {
-    const enabled = e.target.checked;
-    chrome.storage.local.set({ [STORAGE_KEYS.MEDIA_OVERLAY_ENABLED]: enabled });
-    if (enabled && !overlayToggle.checked) {
-      overlayToggle.checked = true;
-    }
+    chrome.storage.local.set({ [STORAGE_KEYS.MEDIA_OVERLAY_ENABLED]: e.target.checked });
   });
 
   // Reset muted sites

@@ -27,7 +27,7 @@ export const CATEGORY_LABELS: Record<RoutableCategory, string> = {
   media: 'Media',
   documents: 'Documents',
   archives: 'Archives',
-  other: 'Other',
+  other: 'Other (fallback)',
 };
 
 export interface ResolveTargetDownloadDirInput {
