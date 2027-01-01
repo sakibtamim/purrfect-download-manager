@@ -90,17 +90,22 @@ for (var i = 0; i < workspace.windowList().length; i++) {
     }
 }
 "#;
+            static RAISE_SCRIPT_COUNTER: std::sync::atomic::AtomicU64 =
+                std::sync::atomic::AtomicU64::new(0);
             let runtime_dir = std::env::var("XDG_RUNTIME_DIR")
                 .ok() // agyis: no-mutant
                 .map(std::path::PathBuf::from) // agyis: no-mutant
                 .filter(|p| p.is_dir()) // agyis: no-mutant
                 .unwrap_or_else(std::env::temp_dir); // agyis: no-mutant
-            let temp_path = runtime_dir.join(format!("pdm_raise_{}.js", std::process::id()));
+            let seq = RAISE_SCRIPT_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let temp_path = runtime_dir.join(format!("pdm_raise_{}_{}.js", std::process::id(), seq));
 
-            // Use atomic create_new to eliminate symlink race conditions in shared temp directories
+            // Use atomic create_new with 0o600 mode to eliminate symlink races and restrict access
+            use std::os::unix::fs::OpenOptionsExt;
             let write_result = fs::OpenOptions::new()
                 .write(true) // agyis: no-mutant
                 .create_new(true) // agyis: no-mutant
+                .mode(0o600) // agyis: no-mutant
                 .open(&temp_path) // agyis: no-mutant
                 .and_then(|mut f| {
                     use std::io::Write;

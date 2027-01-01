@@ -613,13 +613,24 @@ struct ForwarderInstance {
 impl ForwarderInstance {
     fn shutdown(&mut self) {
         self.shutdown.store(true, Ordering::Release);
-        // Unblock TcpListener::accept immediately via loopback connect.
+        // Unblock TcpListener::accept immediately via loopback connect (best-effort).
         let _ = TcpStream::connect_timeout(
             &SocketAddr::from(([127, 0, 0, 1], self.port)),
             Duration::from_millis(100),
         );
         if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            while !handle.is_finished() && std::time::Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(5));
+            }
+            if handle.is_finished() {
+                let _ = handle.join();
+            } else {
+                log::warn!(
+                    "Proxy forwarder thread on port {} did not exit within shutdown timeout",
+                    self.port
+                );
+            }
         }
     }
 }
@@ -854,10 +865,23 @@ fn handle_forwarder_connection(
         let (Ok(mut c_read), Ok(mut u_write)) = (client.try_clone(), upstream.try_clone()) else {
             return;
         };
-        let t1 = thread::spawn(move || {
-            let _ = io::copy(&mut c_read, &mut u_write);
-            let _ = u_write.shutdown(std::net::Shutdown::Write);
-        });
+        let t1 = match thread::Builder::new()
+            .name("pdm-proxy-fwd-copy".to_string())
+            .spawn(move || {
+                let _ = io::copy(&mut c_read, &mut u_write);
+                let _ = u_write.shutdown(std::net::Shutdown::Write);
+            }) {
+            Ok(h) => h,
+            Err(err) => {
+                log::warn!(
+                    "Failed to spawn proxy forwarder CONNECT copy thread: {}",
+                    err
+                );
+                let _ = client.shutdown(std::net::Shutdown::Both);
+                let _ = upstream.shutdown(std::net::Shutdown::Both);
+                return;
+            }
+        };
         let _ = io::copy(&mut upstream, &mut client);
         let _ = client.shutdown(std::net::Shutdown::Write);
         let _ = t1.join();
@@ -868,10 +892,20 @@ fn handle_forwarder_connection(
         let (Ok(mut c_read), Ok(mut u_write)) = (client.try_clone(), upstream.try_clone()) else {
             return;
         };
-        let t1 = thread::spawn(move || {
-            let _ = io::copy(&mut c_read, &mut u_write);
-            let _ = u_write.shutdown(std::net::Shutdown::Write);
-        });
+        let t1 = match thread::Builder::new()
+            .name("pdm-proxy-fwd-copy".to_string())
+            .spawn(move || {
+                let _ = io::copy(&mut c_read, &mut u_write);
+                let _ = u_write.shutdown(std::net::Shutdown::Write);
+            }) {
+            Ok(h) => h,
+            Err(err) => {
+                log::warn!("Failed to spawn proxy forwarder copy thread: {}", err);
+                let _ = client.shutdown(std::net::Shutdown::Both);
+                let _ = upstream.shutdown(std::net::Shutdown::Both);
+                return;
+            }
+        };
         let _ = io::copy(&mut upstream, &mut client);
         let _ = client.shutdown(std::net::Shutdown::Write);
         let _ = t1.join();
@@ -881,6 +915,9 @@ fn handle_forwarder_connection(
 fn spawn_forwarder(proxy: &ResolvedProxy, revision: u64) -> Result<ForwarderInstance, String> {
     let listener = TcpListener::bind("127.0.0.1:0")
         .map_err(|e| format!("Failed to bind loopback proxy forwarder: {}", e))?;
+    listener
+        .set_nonblocking(true)
+        .map_err(|e| format!("Failed to configure non-blocking forwarder listener: {}", e))?;
     let port = listener
         .local_addr()
         .map_err(|e| format!("Failed to read forwarder port: {}", e))?
@@ -906,15 +943,29 @@ fn spawn_forwarder(proxy: &ResolvedProxy, revision: u64) -> Result<ForwarderInst
     let handle = thread::Builder::new()
         .name(format!("pdm-proxy-fwd-{}", proxy.id))
         .spawn(move || {
-            for incoming in listener.incoming() {
+            loop {
                 if shutdown_for_thread.load(Ordering::Acquire) {
                     break;
                 }
-                let Ok(stream) = incoming else {
-                    continue;
+                let stream = match listener.accept() {
+                    Ok((s, _)) => s,
+                    Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(20));
+                        continue;
+                    }
+                    Err(_) => {
+                        if shutdown_for_thread.load(Ordering::Acquire) {
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(10));
+                        continue;
+                    }
                 };
                 if shutdown_for_thread.load(Ordering::Acquire) {
                     break;
+                }
+                if stream.set_nonblocking(false).is_err() {
+                    continue;
                 }
                 if active_conns.load(Ordering::Acquire) >= MAX_CONCURRENT_FORWARDER_CONNS {
                     continue;
@@ -1896,5 +1947,23 @@ mod tests {
             .unwrap_err();
         assert!(err.contains("Proxy configuration changed"));
         assert!(state.forwarders.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_forwarder_shutdown_exits_promptly_without_hanging() {
+        let proxy = ResolvedProxy {
+            id: "shutdown-test".to_string(),
+            protocol: ProxyProtocol::Http,
+            host: "127.0.0.1".to_string(),
+            port: 9,
+            username: None,
+            password: None,
+            allow_local_proxy: true,
+        };
+        let mut instance = spawn_forwarder(&proxy, 1).expect("spawn");
+        let start = std::time::Instant::now();
+        instance.shutdown();
+        assert!(instance.handle.is_none());
+        assert!(start.elapsed() < Duration::from_secs(1));
     }
 }

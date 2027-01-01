@@ -1761,7 +1761,7 @@ async fn run_command_streaming_once(
     let wd_registry = registry.cloned();
     let wd_task_id = task_id.to_string();
     let wd_local_slot = local_child_slot.clone();
-    let _ = std::thread::Builder::new()
+    if let Err(err) = std::thread::Builder::new()
         .name("pdm-sidecar-stall-watchdog".to_string())
         .spawn(move || {
             let poll = Duration::from_secs(1).min(idle_timeout);
@@ -1788,7 +1788,30 @@ async fn run_command_streaming_once(
                     break;
                 }
             }
-        });
+        })
+    {
+        log::warn!(
+            "Failed to spawn sidecar stall watchdog for {} ({}): {}",
+            label,
+            task_id,
+            err
+        );
+        if let (Some(reg), Some(tok)) = (registry, reg_token) {
+            if let Some(c) = reg.take_child_for_token(task_id, tok) {
+                kill_child_process_tree(c);
+            }
+        } else if let Some(slot) = local_child_slot {
+            if let Ok(mut guard) = slot.lock() {
+                if let Some(c) = guard.take() {
+                    kill_child_process_tree(c);
+                }
+            }
+        }
+        return Err(format!(
+            "Failed to start stall watchdog for {}: {}",
+            label, err
+        ));
+    }
 
     let mut stdout = String::new();
     let mut stderr = String::new();
@@ -1916,6 +1939,17 @@ fn kill_child_process_tree(child: tauri_plugin_shell::process::CommandChild) {
     #[cfg(target_os = "linux")]
     let descendants = collect_linux_descendant_pids(child.pid());
 
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        let root_pid = child.pid();
+        if root_pid > 1 {
+            // Best-effort descendant cleanup on non-Linux Unix (e.g., macOS) where /proc is unavailable.
+            let _ = std::process::Command::new("pkill")
+                .args(["-KILL", "-P", &root_pid.to_string()])
+                .status();
+        }
+    }
+
     let _ = child.kill();
 
     #[cfg(target_os = "linux")]
@@ -1929,6 +1963,35 @@ fn kill_child_process_tree(child: tauri_plugin_shell::process::CommandChild) {
             }
         }
     }
+}
+
+fn wait_for_signal_or_deadline(
+    signal: &(std::sync::Mutex<bool>, std::sync::Condvar),
+    timeout: Duration,
+) -> bool {
+    let deadline = Instant::now() + timeout;
+    let (lock, cvar) = signal;
+    let mut guard = match lock.lock() {
+        Ok(g) => g,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    while !*guard {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return false;
+        };
+        let (next_guard, wait_res) = match cvar.wait_timeout(guard, remaining) {
+            Ok(res) => res,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard = next_guard;
+        if *guard {
+            return true;
+        }
+        if wait_res.timed_out() && Instant::now() >= deadline {
+            return false;
+        }
+    }
+    true
 }
 
 enum BufferedEvent {
@@ -1967,20 +2030,11 @@ async fn run_command_buffered_once(
     let watchdog_child = Arc::clone(&child_slot);
     let watchdog_timed_out = Arc::clone(&timed_out);
     let watchdog_sig = Arc::clone(&watchdog_signal);
-    let watchdog_tx = event_tx;
-    let _ = std::thread::Builder::new()
+    let watchdog_tx = event_tx.clone();
+    if let Err(err) = std::thread::Builder::new()
         .name("pdm-sidecar-watchdog".to_string())
         .spawn(move || {
-            let (lock, cvar) = &*watchdog_sig;
-            let guard = match lock.lock() {
-                Ok(g) => g,
-                Err(poisoned) => poisoned.into_inner(),
-            };
-            let (done_guard, _) = match cvar.wait_timeout(guard, BUFFERED_COMMAND_TIMEOUT) {
-                Ok(res) => res,
-                Err(poisoned) => poisoned.into_inner(),
-            };
-            if !*done_guard {
+            if !wait_for_signal_or_deadline(&watchdog_sig, BUFFERED_COMMAND_TIMEOUT) {
                 watchdog_timed_out.store(true, Ordering::Release);
                 if let Ok(mut slot) = watchdog_child.lock() {
                     if let Some(c) = slot.take() {
@@ -1989,7 +2043,24 @@ async fn run_command_buffered_once(
                 }
                 let _ = watchdog_tx.blocking_send(BufferedEvent::Timeout);
             }
-        });
+        })
+    {
+        log::warn!(
+            "Failed to spawn sidecar watchdog thread for {}: {}",
+            label,
+            err
+        );
+        if let Ok(mut slot) = child_slot.lock() {
+            if let Some(c) = slot.take() {
+                kill_child_process_tree(c);
+            }
+        }
+        drop(event_tx);
+        drop(event_rx);
+        forwarder.abort();
+        return Err(format!("Failed to start watchdog for {}: {}", label, err));
+    }
+    drop(event_tx);
 
     let mut stdout = Vec::new();
     let mut stderr = String::new();
@@ -3723,5 +3794,30 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_wait_for_signal_or_deadline() {
+        use std::sync::{Condvar, Mutex};
+
+        let signal = Arc::new((Mutex::new(false), Condvar::new()));
+        let start = Instant::now();
+        let completed = wait_for_signal_or_deadline(&signal, Duration::from_millis(60));
+        assert!(!completed);
+        assert!(start.elapsed() >= Duration::from_millis(50));
+
+        let sig_for_thread = Arc::clone(&signal);
+        let notifier = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            let (lock, cvar) = &*sig_for_thread;
+            let mut done = lock.lock().unwrap();
+            *done = true;
+            cvar.notify_all();
+        });
+        assert!(wait_for_signal_or_deadline(&signal, Duration::from_secs(2)));
+        notifier.join().unwrap();
+
+        // Already signaled returns immediately.
+        assert!(wait_for_signal_or_deadline(&signal, Duration::from_millis(1)));
     }
 }
