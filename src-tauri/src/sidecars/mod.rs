@@ -204,11 +204,7 @@ pub(crate) fn sanitize_filesystem_filename(raw: &str) -> Result<String, String> 
 pub(crate) fn sanitize_sidecar_filename(raw: &str) -> Result<String, String> {
     let fs_name = sanitize_filesystem_filename(raw)?;
     // Escape '%' so yt-dlp does not interpret %(...)s output template directives.
-    let escaped = fs_name.replace('%', "%%");
-    if escaped.len() > 255 {
-        return Err("Output filename exceeds 255 bytes".to_string());
-    }
-    Ok(escaped)
+    Ok(fs_name.replace('%', "%%"))
 }
 
 pub(crate) fn resolve_ytdlp_download_filename(filename: Option<&str>) -> Result<String, String> {

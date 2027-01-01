@@ -112,7 +112,7 @@ export function DashboardHeader() {
     aria2Client
       .getGlobalOption()
       .then((opts) => {
-        if (!isMounted || !opts) return;
+        if (!isMounted || !opts || document.activeElement === limitInputRef.current) return;
         const raw = opts["max-overall-download-limit"];
         if (typeof raw === "string") {
           const bytes = parseInt(raw, 10);
@@ -563,6 +563,16 @@ export function DashboardHeader() {
               const normalized = isNaN(kb) || kb <= 0 ? "" : String(kb);
               setLimitInput(normalized);
               if (normalized === limitOnFocusRef.current) {
+                if (
+                  schedulerStatus &&
+                  schedulerStatus.windowKey !== "disabled" &&
+                  schedulerStatus.action !== "pause_queue"
+                ) {
+                  const syncedVal =
+                    schedulerStatus.limitKbps > 0 ? String(schedulerStatus.limitKbps) : "";
+                  setLimitInput(syncedVal);
+                  limitOnFocusRef.current = syncedVal;
+                }
                 return;
               }
               limitOnFocusRef.current = normalized;

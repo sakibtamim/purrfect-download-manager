@@ -300,9 +300,22 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
 
   const respondAsync = (promise, fallbackError) => {
-    promise
-      .then((res) => sendResponse(res))
-      .catch((err) => sendResponse({ ok: false, error: err?.message || fallbackError }));
+    promise.then(
+      (res) => {
+        try {
+          sendResponse(res);
+        } catch {
+          // Receiver disconnected before response could be delivered.
+        }
+      },
+      (err) => {
+        try {
+          sendResponse({ ok: false, error: err?.message || fallbackError });
+        } catch {
+          // Receiver disconnected before error response could be delivered.
+        }
+      }
+    );
     return true;
   };
 

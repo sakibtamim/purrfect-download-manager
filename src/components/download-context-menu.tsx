@@ -283,7 +283,10 @@ export function DownloadContextMenu({
       onCloseRef.current();
     };
 
-    const handleScroll = () => {
+    const handleScroll = (e: Event) => {
+      if (menuRef.current && e.target instanceof Node && menuRef.current.contains(e.target)) {
+        return;
+      }
       onCloseRef.current();
     };
 

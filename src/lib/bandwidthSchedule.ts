@@ -126,13 +126,13 @@ export function normalizeBandwidthSchedule(raw: unknown): BandwidthScheduleConfi
         typeof r.endMin === 'number' && Number.isFinite(r.endMin)
           ? Math.max(0, Math.min(1439, Math.round(r.endMin)))
           : 0;
-      const limitKbps =
+      const roundedLimit =
         action === 'limit' &&
         typeof r.limitKbps === 'number' &&
-        Number.isFinite(r.limitKbps) &&
-        r.limitKbps > 0
+        Number.isFinite(r.limitKbps)
           ? Math.round(r.limitKbps)
           : undefined;
+      const limitKbps = roundedLimit !== undefined && roundedLimit > 0 ? roundedLimit : undefined;
       const label = typeof r.label === 'string' && r.label.trim() ? r.label.trim() : undefined;
       const id = typeof r.id === 'string' ? r.id.trim() : '';
       if (!id || seenIds.has(id) || days.length === 0) continue;

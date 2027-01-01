@@ -116,6 +116,7 @@ describe('bandwidthSchedule helpers', () => {
         { id: '', days: [1], startMin: 0, endMin: 60, action: 'unlimited' },
         { id: 'empty-days', days: [], startMin: 0, endMin: 60, action: 'unlimited' },
         { id: 'bad-limit', days: [1], startMin: 0, endMin: 60, action: 'limit', limitKbps: 0 },
+        { id: 'tiny-limit', days: [1], startMin: 0, endMin: 60, action: 'limit', limitKbps: 0.4 },
         { id: 'good-1', days: [1, 3], startMin: 540, endMin: 1020, action: 'limit', limitKbps: 250, label: 'Work' },
         { id: 'good-1', days: [2], startMin: 0, endMin: 60, action: 'pause_queue', label: 'Duplicate' },
         { id: 'good-2', days: [0, 6], startMin: 0, endMin: 1439, action: 'unlimited', label: 'Weekend' },

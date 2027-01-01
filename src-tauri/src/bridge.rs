@@ -32,9 +32,20 @@ fn validate_optional_checksum(val: &Value) -> Option<Value> {
             return None;
         }
     }
-    let raw_algo = obj.get("algorithm")?.as_str()?;
-    let algo = raw_algo.trim().to_ascii_lowercase().replace('-', "");
-    let expected_len = expected_checksum_hex_len(&algo)?;
+    let raw_algo = obj.get("algorithm")?.as_str()?.trim();
+    if raw_algo.len() > 16 {
+        return None;
+    }
+    let algo = match raw_algo.to_ascii_lowercase().as_str() {
+        "md5" => "md5",
+        "sha1" | "sha-1" => "sha1",
+        "sha224" | "sha-224" => "sha224",
+        "sha256" | "sha-256" => "sha256",
+        "sha384" | "sha-384" => "sha384",
+        "sha512" | "sha-512" => "sha512",
+        _ => return None,
+    };
+    let expected_len = expected_checksum_hex_len(algo)?;
 
     let raw_digest = obj.get("digest")?.as_str()?.trim();
     if raw_digest.len() != expected_len || !raw_digest.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -42,7 +53,7 @@ fn validate_optional_checksum(val: &Value) -> Option<Value> {
     }
 
     let mut clean = serde_json::Map::new();
-    clean.insert("algorithm".to_string(), Value::String(algo));
+    clean.insert("algorithm".to_string(), Value::String(algo.to_string()));
     clean.insert(
         "digest".to_string(),
         Value::String(raw_digest.to_ascii_lowercase()),
@@ -50,24 +61,24 @@ fn validate_optional_checksum(val: &Value) -> Option<Value> {
 
     if let Some(src_val) = obj.get("source") {
         if !src_val.is_null() {
-            let src = src_val.as_str()?.trim();
-            if src.is_empty()
-                || src.len() > MAX_CHECKSUM_SOURCE_BYTES
-                || src.chars().any(|c| c.is_control())
-            {
+            let raw_src = src_val.as_str()?;
+            if raw_src.chars().any(|c| c.is_control()) {
                 return None;
             }
-            clean.insert("source".to_string(), Value::String(src.to_string()));
+            let src = raw_src.trim();
+            if src.len() > MAX_CHECKSUM_SOURCE_BYTES {
+                return None;
+            }
+            if !src.is_empty() {
+                clean.insert("source".to_string(), Value::String(src.to_string()));
+            }
         }
     }
 
     if let Some(ts_val) = obj.get("timestamp") {
         if !ts_val.is_null() {
-            let n = ts_val.as_f64()?;
-            if !n.is_finite() || n < 0.0 {
-                return None;
-            }
-            clean.insert("timestamp".to_string(), ts_val.clone());
+            let n = ts_val.as_u64()?;
+            clean.insert("timestamp".to_string(), Value::Number(n.into()));
         }
     }
 
@@ -537,14 +548,35 @@ mod tests {
             );
         }
 
+        // Empty trimmed source simply omits optional source while keeping valid checksum
+        let empty_src = validate_download_payload_value(&serde_json::json!({
+            "url": "https://example.com/file.bin",
+            "checksum": {
+                "algorithm": "sha256",
+                "digest": "a".repeat(64),
+                "source": "   "
+            }
+        }))
+        .unwrap();
+        let cs = empty_src
+            .as_object()
+            .unwrap()
+            .get("checksum")
+            .expect("empty source must not drop valid checksum")
+            .as_object()
+            .unwrap();
+        assert!(!cs.contains_key("source"));
+
         // Invalid checksums are cleanly dropped without failing the download payload
         let invalid_cases = [
             serde_json::json!({ "algorithm": "crc32", "digest": "deadbeef" }),
+            serde_json::json!({ "algorithm": "s-h-a-2-5-6", "digest": "a".repeat(64) }),
             serde_json::json!({ "algorithm": "sha256", "digest": "a".repeat(63) }),
             serde_json::json!({ "algorithm": "sha256", "digest": format!("{}g", "a".repeat(63)) }),
             serde_json::json!({ "algorithm": "md5", "digest": "a".repeat(32), "extra": true }),
             serde_json::json!({ "algorithm": "md5", "digest": "a".repeat(32), "source": "x".repeat(MAX_CHECKSUM_SOURCE_BYTES + 1) }),
             serde_json::json!({ "algorithm": "md5", "digest": "a".repeat(32), "timestamp": -1 }),
+            serde_json::json!({ "algorithm": "md5", "digest": "a".repeat(32), "timestamp": 1.5 }),
             serde_json::json!("not-an-object"),
         ];
         for bad in invalid_cases {

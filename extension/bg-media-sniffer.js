@@ -178,6 +178,9 @@
           const existing = hydrated.get(tabId);
           if (!existing) {
             hydrated.set(tabId, liveBucket);
+          } else if (existing.url && liveBucket.url && existing.url !== liveBucket.url) {
+            hydrated.delete(tabId);
+            hydrated.set(tabId, liveBucket);
           } else {
             const mergedStreams = new Map(existing.streams);
             for (const [key, entry] of liveBucket.streams) {
@@ -683,14 +686,14 @@
         const hasUrl = typeof changeInfo.url === "string";
         const isLoading = changeInfo.status === "loading";
         if (!hydrationDone && (hasUrl || isLoading)) {
-          clearedDuringHydration.add(tabId);
           const bucket = tabBuckets.get(tabId);
+          const nextBase = hasUrl ? stripUrlHash(changeInfo.url) : "";
+          if (hasUrl && !isLoading && bucket && bucket.url === nextBase) {
+            return;
+          }
+          clearedDuringHydration.add(tabId);
           if (bucket) {
-            if (hasUrl) {
-              resetBucketForUrl(tabId, bucket, stripUrlHash(changeInfo.url));
-            } else {
-              resetBucketForUrl(tabId, bucket, "");
-            }
+            resetBucketForUrl(tabId, bucket, nextBase);
           } else {
             schedulePersistBuckets();
           }

@@ -966,4 +966,120 @@ describe('MV3 session persistence for hash cache and iframe mute host', () => {
     expect(typeof valid?.timestamp).toBe('number');
     expect((valid?.timestamp as number) >= 0).toBe(true);
   });
+
+  it('replaces persisted bucket when live bucket URL differs during hydration', async () => {
+    let resolveSessionGet: ((val: Record<string, unknown>) => void) | undefined;
+    const chromeMock = {
+      runtime: {},
+      storage: {
+        session: {
+          get: () => new Promise<Record<string, unknown>>((resolve) => {
+            resolveSessionGet = resolve;
+          }),
+          set: async () => {},
+        },
+      },
+    };
+
+    const code = fs.readFileSync(path.join(EXTENSION_DIR, 'bg-media-sniffer.js'), 'utf8');
+    const sandbox: Record<string, unknown> = {
+      URL, Date, Math, Number, Map, Set, Array, Object, String, Boolean, RegExp, Promise,
+      decodeURIComponent, setTimeout: () => 0, clearTimeout: () => {}, console,
+      chrome: chromeMock,
+    };
+    sandbox.globalThis = sandbox;
+    vm.runInNewContext(code, sandbox, { filename: 'bg-media-sniffer.js' });
+    const sniffer = sandbox.__pdmBg as Record<string, (...args: unknown[]) => unknown>;
+
+    sniffer.processHeadersReceived({
+      tabId: 7,
+      frameId: 0,
+      documentUrl: 'https://example.com/page-b',
+      statusCode: 200,
+      url: 'https://cdn.example/page-b.mp4',
+      responseHeaders: [
+        { name: 'Content-Type', value: 'video/mp4' },
+        { name: 'Content-Length', value: '200000' },
+      ],
+    });
+
+    resolveSessionGet!({
+      pdm_sniffer_tab_buckets: [[7, {
+        url: 'https://example.com/page-a',
+        streams: [['https://cdn.example/page-a.mp4', {
+          url: 'https://cdn.example/page-a.mp4',
+          basePath: 'https://cdn.example/page-a.mp4',
+          pathname: '/page-a.mp4',
+          filename: 'page-a.mp4',
+          kind: 'video',
+          label: 'MP4',
+          contentType: 'video/mp4',
+          size: 200000,
+          isManifest: false,
+          updatedAt: Date.now() - 1000,
+        }]],
+      }]],
+    });
+
+    await sniffer.hydrateTabBuckets();
+    const streams = sniffer.getTabStreams(7) as Array<Record<string, unknown>>;
+    expect(streams.map((s) => s.url)).toEqual(['https://cdn.example/page-b.mp4']);
+  });
+
+  it('preserves live streams on hash-only URL update while hydration is pending', async () => {
+    let onUpdatedListener: ((tabId: number, changeInfo: Record<string, unknown>) => void) | undefined;
+    let resolveSessionGet: ((val: Record<string, unknown>) => void) | undefined;
+    const chromeMock = {
+      runtime: {},
+      tabs: {
+        onUpdated: {
+          addListener: (fn: (tabId: number, changeInfo: Record<string, unknown>) => void) => {
+            onUpdatedListener = fn;
+          },
+        },
+      },
+      storage: {
+        session: {
+          get: () => new Promise<Record<string, unknown>>((resolve) => {
+            resolveSessionGet = resolve;
+          }),
+          set: async () => {},
+        },
+      },
+    };
+
+    const code = fs.readFileSync(path.join(EXTENSION_DIR, 'bg-media-sniffer.js'), 'utf8');
+    const sandbox: Record<string, unknown> = {
+      URL, Date, Math, Number, Map, Set, Array, Object, String, Boolean, RegExp, Promise,
+      decodeURIComponent, setTimeout: () => 0, clearTimeout: () => {}, console,
+      chrome: chromeMock,
+    };
+    sandbox.globalThis = sandbox;
+    vm.runInNewContext(code, sandbox, { filename: 'bg-media-sniffer.js' });
+    const sniffer = sandbox.__pdmBg as Record<string, (...args: unknown[]) => unknown>;
+    sniffer.startMediaSniffer();
+
+    sniffer.processHeadersReceived({
+      tabId: 9,
+      frameId: 0,
+      documentUrl: 'https://example.com/watch',
+      statusCode: 200,
+      url: 'https://cdn.example/live.mp4',
+      responseHeaders: [
+        { name: 'Content-Type', value: 'video/mp4' },
+        { name: 'Content-Length', value: '200000' },
+      ],
+    });
+
+    onUpdatedListener?.(9, { url: 'https://example.com/watch#t=10' });
+    expect((sniffer.getTabStreams(9) as Array<Record<string, unknown>>).map((s) => s.url)).toEqual([
+      'https://cdn.example/live.mp4',
+    ]);
+
+    resolveSessionGet!({ pdm_sniffer_tab_buckets: [] });
+    await sniffer.hydrateTabBuckets();
+    expect((sniffer.getTabStreams(9) as Array<Record<string, unknown>>).map((s) => s.url)).toEqual([
+      'https://cdn.example/live.mp4',
+    ]);
+  });
 });
