@@ -80,6 +80,22 @@ Delivered across **32 atomic, independently reviewed commits** with **zero new d
 
 ---
 
+## Milestone 3.5: Stabilization, De-Slop, UX/Copy Polish & Modularization (In Progress — Branch `feat/milestone-3-5-stabilization`)
+
+Hardening, cleanup, UX/copy standardization, docs/CI sync, and targeted modularization ahead of Milestone 4.
+
+- **Phase 3.5-A (`1bb2e19`, `7209c67`) — Reliability & Runtime Hardening**: Sidecar watchdog hardening, proxy shutdown safety, platform guards, `aria2` lifecycle event handling, poll recovery, and iframe message race fix.
+- **Phase 3.5-B (`7b569ff`, `e7baa10`) — De-Slop & Dependency Hygiene**: Removed unused Tauri JS plugins and `shell:allow-open` capability, dead code, debug logs, orphan scripts, and duplicate helpers.
+- **Phase 3.5-C (`20e939b`, `7d2ca5d`) — UX & Copy Polish**: Decluttered header, fixed table overflow, improved trap toggle and settings disclosures, standardized terminology, and removed leaked engineering jargon.
+- **Phase 3.5-D — Docs, CI Workflows & Rules Sync**: Removed phantom README claims (`Site Asset Grabber`, `Google Safe Browsing`) and stale `Save Origins` instructions (`README.md`, `site/docs/index.html`, `site/extension/index.html`), synced `.agents/rules/security-standards.md` and cleanroom specs (`protocol: 2`, `running`, `download_batch.urls`, GID `1..=64` hex), added `pnpm package:extension` to `ci.yml`, and hardened `pages.yml` version regex replacement.
+- **Phase 3.5-E — Final Verification & Modularization *(Planned)***: Final modularization pass and full-branch verification gate.
+
+### Verification Baseline (Milestone 3.5)
+- **Automated Tests**: `515` Vitest tests across `52` files, `159` Rust unit tests (`cargo test --manifest-path src-tauri/Cargo.toml`).
+- **Static Quality**: Zero `cargo clippy` warnings.
+
+---
+
 ## Milestone 4: Multi-Device Sync & Cross-Platform Mobile Companions (Vision 🔭 — Low Resolution)
 
 Long-range vision exploring distributed queue management and mobile companion integration.

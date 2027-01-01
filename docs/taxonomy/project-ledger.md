@@ -36,3 +36,11 @@ Shipped **32 atomic, independently reviewed commits** (`develop..HEAD`) with **z
 ### Empirical Quality Baseline (Milestone 3)
 - **Automated Tests**: 518 Vitest tests (50/50 files) and 157 Rust tests (`0` failed, `0` ignored).
 - **Static Quality & Build**: `pnpm lint`, `pnpm typecheck`, `pnpm build` (`14/14` static pages), and `cargo clippy --manifest-path src-tauri/Cargo.toml -- -D warnings` clean.
+
+## Milestone 3.5: Stabilization, De-Slop, UX/Copy Polish & Modularization (`feat/milestone-3-5-stabilization`, In Progress)
+- **3.5-A (`1bb2e19`, `7209c67`)**: Sidecar watchdog, proxy shutdown, platform safety, `aria2` lifecycle events, poll recovery, iframe race fix.
+- **3.5-B (`7b569ff`, `e7baa10`)**: Removed unused Tauri JS plugins/`shell:allow-open`, dead code, debug logs, orphan scripts, and duplicate helpers.
+- **3.5-C (`20e939b`, `7d2ca5d`)**: Header declutter, table overflow fix, trap toggle/settings disclosures, standardized terminology, jargon removal.
+- **3.5-D**: Synced `README.md`, `site/` docs, `.agents/rules/security-standards.md`, and cleanroom specs (`protocol: 2`, `running`, `download_batch.urls`, GID `1..=64` hex); added `pnpm package:extension` to `ci.yml`; hardened `pages.yml` version regex replacement.
+- **3.5-E**: Planned modularization & final gate.
+- **Empirical Baseline**: `515` Vitest tests (`52` files), `159` Rust unit tests, zero `clippy` warnings.

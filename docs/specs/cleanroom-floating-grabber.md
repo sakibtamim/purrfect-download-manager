@@ -20,25 +20,26 @@ Every request carries a string `type` discriminator and optional `requestId` ech
 | `health` | *(none)* | Liveness probe returning app state, protocol version, and relay status. |
 | `show` | *(none)* | Raises or focuses the `"main"` desktop window. |
 | `download` | `url` (required `http:`/`https:`), `filename?`, `referrer?`, `userAgent?`, `cookies?`, `headers?`, `autoStart?` | Enqueues a single direct download. |
-| `download_batch` | `items`: non-empty array of `{ url, filename?, referrer?, headers? }` (bounded to fit `1 MiB` frame) | Enqueues multiple page-grabbed links in one frame. |
+| `download_batch` | `urls`: non-empty array of `http:`/`https:` URL strings (bounded to fit `1 MiB` frame), optional `referrer?`, `userAgent?`, `cookies?`, `headers?` | Enqueues multiple page-grabbed links in one frame. |
 | `grab_media` | `url` (required `http:`/`https:`), `pageUrl?`, `title?`, `referrer?`, `userAgent?`, `cookies?`, `mimeType?`, `isBlobFallback?` | Hands off a direct media URL or page URL (for `blob:`/MSE streams) to the media extraction engine (`yt-dlp`). |
 
-**Response Envelope**:
+**Response Envelope (`health`)**:
 ```json
 {
   "ok": true,
-  "type": "health",
-  "requestId": "req-1",
-  "data": { "version": "1", "appRunning": true, "transport": "nmh-unix" }
+  "app": "purrfect-download-manager",
+  "protocol": 2,
+  "running": true,
+  "transport": "native"
 }
 ```
-On failure: `{ "ok": false, "type": "<req.type>", "requestId": "...", "error": { "code": "<stable_code>", "message": "<safe_summary>" } }`.
+Other successful responses return `{ "ok": true }` (with `"count": <n>` for `download_batch`). On failure: `{ "ok": false, "error": "<safe_summary>" }`.
 Error codes: `INVALID_FRAME`, `FRAME_TOO_LARGE`, `INVALID_SCHEMA`, `UNSUPPORTED_SCHEME`, `RELAY_UNAVAILABLE`, `RATE_LIMITED`, `INTERNAL_ERROR`.
 
 ### 1.3 Single-Instance `0600` Unix Socket Relay
 - When the browser spawns the NMH executable, the NMH acts as a thin, stateless relay into the running desktop app over the owner-only (`0600`) Unix domain socket in a validated runtime directory (`XDG_RUNTIME_DIR` preferred; fallback to owner/mode-checked temp dir with path length `<= 100` bytes for `sun_path` safety).
 - Relay validates symlink-free directory ownership (`uid == euid` or `0`), rejects non-owner socket permissions, enforces bounded read/write timeouts, and never persists cookies or headers to disk.
-- If the desktop app is not running, `health` returns `{ "ok": true, "data": { "appRunning": false } }`; mutating commands (`show`, `download`, `download_batch`, `grab_media`) either launch the desktop app with bounded wait or return `RELAY_UNAVAILABLE` so the extension can fall back cleanly.
+- If the desktop app is not running, `health` returns `{ "ok": true, "app": "purrfect-download-manager", "protocol": 2, "running": false, "transport": "native" }`; mutating commands (`show`, `download`, `download_batch`, `grab_media`) either launch the desktop app with bounded wait or return an error so the extension can fall back cleanly.
 
 ### 1.4 Auto-Registered Browser Manifest Paths
 Desktop setup/startup writes the NMH manifest JSON (`name`, `description`, `path`, `type: "stdio"`, plus `allowed_origins` for Chromium or `allowed_extensions: ["pdm-extension@purrfecthq.com"]` for Firefox) without clobbering unrelated manifests:

@@ -33,7 +33,7 @@ Purrfect Download Manager is a cross-platform desktop application designed for h
 * **Stream Extraction & Native HLS/DASH**: Paste media or `.m3u8`/`.mpd` manifest links; PDM resolves direct streams or downloads adaptive HLS/DASH via `yt-dlp` with live progress, stall watchdog, cancel/exit cleanup, and `.part` fragment cleanup.
 * **Adaptive Stream Multiplexing & Subtitles**: Automatically detects separate video/audio tracks and manual/auto subtitles, downloading sidecar `.srt`/`.vtt` files or embedding subtitles (`mov_text`/`webvtt`/`srt`) and metadata via bundled `ffmpeg`.
 * **Opt-In Playlist & Channel Queue Picker**: Detect playlist/channel URLs and extract up to 200 items with `--flat-playlist`, quality presets, and bounded concurrent queueing.
-* **Site Asset Grabber**: Crawls web pages directly through native desktop HTTP channels to extract downloadable media, documents, and archives for batch queuing.
+* **Web Link Scanning (via Browser Extension)**: Scan downloadable media, documents, and archives from the active browser tab using the companion browser extension and queue them into PDM.
 
 ### Desktop & OS Integration
 * **Customizable Keyboard Shortcuts & Command Palette**: Cross-platform `Ctrl/Cmd+K` Command Palette, `Ctrl/Cmd+N` New Download, `Ctrl/Cmd+F` Search, `Space` Pause/Resume, `Delete` confirm-delete dialog, and layered `Escape`, with an in-app keycap recorder to rebind shortcuts.
@@ -42,7 +42,6 @@ Purrfect Download Manager is a cross-platform desktop application designed for h
 * **System Tray Service**: Runs quietly in the background with a live tray menu displaying transfer rates, queue counts, and quick pause/resume controls. Closing the main window cleanly minimizes to tray.
 * **Slide-Over Inspector**: Slide-over drawer providing chunk visualization, transfer metrics, connection statuses, and one-click file reveal in your system file manager (Explorer, Finder, xdg-open).
 * **Dual Layout Options**: High-density tabular view with zero horizontal scrolling (optimized for viewports down to `700×450`, default `920×560`) and a grid card view.
-* **Google Safe Browsing**: Optional automated threat inspection against Google Safe Browsing APIs before download staging.
 * **Desktop Notifications**: System notifications for completed, failed, or staged downloads requiring operator confirmation.
 
 ### Companion Browser Extension
@@ -129,7 +128,7 @@ The browser extension source resides in the `extension/` directory.
 
 ### Connecting the Extension with PDM
 1. Start the PDM desktop application — Native Messaging manifests for `com.purrfectsoftwareltd.pdm` are registered automatically over the local `0600` single-instance Unix socket (no localhost TCP port or pairing token required).
-2. The packaged extension ID (`jhkmpggcjoeiamjmefgeimckfjbiahdk`) is built in automatically. If you load an unpacked Chromium/Brave dev build with a different ID, add its `chrome-extension://...` origin under **Settings → Browser Extension (Native Messaging)** and click **Save Origins**.
+2. Packaged extension IDs (`jhkmpggcjoeiamjmefgeimckfjbiahdk` for Chromium and `pdm-extension@purrfecthq.com` for Firefox) are built in automatically. Check live connection status under **Settings → Extension** (`Browser Extension`).
 
 ---
 
