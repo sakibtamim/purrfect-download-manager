@@ -93,57 +93,78 @@ export function createResolveUniqueFilename(
   };
 }
 
+export const MAX_STAGED_QUEUE_ITEMS = 25;
+const RAISE_AND_NOTIFY_DEBOUNCE_MS = 1500;
+
 export function createStageActions(set: DownloadSliceSet, get: DownloadSliceGet) {
   const stagedQueue: StagedDownload[] = [];
+  let lastRaiseAt = 0;
+  let lastNotifyAt = 0;
 
   const stageDownload = async (download: StagedDownload): Promise<void> => {
-    if (get().stagedDownload) {
+    const current = get().stagedDownload;
+    if (current) {
+      // Coalesce duplicate URLs already shown or queued
+      if (current.url === download.url || stagedQueue.some((item) => item.url === download.url)) {
+        return;
+      }
+      if (stagedQueue.length >= MAX_STAGED_QUEUE_ITEMS) {
+        console.warn(`stagedQueue cap (${MAX_STAGED_QUEUE_ITEMS}) reached; dropping incoming item`);
+        return;
+      }
       stagedQueue.push(download);
       return;
     }
 
     set({ stagedDownload: download });
 
-    try {
-      if (isTauri()) {
-        try {
-          await invoke('raise_window');
-        } catch {
-          // fallback
+    const now = Date.now();
+    if (now - lastRaiseAt >= RAISE_AND_NOTIFY_DEBOUNCE_MS) {
+      lastRaiseAt = now;
+      try {
+        if (isTauri()) {
+          try {
+            await invoke('raise_window');
+          } catch {
+            // fallback
+          }
+          const appWindow = getCurrentWindow();
+          await appWindow.unminimize();
+          await appWindow.show();
+          await appWindow.setAlwaysOnTop(true);
+          await appWindow.setFocus();
+          try {
+            await appWindow.requestUserAttention(UserAttentionType.Critical);
+          } catch {
+            // ignore if platform does not support user attention
+          }
         }
-        const appWindow = getCurrentWindow();
-        await appWindow.unminimize();
-        await appWindow.show();
-        await appWindow.setAlwaysOnTop(true);
-        await appWindow.setFocus();
-        try {
-          await appWindow.requestUserAttention(UserAttentionType.Critical);
-        } catch {
-          // ignore if platform does not support user attention
-        }
+      } catch (e) {
+        console.warn('Failed to focus window', e);
       }
-    } catch (e) {
-      console.warn('Failed to focus window', e);
     }
 
-    try {
-      if (isTauri()) {
-        let permissionGranted = await isPermissionGranted();
-        if (!permissionGranted) {
-          const permission = await requestPermission();
-          permissionGranted = permission === 'granted';
+    if (now - lastNotifyAt >= RAISE_AND_NOTIFY_DEBOUNCE_MS) {
+      lastNotifyAt = now;
+      try {
+        if (isTauri()) {
+          let permissionGranted = await isPermissionGranted();
+          if (!permissionGranted) {
+            const permission = await requestPermission();
+            permissionGranted = permission === 'granted';
+          }
+          if (permissionGranted) {
+            sendNotification({
+              title: 'New Download Ready',
+              body: download.filename
+                ? `Confirmation required for: ${download.filename}`
+                : 'A new download requires your confirmation.',
+            });
+          }
         }
-        if (permissionGranted) {
-          sendNotification({
-            title: 'New Download Ready',
-            body: download.filename
-              ? `Confirmation required for: ${download.filename}`
-              : 'A new download requires your confirmation.',
-          });
-        }
+      } catch (e) {
+        console.warn('Notification failed', e);
       }
-    } catch (e) {
-      console.warn('Notification failed', e);
     }
   };
 

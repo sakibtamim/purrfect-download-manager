@@ -19,8 +19,8 @@ const NMH_CONFIG_FILE: &str = "native-messaging-config.json";
 const NMH_MANIFEST_FILENAME: &str = "com.purrfectsoftwareltd.pdm.json";
 #[cfg(unix)]
 const NMH_WRAPPER_SCRIPT: &str = "pdm-native-host.sh";
-#[cfg(test)]
-const MAX_EXTRA_ORIGINS: usize = 64;
+const MAX_EXTRA_ORIGINS: usize = 32;
+const MAX_NMH_CONFIG_BYTES: u64 = 64 * 1024;
 #[cfg(unix)]
 const DETACHED_POLL_ATTEMPTS: usize = 50;
 #[cfg(unix)]
@@ -250,7 +250,7 @@ fn candidate_linux_manifest_dirs(home_dir: &Path) -> Vec<(BrowserKind, PathBuf, 
     ]
 }
 
-fn validate_appimage_path(path: &Path) -> Option<PathBuf> {
+pub(crate) fn validate_appimage_path(path: &Path) -> Option<PathBuf> {
     if !path.is_absolute() {
         return None;
     }
@@ -446,16 +446,56 @@ fn write_manifest_atomic(manifest_path: &Path, bytes: &[u8]) -> Result<(), Strin
 }
 
 fn load_nmh_config(config_path: &Path) -> NativeMessagingConfigFile {
-    let Ok(raw) = fs::read_to_string(config_path) else {
+    let Ok(link_meta) = fs::symlink_metadata(config_path) else {
         return NativeMessagingConfigFile::default();
     };
-    let Ok(mut parsed) = serde_json::from_str::<NativeMessagingConfigFile>(&raw) else {
+    if link_meta.file_type().is_symlink() || !link_meta.is_file() {
+        log::warn!(
+            "Refusing to read native messaging config from non-regular file or symlink '{}'",
+            config_path.display()
+        );
+        return NativeMessagingConfigFile::default();
+    }
+    let mut open_opts = fs::OpenOptions::new();
+    open_opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open_opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let Ok(file) = open_opts.open(config_path) else {
+        return NativeMessagingConfigFile::default();
+    };
+    let Ok(fd_meta) = file.metadata() else {
+        return NativeMessagingConfigFile::default();
+    };
+    if !fd_meta.is_file() {
+        return NativeMessagingConfigFile::default();
+    }
+    let mut bytes = Vec::new();
+    if file
+        .take(MAX_NMH_CONFIG_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .is_err()
+    {
+        return NativeMessagingConfigFile::default();
+    }
+    if bytes.len() as u64 > MAX_NMH_CONFIG_BYTES {
+        log::warn!(
+            "Refusing to load oversized native messaging config '{}' (> {} bytes)",
+            config_path.display(),
+            MAX_NMH_CONFIG_BYTES
+        );
+        return NativeMessagingConfigFile::default();
+    }
+    let Ok(mut parsed) = serde_json::from_slice::<NativeMessagingConfigFile>(&bytes) else {
         return NativeMessagingConfigFile::default();
     };
     parsed.extra_origins = parsed
         .extra_origins
         .into_iter()
         .filter_map(|o| validate_chrome_origin(&o).ok())
+        .take(MAX_EXTRA_ORIGINS)
         .collect();
     parsed
 }

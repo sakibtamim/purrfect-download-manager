@@ -505,8 +505,28 @@ pub async fn execute_post_queue_action(
     .map_err(|err| format!("Post-queue action task failed: {}", err))?
 }
 
+const RAISE_WINDOW_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(1500);
+static LAST_RAISE_WINDOW: std::sync::Mutex<Option<std::time::Instant>> =
+    std::sync::Mutex::new(None);
+
+fn should_allow_raise_window(now: std::time::Instant) -> bool {
+    let Ok(mut guard) = LAST_RAISE_WINDOW.lock() else {
+        return true;
+    };
+    if let Some(prev) = *guard {
+        if now.saturating_duration_since(prev) < RAISE_WINDOW_DEBOUNCE {
+            return false;
+        }
+    }
+    *guard = Some(now);
+    true
+}
+
 #[tauri::command]
 pub fn raise_window(app_handle: tauri::AppHandle) {
+    if !should_allow_raise_window(std::time::Instant::now()) {
+        return;
+    }
     activate_app_window(&app_handle);
 }
 
@@ -734,7 +754,10 @@ pub(crate) fn ensure_linux_desktop_window_rules(enable_kwin_focus_rule: bool) {
         let system_dirs = system_xdg_data_dirs();
         let exec_path = std::env::var_os("APPIMAGE")
             .filter(|v| !v.is_empty())
-            .map(std::path::PathBuf::from)
+            .and_then(|v| {
+                let candidate = std::path::PathBuf::from(v);
+                crate::native_messaging::validate_appimage_path(&candidate)
+            })
             .or_else(|| std::env::current_exe().ok());
 
         let desktop_changed = sync_linux_user_desktop_entry(
@@ -1240,5 +1263,21 @@ mod tests {
         let bounded = sanitize_command_output(long_input.as_bytes(), 256);
         assert_eq!(bounded.len(), 259);
         assert!(bounded.ends_with("..."));
+    }
+
+    #[test]
+    fn test_raise_window_debounce() {
+        let base = std::time::Instant::now();
+        {
+            let mut guard = LAST_RAISE_WINDOW.lock().unwrap();
+            *guard = None;
+        }
+        assert!(should_allow_raise_window(base));
+        assert!(!should_allow_raise_window(
+            base + std::time::Duration::from_millis(500)
+        ));
+        assert!(should_allow_raise_window(
+            base + RAISE_WINDOW_DEBOUNCE + std::time::Duration::from_millis(1)
+        ));
     }
 }
