@@ -85,7 +85,7 @@ vi.mock("react", async (importOriginal) => {
   };
 });
 
-import { DashboardHeader } from "./dashboard-header";
+import { DashboardHeader, getNextMenuFocusIndex } from "./dashboard-header";
 
 interface ElementLike {
   type?: unknown;
@@ -138,13 +138,26 @@ describe("DashboardHeader stacking and dropdown menus", () => {
     mockSetPostQueueAction.mockClear();
   });
 
-  it("renders <header> with z-30 so menus stack above <main>", () => {
+  it("renders <header> with z-40 so menus stack above <main> and details panel", () => {
     const html = renderToStaticMarkup(<DashboardHeader />);
     const headerMatch = html.match(/<header[^>]*class="([^"]*)"/);
     expect(headerMatch).not.toBeNull();
     const classes = headerMatch?.[1].split(/\s+/) ?? [];
     expect(classes).toContain("relative");
-    expect(classes).toContain("z-30");
+    expect(classes).toContain("z-40");
+  });
+
+  it("computes wrapped menu focus indices for keyboard navigation", () => {
+    expect(getNextMenuFocusIndex("ArrowDown", -1, 4)).toBe(0);
+    expect(getNextMenuFocusIndex("ArrowDown", 0, 4)).toBe(1);
+    expect(getNextMenuFocusIndex("ArrowDown", 3, 4)).toBe(0);
+    expect(getNextMenuFocusIndex("ArrowUp", -1, 4)).toBe(3);
+    expect(getNextMenuFocusIndex("ArrowUp", 0, 4)).toBe(3);
+    expect(getNextMenuFocusIndex("ArrowUp", 2, 4)).toBe(1);
+    expect(getNextMenuFocusIndex("Home", 3, 4)).toBe(0);
+    expect(getNextMenuFocusIndex("End", 0, 4)).toBe(3);
+    expect(getNextMenuFocusIndex("Enter", 1, 4)).toBeNull();
+    expect(getNextMenuFocusIndex("ArrowDown", 0, 0)).toBeNull();
   });
 
   it("opens opaque bg-popover Queue and When Done menus mutually exclusively and selects Notify", () => {

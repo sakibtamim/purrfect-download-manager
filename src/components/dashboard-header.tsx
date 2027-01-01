@@ -51,6 +51,28 @@ const POST_QUEUE_OPTIONS: { value: PostQueueAction; label: string; icon: typeof 
   { value: "shutdown", label: "Shutdown", icon: Power },
 ];
 
+export function getNextMenuFocusIndex(key: string, currentIndex: number, count: number): number | null {
+  if (count <= 0) return null;
+  if (key === "ArrowDown") {
+    return currentIndex < 0 ? 0 : (currentIndex + 1) % count;
+  }
+  if (key === "ArrowUp") {
+    return currentIndex < 0 ? count - 1 : (currentIndex - 1 + count) % count;
+  }
+  if (key === "Home") return 0;
+  if (key === "End") return count - 1;
+  return null;
+}
+
+function getEnabledMenuItems(container: HTMLElement | null): HTMLButtonElement[] {
+  if (!container) return [];
+  return Array.from(
+    container.querySelectorAll<HTMLButtonElement>(
+      '[role="menuitem"]:not(:disabled), [role="menuitemradio"]:not(:disabled)'
+    )
+  );
+}
+
 export function DashboardHeader() {
   const activeCount = useAppStore((state) => state.active.length);
   const completedCount = useAppStore((state) => state.completed.length);
@@ -79,7 +101,9 @@ export function DashboardHeader() {
   const [queueBusy, setQueueBusy] = useState(false);
   const [queueNotice, setQueueNotice] = useState<{ kind: "ok" | "error"; text: string } | null>(null);
   const queueMenuRef = useRef<HTMLDivElement>(null);
+  const queueTriggerRef = useRef<HTMLButtonElement>(null);
   const whenDoneMenuRef = useRef<HTMLDivElement>(null);
+  const whenDoneTriggerRef = useRef<HTMLButtonElement>(null);
   const limitOnFocusRef = useRef("");
 
   useEffect(() => {
@@ -163,8 +187,14 @@ export function DashboardHeader() {
     };
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
+        const restoreTarget = queueMenuOpen
+          ? queueTriggerRef.current
+          : whenDoneMenuOpen
+            ? whenDoneTriggerRef.current
+            : null;
         setQueueMenuOpen(false);
         setWhenDoneMenuOpen(false);
+        restoreTarget?.focus();
       }
     };
     document.addEventListener("mousedown", handlePointerDown);
@@ -174,6 +204,30 @@ export function DashboardHeader() {
       document.removeEventListener("keydown", handleKeyDown);
     };
   }, [queueMenuOpen, whenDoneMenuOpen]);
+
+  useEffect(() => {
+    const activeContainer = queueMenuOpen
+      ? queueMenuRef.current
+      : whenDoneMenuOpen
+        ? whenDoneMenuRef.current
+        : null;
+    if (!activeContainer) return;
+    const frameId = window.requestAnimationFrame(() => {
+      const items = getEnabledMenuItems(activeContainer);
+      items[0]?.focus();
+    });
+    return () => window.cancelAnimationFrame(frameId);
+  }, [queueMenuOpen, whenDoneMenuOpen]);
+
+  const handleMenuKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    const items = getEnabledMenuItems(e.currentTarget);
+    const activeEl = document.activeElement as HTMLButtonElement | null;
+    const currentIndex = activeEl ? items.indexOf(activeEl) : -1;
+    const nextIndex = getNextMenuFocusIndex(e.key, currentIndex, items.length);
+    if (nextIndex === null) return;
+    e.preventDefault();
+    items[nextIndex]?.focus();
+  };
 
   useEffect(() => {
     if (!queueNotice) return;
@@ -260,7 +314,7 @@ export function DashboardHeader() {
   };
 
   return (
-    <header className="relative z-30 h-12 shrink-0 flex items-center justify-between gap-1.5 px-2.5 lg:px-3.5 bg-background/90 glass border-b border-border select-none">
+    <header className="relative z-40 h-12 shrink-0 flex items-center justify-between gap-1.5 px-2.5 lg:px-3.5 bg-background/90 glass border-b border-border select-none">
       {/* Left: Active badge + Queue actions */}
       <div className="flex items-center gap-1 lg:gap-1.5 min-w-0">
         <div
@@ -334,6 +388,7 @@ export function DashboardHeader() {
 
           <div ref={queueMenuRef} className="relative">
             <Button
+              ref={queueTriggerRef}
               variant="ghost"
               size="icon-sm"
               className="text-muted-foreground hover:text-foreground"
@@ -353,6 +408,7 @@ export function DashboardHeader() {
             {queueMenuOpen && (
               <div
                 role="menu"
+                onKeyDown={handleMenuKeyDown}
                 className="absolute left-0 top-full mt-1.5 z-50 w-52 rounded-md border border-border bg-popover text-popover-foreground shadow-xl p-1 text-xs"
               >
                 <button
@@ -389,6 +445,7 @@ export function DashboardHeader() {
 
           <div ref={whenDoneMenuRef} className="relative">
             <Button
+              ref={whenDoneTriggerRef}
               variant="ghost"
               size="icon-sm"
               className={cn(
@@ -424,6 +481,7 @@ export function DashboardHeader() {
             {whenDoneMenuOpen && (
               <div
                 role="menu"
+                onKeyDown={handleMenuKeyDown}
                 className="absolute left-0 top-full mt-1.5 z-50 w-44 rounded-md border border-border bg-popover text-popover-foreground shadow-xl p-1 text-xs"
               >
                 <div className="px-2.5 py-1 text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">

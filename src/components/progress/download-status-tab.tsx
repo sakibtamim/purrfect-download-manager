@@ -198,7 +198,7 @@ export function DownloadStatusTab({
                 className="h-7 px-2.5 text-xs gap-1"
               >
                 <FolderOpen className="w-3 h-3" />
-                Open Folder
+                Show in Folder
               </Button>
               <Button
                 type="button"

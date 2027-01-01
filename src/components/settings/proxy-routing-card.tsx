@@ -307,32 +307,9 @@ export function ProxyRoutingCard() {
         </div>
       </div>
 
-      {/* Advanced routing rules disclosure */}
-      <div className="pt-2 border-t border-border/50 space-y-2.5">
-        <button
-          type="button"
-          onClick={() => setAdvancedOpen((prev) => !prev)}
-          aria-expanded={advancedOpen}
-          aria-controls="proxy-routing-advanced"
-          className="inline-flex items-center gap-1.5 rounded-md px-1 py-0.5 text-xs font-medium text-muted-foreground hover:text-foreground hover:bg-muted/50 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-        >
-          {advancedOpen ? (
-            <ChevronDown className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-          ) : (
-            <ChevronRight className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-          )}
-          <span>Advanced routing rules</span>
-          {(draft.proxies.length > 0 || draft.rules.length > 0) && (
-            <span className="text-[10px] text-muted-foreground/80">
-              ({draft.proxies.length} prox{draft.proxies.length === 1 ? "y" : "ies"} · {draft.rules.length} rule{draft.rules.length === 1 ? "" : "s"})
-            </span>
-          )}
-        </button>
-
-      {advancedOpen && (
-      <div id="proxy-routing-advanced" className="space-y-3">
-      {/* Proxies List */}
-      <div className="space-y-2">
+      {/* Proxies List (always visible when default route uses a proxy or pool, or when advanced rules are expanded) */}
+      {(advancedOpen || draft.defaultMode !== "direct") && (
+      <div className="pt-2 border-t border-border/50 space-y-2">
         <div className="flex items-center justify-between">
           <h3 className="text-xs font-medium text-foreground">Proxies</h3>
           <Button type="button" variant="outline" size="sm" className="h-7 text-xs gap-1" onClick={handleAddProxy}>
@@ -430,7 +407,32 @@ export function ProxyRoutingCard() {
           </div>
         )}
       </div>
+      )}
 
+      {/* Advanced routing rules disclosure */}
+      <div className="pt-2 border-t border-border/50 space-y-2.5">
+        <button
+          type="button"
+          onClick={() => setAdvancedOpen((prev) => !prev)}
+          aria-expanded={advancedOpen}
+          aria-controls="proxy-routing-advanced"
+          className="inline-flex items-center gap-1.5 rounded-md px-1 py-0.5 text-xs font-medium text-muted-foreground hover:text-foreground hover:bg-muted/50 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        >
+          {advancedOpen ? (
+            <ChevronDown className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+          ) : (
+            <ChevronRight className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+          )}
+          <span>Advanced routing rules</span>
+          {(draft.proxies.length > 0 || draft.rules.length > 0) && (
+            <span className="text-[10px] text-muted-foreground/80">
+              ({draft.proxies.length} prox{draft.proxies.length === 1 ? "y" : "ies"} · {draft.rules.length} rule{draft.rules.length === 1 ? "" : "s"})
+            </span>
+          )}
+        </button>
+
+      {advancedOpen && (
+      <div id="proxy-routing-advanced" className="space-y-3">
       {/* Domain Rules */}
       <div className="space-y-2 pt-2 border-t border-border/50">
         <div className="flex items-center justify-between">

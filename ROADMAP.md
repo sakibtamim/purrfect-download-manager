@@ -89,9 +89,10 @@ Hardening, cleanup, UX/copy standardization, docs/CI sync, and targeted modulari
 - **Phase 3.5-C (`20e939b`, `7d2ca5d`) — UX & Copy Polish**: Decluttered header, fixed table overflow, improved trap toggle and settings disclosures, standardized terminology, and removed leaked engineering jargon.
 - **Phase 3.5-D (`b5b0d23`) — Docs, CI Workflows & Rules Sync**: Removed phantom README claims (`Site Asset Grabber`, `Google Safe Browsing`) and stale `Save Origins` instructions (`README.md`, `site/docs/index.html`, `site/extension/index.html`), synced `.agents/rules/security-standards.md` and cleanroom specs (`protocol: 2`, `running`, `download_batch.urls`, GID `1..=64` hex), added `pnpm package:extension` to `ci.yml`, and hardened `pages.yml` version regex replacement.
 - **Phase 3.5-E (`5cbeda4`, `ec625f9`) — Final Verification & Modularization**: Modularized Rust (`diagnostics`, `sidecars`, `range_proxy`) and split TypeScript `ytdlpClient` pure parsers/types from IPC client, passing full-branch verification.
+- **PR #38 Review Fixes (`f0b1407` + Option A)**: Raised header stacking to `z-40`, added menu keyboard navigation & focus restoration, surfaced proxy creation when `defaultMode !== "direct"`, fixed Chromium MV3 SPA stale streams via `chrome.tabs.get` / `tabs.onUpdated`, and standardized remaining `"Show in Folder"` labels.
 
 ### Verification Baseline (Milestone 3.5)
-- **Automated Tests**: `515` Vitest tests across `52` files, `159` Rust unit tests (`cargo test --manifest-path src-tauri/Cargo.toml`).
+- **Automated Tests**: `519` Vitest tests across `53` files, `159` Rust unit tests (`cargo test --manifest-path src-tauri/Cargo.toml`).
 - **Static Quality**: Zero `cargo clippy` warnings.
 
 ---

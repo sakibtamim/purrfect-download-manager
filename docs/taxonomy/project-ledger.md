@@ -43,4 +43,5 @@ Shipped **32 atomic, independently reviewed commits** (`develop..HEAD`) with **z
 - **3.5-C (`20e939b`, `7d2ca5d`)**: Header declutter, table overflow fix, trap toggle/settings disclosures, standardized terminology, jargon removal.
 - **3.5-D (`b5b0d23`)**: Synced `README.md`, `site/` docs, `.agents/rules/security-standards.md`, and cleanroom specs (`protocol: 2`, `running`, `download_batch.urls`, GID `1..=64` hex); added `pnpm package:extension` to `ci.yml`; hardened `pages.yml` version regex replacement.
 - **3.5-E (`5cbeda4`, `ec625f9`)**: Modularized Rust (`diagnostics`, `sidecars`, `range_proxy`), split `ytdlpClient` pure parsers/types from IPC client, and passed full-branch verification.
-- **Empirical Baseline**: `515` Vitest tests (`52` files), `159` Rust unit tests, zero `clippy` warnings.
+- **PR #38 Review Fixes (`f0b1407` + Option A)**: Raised header to `z-40` with menu keyboard nav/focus restore, kept Proxies + Add Proxy visible when `defaultMode !== "direct"`, fixed Chromium MV3 SPA stale streams (`chrome.tabs.get` + `tabs.onUpdated`), and standardized `"Show in Folder"` labels.
+- **Empirical Baseline**: `519` Vitest tests (`53` files), `159` Rust unit tests, zero `clippy` warnings.

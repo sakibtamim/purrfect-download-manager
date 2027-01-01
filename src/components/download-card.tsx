@@ -285,8 +285,8 @@ export function DownloadCard({ download }: { download: Aria2Download }) {
                     variant="ghost" 
                     size="icon-xs" 
                     className="h-7 w-7 text-muted-foreground hover:text-primary hover:bg-primary/10" 
-                    title="Open Folder" 
-                    aria-label="Open download folder"
+                    title="Show in Folder" 
+                    aria-label="Show download in folder"
                     onClick={(e) => {
                       e.stopPropagation();
                       void revealDownloadInFolder(filePath, download.dir);
