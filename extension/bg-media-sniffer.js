@@ -44,45 +44,34 @@
   let hydrationPromise = null;
   const clearedDuringHydration = new Set();
 
-  function getSessionStorage() {
-    if (typeof chrome === "undefined") return null;
-    const session = chrome.storage?.session;
-    if (!session || typeof session.get !== "function" || typeof session.set !== "function") {
-      return null;
+  function trimMap(map, max) {
+    while (map.size > max) {
+      const oldest = map.keys().next().value;
+      if (oldest === undefined) break;
+      map.delete(oldest);
     }
-    return session;
+  }
+
+  function getSessionStorage() {
+    const session = typeof chrome !== "undefined" ? chrome.storage?.session : null;
+    return session && typeof session.get === "function" && typeof session.set === "function" ? session : null;
   }
 
   function serializeTabBuckets() {
     const entries = [];
     for (const [tabId, bucket] of tabBuckets) {
       const streams = [];
-      for (const [key, entry] of bucket.streams) {
-        streams.push([
-          key,
-          {
-            url: entry.url,
-            basePath: entry.basePath,
-            pathname: entry.pathname,
-            filename: entry.filename,
-            kind: entry.kind,
-            label: entry.label,
-            contentType: entry.contentType,
-            size: entry.size,
-            isManifest: entry.isManifest,
-            frameId: typeof entry.frameId === "number" ? entry.frameId : 0,
-            origin: typeof entry.origin === "string" ? entry.origin : "",
-            updatedAt: entry.updatedAt,
-          },
-        ]);
+      for (const [key, e] of bucket.streams) {
+        streams.push([key, {
+          url: e.url, basePath: e.basePath, pathname: e.pathname, filename: e.filename,
+          kind: e.kind, label: e.label, contentType: e.contentType, size: e.size,
+          isManifest: e.isManifest, frameId: typeof e.frameId === "number" ? e.frameId : 0,
+          origin: typeof e.origin === "string" ? e.origin : "", updatedAt: e.updatedAt,
+        }]);
       }
-      const boundedStreams =
-        streams.length > MAX_STREAMS_PER_TAB
-          ? streams.slice(streams.length - MAX_STREAMS_PER_TAB)
-          : streams;
-      entries.push([tabId, { url: bucket.url || "", streams: boundedStreams }]);
+      entries.push([tabId, { url: bucket.url || "", streams: streams.slice(-MAX_STREAMS_PER_TAB) }]);
     }
-    return entries.length > MAX_TABS ? entries.slice(entries.length - MAX_TABS) : entries;
+    return entries.slice(-MAX_TABS);
   }
 
   function persistTabBuckets() {
@@ -167,11 +156,7 @@
               });
             }
           }
-          while (streams.size > MAX_STREAMS_PER_TAB) {
-            const oldestKey = streams.keys().next().value;
-            if (oldestKey === undefined) break;
-            streams.delete(oldestKey);
-          }
+          trimMap(streams, MAX_STREAMS_PER_TAB);
           const url = typeof rawBucket.url === "string" ? stripUrlHash(rawBucket.url) : "";
           if (streams.size === 0 && !url) continue;
           hydrated.set(tabId, { url, streams });
@@ -191,24 +176,13 @@
               mergedStreams.delete(key);
               mergedStreams.set(key, entry);
             }
-            while (mergedStreams.size > MAX_STREAMS_PER_TAB) {
-              const oldestKey = mergedStreams.keys().next().value;
-              if (oldestKey === undefined) break;
-              mergedStreams.delete(oldestKey);
-            }
+            trimMap(mergedStreams, MAX_STREAMS_PER_TAB);
             hydrated.delete(tabId);
-            hydrated.set(tabId, {
-              url: liveBucket.url || existing.url,
-              streams: mergedStreams,
-            });
+            hydrated.set(tabId, { url: liveBucket.url || existing.url, streams: mergedStreams });
           }
         }
 
-        while (hydrated.size > MAX_TABS) {
-          const oldestTab = hydrated.keys().next().value;
-          if (oldestTab === undefined) break;
-          hydrated.delete(oldestTab);
-        }
+        trimMap(hydrated, MAX_TABS);
 
         tabBuckets.clear();
         for (const [tabId, bucket] of hydrated) {
@@ -247,21 +221,14 @@
   }
 
   function sanitizeCleanName(raw) {
-    if (typeof global.__pdmBg?.sanitizeFilename === "function") {
-      return global.__pdmBg.sanitizeFilename(raw);
-    }
+    if (typeof global.__pdmBg?.sanitizeFilename === "function") return global.__pdmBg.sanitizeFilename(raw);
     if (!raw || typeof raw !== "string") return "";
     let cleaned = (raw.split(/[/\\]/).pop() || "")
       .replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff\p{Cf}]+/gu, "")
-      .replace(/["<>:|?*]+/g, "")
-      .trim()
-      .replace(/[.\s]+$/, "");
+      .replace(/["<>:|?*]+/g, "").trim().replace(/[.\s]+$/, "");
     if (!cleaned || cleaned === "." || cleaned === "..") return "";
     if (cleaned.length > 200) cleaned = cleaned.slice(0, 200).replace(/[.\s]+$/, "");
-    if (/^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\s*\..*)?$/i.test(cleaned)) {
-      cleaned = `_${cleaned}`.slice(0, 200);
-    }
-    return cleaned;
+    return /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\s*\..*)?$/i.test(cleaned) ? `_${cleaned}`.slice(0, 200) : cleaned;
   }
 
   function parseContentDispositionFilename(headerValue) {
