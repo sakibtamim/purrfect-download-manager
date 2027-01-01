@@ -106,6 +106,16 @@ fn test_build_ytdlp_proxy_env_sets_all_vars_and_clears_no_proxy() {
     assert!(!dl_args
         .iter()
         .any(|a| a.contains("tok-secret-123") || a == "--proxy"));
+    let playlist_args = build_ytdlp_playlist_args_with_options(
+        "https://example.com/playlist?list=1",
+        Some(10),
+        false,
+        &YtdlpExtractOptions::default(),
+    )
+    .expect("playlist args");
+    assert!(!playlist_args
+        .iter()
+        .any(|a| a.contains("tok-secret-123") || a == "--proxy"));
 }
 
 #[test]

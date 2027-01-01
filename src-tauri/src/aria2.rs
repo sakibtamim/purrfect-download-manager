@@ -382,6 +382,17 @@ async fn sleep_with_shutdown(duration: Duration, lifecycle: &Aria2Lifecycle) -> 
     matches!(finished, Ok(true))
 }
 
+const ARIA2_CLEARED_PROXY_ENV: &[(&str, &str)] = &[
+    ("NO_PROXY", ""),
+    ("no_proxy", ""),
+    ("HTTP_PROXY", ""),
+    ("http_proxy", ""),
+    ("HTTPS_PROXY", ""),
+    ("https_proxy", ""),
+    ("ALL_PROXY", ""),
+    ("all_proxy", ""),
+];
+
 fn spawn_aria2_process(
     app: &tauri::AppHandle,
     args: &[String],
@@ -395,10 +406,11 @@ fn spawn_aria2_process(
 > {
     match binary_choice {
         Aria2BinaryChoice::Sidecar => {
-            let sidecar_spawn = app
-                .shell()
-                .sidecar("pdm-aria2c")
-                .and_then(|cmd| cmd.args(args.iter().map(String::as_str)).spawn());
+            let sidecar_spawn = app.shell().sidecar("pdm-aria2c").and_then(|cmd| {
+                cmd.args(args.iter().map(String::as_str))
+                    .envs(ARIA2_CLEARED_PROXY_ENV.iter().copied())
+                    .spawn()
+            });
             match sidecar_spawn {
                 Ok(child) => Ok(child),
                 Err(err) => {
@@ -411,6 +423,7 @@ fn spawn_aria2_process(
                         app.shell()
                             .command(sys_path)
                             .args(args.iter().map(String::as_str))
+                            .envs(ARIA2_CLEARED_PROXY_ENV.iter().copied())
                             .spawn()
                     } else {
                         Err(err)
@@ -422,6 +435,7 @@ fn spawn_aria2_process(
             .shell()
             .command(path)
             .args(args.iter().map(String::as_str))
+            .envs(ARIA2_CLEARED_PROXY_ENV.iter().copied())
             .spawn(),
     }
 }
@@ -567,9 +581,26 @@ fn validate_guarded_extra_option(key: &str, val: &str) -> Result<String, String>
     }
 }
 
+const SCRUBBED_SESSION_PROXY_PREFIXES: &[&str] = &[
+    "all-proxy=",
+    "all-proxy-user=",
+    "all-proxy-passwd=",
+    "http-proxy=",
+    "http-proxy-user=",
+    "http-proxy-passwd=",
+    "https-proxy=",
+    "https-proxy-user=",
+    "https-proxy-passwd=",
+    "ftp-proxy=",
+    "no-proxy=",
+];
+
 fn is_sensitive_session_header_line(line: &str) -> bool {
     let lower = line.trim_start().to_ascii_lowercase();
-    if lower.starts_with("all-proxy-passwd=") || lower.starts_with("all-proxy-user=") {
+    if SCRUBBED_SESSION_PROXY_PREFIXES
+        .iter()
+        .any(|prefix| lower.starts_with(prefix))
+    {
         return true;
     }
     let Some(rest) = lower.strip_prefix("header=") else {
@@ -639,6 +670,25 @@ pub(crate) fn scrub_session_auth_headers(session_path: &Path) {
             err
         );
     }
+}
+
+fn apply_range_proxy_override(rpc_opts: &mut serde_json::Map<String, serde_json::Value>) {
+    // Override the global `all-proxy` from `aria2-rpc-<pid>.conf` so PDM's own
+    // authenticated local `range_proxy` stream is reached directly.
+    rpc_opts.insert(
+        "all-proxy".to_string(),
+        serde_json::Value::String(String::new()),
+    );
+}
+
+fn format_aria2_rpc_conf(secret_token: &str, egress_proxy: Option<(&str, &str)>) -> String {
+    let mut conf = format!("rpc-secret={}\n", secret_token);
+    if let Some((proxy_url, token)) = egress_proxy {
+        conf.push_str(&format!("all-proxy={}\n", proxy_url));
+        conf.push_str("all-proxy-user=pdm\n");
+        conf.push_str(&format!("all-proxy-passwd={}\n", token));
+    }
+    conf
 }
 
 fn is_registered_range_proxy_url(
@@ -910,7 +960,9 @@ pub async fn add_download_guarded(
         }
     }
 
-    if !is_range_proxy {
+    if is_range_proxy {
+        apply_range_proxy_override(&mut rpc_opts);
+    } else {
         let proxy_arc = Arc::clone(proxy_state.inner());
         let target_for_proxy = final_url.to_string();
         let proxy_opts = tauri::async_runtime::spawn_blocking(move || {
@@ -921,6 +973,7 @@ pub async fn add_download_guarded(
                 ("all-proxy".to_string(), proxy_url),
                 ("all-proxy-user".to_string(), "pdm".to_string()),
                 ("all-proxy-passwd".to_string(), forwarder_token),
+                ("no-proxy".to_string(), String::new()),
             ])
         })
         .await
@@ -1069,6 +1122,7 @@ fn build_aria2_args(
         "--check-certificate=true".to_string(),
         "--follow-torrent=false".to_string(),
         "--follow-metalink=false".to_string(),
+        "--no-proxy=".to_string(),
         // Avoid Btrfs COW/zstd extent flush bugs (aria2 errorCode 17 / SIGABRT on Pause)
         // by delegating allocation and write caching to the OS kernel page cache.
         "--file-allocation=none".to_string(),
@@ -1099,6 +1153,7 @@ pub(crate) fn start_aria2_daemon(
     conf_cleanup: &Arc<std::sync::Mutex<Option<std::path::PathBuf>>>,
     lifecycle: &Aria2Lifecycle,
     scheduler_state: &crate::scheduler::BandwidthSchedulerState,
+    proxy_router: &Arc<crate::proxy::ProxyRouterState>,
 ) -> std::io::Result<u16> {
     let aria2_port_opt = find_available_port(6800, 6820);
     let aria2_port = match aria2_port_opt {
@@ -1151,11 +1206,22 @@ pub(crate) fn start_aria2_daemon(
         scrub_session_auth_headers(&session_file);
     }
 
-    // Keep rpc-secret off process argv by writing it to a 0600 temp conf file.
+    // Keep rpc-secret and global egress proxy credentials off process argv by writing them
+    // to a 0600 temp conf file so resumed aria2c downloads also stay DNS-pinned.
     let current_pid = std::process::id();
     cleanup_stale_aria2_rpc_confs(&app_local_data_dir, current_pid);
     let rpc_conf_path = app_local_data_dir.join(format!("aria2-rpc-{}.conf", current_pid));
-    let conf_contents = format!("rpc-secret={}\n", secret_token);
+    let egress_pair = proxy_router.ensure_direct_egress_proxy().map_err(|err| {
+        log::error!(
+            "Failed to start global direct egress proxy for aria2c: {}",
+            err
+        );
+        std::io::Error::other(err)
+    })?;
+    let conf_contents = format_aria2_rpc_conf(
+        secret_token,
+        Some((egress_pair.0.as_str(), egress_pair.1.as_str())),
+    );
     write_secure_file_0600(&rpc_conf_path, conf_contents.as_bytes()).map_err(|err| {
         log::error!(
             "Failed to create aria2 RPC conf file '{}': {}",
@@ -1689,9 +1755,27 @@ mod tests {
         );
         assert!(args.iter().any(|a| a == "--follow-torrent=false"));
         assert!(args.iter().any(|a| a == "--follow-metalink=false"));
+        assert!(args.iter().any(|a| a == "--no-proxy="));
         assert!(args.iter().any(|a| a == "--check-certificate=true"));
         assert!(args.iter().any(|a| a == "--rpc-listen-all=false"));
         assert!(args.iter().any(|a| a == "--dir=/tmp/downloads"));
+    }
+
+    #[test]
+    fn test_format_aria2_rpc_conf_and_range_proxy_override() {
+        let conf = format_aria2_rpc_conf("rpc-sec", Some(("http://127.0.0.1:44444", "eg-tok")));
+        assert!(conf.contains("rpc-secret=rpc-sec\n"));
+        assert!(conf.contains("all-proxy=http://127.0.0.1:44444\n"));
+        assert!(conf.contains("all-proxy-user=pdm\n"));
+        assert!(conf.contains("all-proxy-passwd=eg-tok\n"));
+
+        let mut opts = serde_json::Map::new();
+        opts.insert(
+            "all-proxy".to_string(),
+            serde_json::Value::String("http://127.0.0.1:44444".to_string()),
+        );
+        apply_range_proxy_override(&mut opts);
+        assert_eq!(opts.get("all-proxy").and_then(|v| v.as_str()), Some(""));
     }
 
     #[test]
@@ -1703,16 +1787,35 @@ mod tests {
         let session_path = temp_dir.join("session.txt");
         fs::write(
             &session_path,
-            "https://example.com/file.zip\n  out=file.zip\n  header=Cookie: sid=secret\n  header=Authorization: Bearer tok\n  all-proxy-user=pdm\n  all-proxy-passwd=ephemeral-token\n  header=User-Agent: PDM\n",
+            "https://example.com/file.zip\n  out=file.zip\n  header=Cookie: sid=secret\n  header=Authorization: Bearer tok\n  all-proxy=http://127.0.0.1:8080\n  all-proxy-user=pdm\n  all-proxy-passwd=ephemeral-token\n  http-proxy=http://1.2.3.4:80\n  http-proxy-user=u\n  http-proxy-passwd=p\n  https-proxy=http://1.2.3.4:443\n  https-proxy-user=u\n  https-proxy-passwd=p\n  ftp-proxy=http://1.2.3.4:21\n  no-proxy=localhost\n  header=User-Agent: PDM\n",
         )
         .unwrap();
 
         scrub_session_auth_headers(&session_path);
         let after = fs::read_to_string(&session_path).unwrap();
-        assert!(!after.contains("sid=secret"));
-        assert!(!after.contains("Bearer tok"));
-        assert!(!after.contains("ephemeral-token"));
-        assert!(!after.contains("all-proxy-user="));
+        for forbidden in [
+            "sid=secret",
+            "Bearer tok",
+            "ephemeral-token",
+            "all-proxy=",
+            "all-proxy-user=",
+            "all-proxy-passwd=",
+            "http-proxy=",
+            "http-proxy-user=",
+            "http-proxy-passwd=",
+            "https-proxy=",
+            "https-proxy-user=",
+            "https-proxy-passwd=",
+            "ftp-proxy=",
+            "no-proxy=",
+        ] {
+            assert!(
+                !after.contains(forbidden),
+                "expected '{}' scrubbed from session.txt, got:\n{}",
+                forbidden,
+                after
+            );
+        }
         assert!(after.contains("header=User-Agent: PDM"));
         assert!(after.contains("out=file.zip"));
 

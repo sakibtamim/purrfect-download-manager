@@ -59,8 +59,8 @@ pub(crate) use ytdlp::{
     YtdlpDownloadOptions, YtdlpExtractOptions, YTDLP_MANAGED_BIN_NAME,
 };
 use ytdlp::{
-    build_ytdlp_proxy_env, concise_stderr, has_node_on_path, has_system_ffmpeg_and_ffprobe,
-    run_sidecar_streaming, run_ytdlp_with_fallback,
+    build_ytdlp_proxy_env, cleared_ytdlp_proxy_env, concise_stderr, has_node_on_path,
+    has_system_ffmpeg_and_ffprobe, run_sidecar_streaming, run_ytdlp_with_fallback,
 };
 
 async fn resolve_ytdlp_egress_proxy(
@@ -70,6 +70,11 @@ async fn resolve_ytdlp_egress_proxy(
 ) -> Result<(Vec<(String, String)>, Option<TempProxyConfigFile>), String> {
     if let Some(p) = resolved_proxy {
         if p.protocol == crate::proxy::ProxyProtocol::Https {
+            // Known zero-new-deps limitation: `yt-dlp` connects directly to HTTPS-upstream
+            // proxies via `TempProxyConfigFile` because the loopback forwarder does not
+            // bundle a TLS client for upstream proxy chaining. Host proxy/NO_PROXY env
+            // vars are still cleared, and upstream DNS is validated here, but per-segment
+            // local egress filtering is not applied for `ProxyProtocol::Https` upstreams.
             let host = p.host.clone();
             let port = p.port;
             let allow_local = p.allow_local_proxy;
@@ -79,7 +84,7 @@ async fn resolve_ytdlp_egress_proxy(
             .await
             .map_err(|e| format!("Proxy DNS validation task failed: {}", e))??;
             return Ok((
-                Vec::new(),
+                cleared_ytdlp_proxy_env(),
                 Some(TempProxyConfigFile::create_for_proxy(Some(app), p)?),
             ));
         }
@@ -498,7 +503,7 @@ pub async fn ytdlp_download_media_stream(
             .map_err(|e| format!("DNS validation task failed: {}", e))??;
     }
     let (proxy_env, proxy_config_file) = if using_range_proxy {
-        (Vec::new(), None)
+        (cleared_ytdlp_proxy_env(), None)
     } else {
         resolve_ytdlp_egress_proxy(&app, proxy_state.inner(), resolved_proxy.as_ref()).await?
     };

@@ -802,6 +802,154 @@ fn has_valid_proxy_auth(header_lines: &[&str], expected_b64_token: &str) -> bool
     found
 }
 
+fn is_valid_http_token(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'!' | b'#'
+                        | b'$'
+                        | b'%'
+                        | b'&'
+                        | b'\''
+                        | b'*'
+                        | b'+'
+                        | b'-'
+                        | b'.'
+                        | b'^'
+                        | b'_'
+                        | b'`'
+                        | b'|'
+                        | b'~'
+                )
+        })
+}
+
+fn parse_strict_request_line(line: &str) -> Option<(&str, &str, &str)> {
+    let mut parts = line.split(' ');
+    let method = parts.next()?;
+    let target = parts.next()?;
+    let version = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    if !is_valid_http_token(method) || target.is_empty() {
+        return None;
+    }
+    if version != "HTTP/1.1" && version != "HTTP/1.0" {
+        return None;
+    }
+    Some((method, target, version))
+}
+
+fn parse_strict_connect_target(target: &str) -> Option<(String, u16)> {
+    if target.contains('/')
+        || target.contains('?')
+        || target.contains('#')
+        || target.contains('@')
+        || target.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return None;
+    }
+    let (host_part, port_str) = if let Some(rest) = target.strip_prefix('[') {
+        let (ipv6, after) = rest.split_once("]:")?;
+        if ipv6.is_empty() || ipv6.contains('[') || ipv6.contains(']') {
+            return None;
+        }
+        (format!("[{}]", ipv6), after)
+    } else {
+        let (h, p) = target.rsplit_once(':')?;
+        if h.is_empty() || h.contains(':') || h.contains('[') || h.contains(']') {
+            return None;
+        }
+        (h.to_string(), p)
+    };
+    if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let port: u16 = port_str.parse().ok()?;
+    if port == 0 {
+        return None;
+    }
+    Some((host_part, port))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum RequestBodyFraming {
+    None,
+    ContentLength(u64),
+    TransferEncoding,
+}
+
+fn parse_request_body_framing(header_lines: &[&str]) -> Result<RequestBodyFraming, &'static str> {
+    let mut content_length: Option<u64> = None;
+    let mut has_transfer_encoding = false;
+    for line in header_lines {
+        if line.is_empty() {
+            continue;
+        }
+        let Some((name, val)) = line.split_once(':') else {
+            continue;
+        };
+        let trimmed_name = name.trim();
+        if trimmed_name.eq_ignore_ascii_case("transfer-encoding") {
+            has_transfer_encoding = true;
+        } else if trimmed_name.eq_ignore_ascii_case("content-length") {
+            let trimmed_val = val.trim();
+            if trimmed_val.is_empty() || !trimmed_val.bytes().all(|b| b.is_ascii_digit()) {
+                return Err("invalid Content-Length");
+            }
+            let parsed: u64 = trimmed_val.parse().map_err(|_| "Content-Length overflow")?;
+            if let Some(prev) = content_length {
+                if prev != parsed {
+                    return Err("conflicting Content-Length");
+                }
+            } else {
+                content_length = Some(parsed);
+            }
+        }
+    }
+    if has_transfer_encoding && content_length.is_some() {
+        return Err("both Content-Length and Transfer-Encoding");
+    }
+    if has_transfer_encoding {
+        Ok(RequestBodyFraming::TransferEncoding)
+    } else if let Some(n) = content_length {
+        Ok(RequestBodyFraming::ContentLength(n))
+    } else {
+        Ok(RequestBodyFraming::None)
+    }
+}
+
+fn build_canonical_host_header(parsed_target: &reqwest::Url) -> Option<String> {
+    let host_str = parsed_target.host_str()?;
+    let mut out = String::with_capacity(host_str.len() + 8);
+    out.push_str(host_str);
+    if let Some(port) = parsed_target.port() {
+        out.push(':');
+        out.push_str(&port.to_string());
+    }
+    Some(out)
+}
+
+fn collect_connection_tokens(header_lines: &[&str]) -> Vec<String> {
+    let mut tokens = Vec::new();
+    for line in header_lines {
+        if let Some((name, val)) = line.split_once(':') {
+            if name.trim().eq_ignore_ascii_case("connection") {
+                for tok in val.split(',') {
+                    let t = tok.trim().to_ascii_lowercase();
+                    if !t.is_empty() {
+                        tokens.push(t);
+                    }
+                }
+            }
+        }
+    }
+    tokens
+}
+
 fn build_direct_origin_request(
     method: &str,
     parsed_target: &reqwest::Url,
@@ -817,6 +965,7 @@ fn build_direct_origin_request(
         origin_target.push('?');
         origin_target.push_str(q);
     }
+    let conn_tokens = collect_connection_tokens(header_lines);
     let mut rebuilt = String::with_capacity(head_len + 64);
     rebuilt.push_str(method);
     rebuilt.push(' ');
@@ -825,7 +974,12 @@ fn build_direct_origin_request(
     rebuilt.push_str(version);
     rebuilt.push_str("\r\n");
 
-    let mut has_host = false;
+    if let Some(canonical_host) = build_canonical_host_header(parsed_target) {
+        rebuilt.push_str("Host: ");
+        rebuilt.push_str(&canonical_host);
+        rebuilt.push_str("\r\n");
+    }
+
     for line in header_lines {
         if line.is_empty() {
             continue;
@@ -834,34 +988,26 @@ fn build_direct_origin_request(
             continue;
         };
         let trimmed_name = name.trim();
-        if trimmed_name.eq_ignore_ascii_case("proxy-authorization")
-            || trimmed_name.eq_ignore_ascii_case("proxy-connection")
-            || trimmed_name.eq_ignore_ascii_case("connection")
+        let lower = trimmed_name.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "host" | "keep-alive" | "proxy-authorization" | "proxy-connection" | "connection"
+        ) || conn_tokens.iter().any(|t| t == &lower)
         {
             continue;
         }
-        if trimmed_name.eq_ignore_ascii_case("host") {
-            has_host = true;
-        }
         rebuilt.push_str(line);
         rebuilt.push_str("\r\n");
-    }
-    if !has_host {
-        if let Some(host_str) = parsed_target.host_str() {
-            rebuilt.push_str("Host: ");
-            rebuilt.push_str(host_str);
-            if let Some(port) = parsed_target.port() {
-                rebuilt.push(':');
-                rebuilt.push_str(&port.to_string());
-            }
-            rebuilt.push_str("\r\n");
-        }
     }
     rebuilt.push_str("Connection: close\r\n\r\n");
     rebuilt
 }
 
 fn relay_bidirectional(mut client: TcpStream, mut upstream: TcpStream, thread_name: &str) {
+    // Clear read timeouts for active relays so long downloads or silent clients
+    // do not trigger premature FIN/EOF after the header handshake timeout.
+    let _ = client.set_read_timeout(None);
+    let _ = upstream.set_read_timeout(None);
     let (Ok(mut c_read), Ok(mut u_write)) = (client.try_clone(), upstream.try_clone()) else {
         return;
     };
@@ -880,8 +1026,68 @@ fn relay_bidirectional(mut client: TcpStream, mut upstream: TcpStream, thread_na
         }
     };
     let _ = io::copy(&mut upstream, &mut client);
-    let _ = client.shutdown(std::net::Shutdown::Write);
+    // Upstream has finished sending EOF. Shut down both directions on client so
+    // the client->upstream copy thread unblocks promptly instead of waiting forever
+    // on a half-open peer socket.
+    let _ = client.shutdown(std::net::Shutdown::Both);
     let _ = t1.join();
+}
+
+fn forward_http_response_only(
+    mut client: TcpStream,
+    mut upstream: TcpStream,
+    framing: RequestBodyFraming,
+    leftover: &[u8],
+    thread_name: &str,
+) {
+    let _ = client.set_read_timeout(None);
+    let _ = upstream.set_read_timeout(None);
+    match framing {
+        RequestBodyFraming::None => {
+            let _ = io::copy(&mut upstream, &mut client);
+            let _ = client.shutdown(std::net::Shutdown::Write);
+        }
+        RequestBodyFraming::ContentLength(total) => {
+            let leftover_len = leftover.len() as u64;
+            if !leftover.is_empty() && upstream.write_all(leftover).is_err() {
+                return;
+            }
+            let remaining = total.saturating_sub(leftover_len);
+            if remaining == 0 {
+                let _ = upstream.shutdown(std::net::Shutdown::Write);
+                let _ = io::copy(&mut upstream, &mut client);
+                let _ = client.shutdown(std::net::Shutdown::Write);
+                return;
+            }
+            let (Ok(c_read), Ok(mut u_write)) = (client.try_clone(), upstream.try_clone()) else {
+                return;
+            };
+            let t1 = match thread::Builder::new()
+                .name(thread_name.to_string())
+                .spawn(move || {
+                    let mut limited = c_read.take(remaining);
+                    let _ = io::copy(&mut limited, &mut u_write);
+                    let _ = u_write.shutdown(std::net::Shutdown::Write);
+                }) {
+                Ok(h) => h,
+                Err(err) => {
+                    log::warn!("Failed to spawn proxy body copy thread: {}", err);
+                    let _ = client.shutdown(std::net::Shutdown::Both);
+                    let _ = upstream.shutdown(std::net::Shutdown::Both);
+                    return;
+                }
+            };
+            let _ = io::copy(&mut upstream, &mut client);
+            let _ = client.shutdown(std::net::Shutdown::Write);
+            let _ = t1.join();
+        }
+        RequestBodyFraming::TransferEncoding => {
+            if !leftover.is_empty() && upstream.write_all(leftover).is_err() {
+                return;
+            }
+            relay_bidirectional(client, upstream, thread_name);
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -954,21 +1160,45 @@ fn handle_forwarder_connection(
     }
 
     let request_line = lines[0];
-    let mut req_parts = request_line.split_whitespace();
-    let (Some(method), Some(target), Some(version)) =
-        (req_parts.next(), req_parts.next(), req_parts.next())
-    else {
+    let Some((method, target, version)) = parse_strict_request_line(request_line) else {
         let _ = client.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n");
         return;
     };
-    if req_parts.next().is_some() || !version.starts_with("HTTP/1.") {
-        let _ = client.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n");
-        return;
-    }
 
     let is_connect = method.eq_ignore_ascii_case("CONNECT");
-    let target_url_to_validate = if is_connect {
-        format!("https://{}", target)
+    let canonical_connect_target = if is_connect {
+        let Some((connect_host, connect_port)) = parse_strict_connect_target(target) else {
+            let _ = client.write_all(b"HTTP/1.1 403 Forbidden\r\n\r\n");
+            return;
+        };
+        Some(format!("{}:{}", connect_host, connect_port))
+    } else {
+        None
+    };
+    let body_framing = if !is_connect {
+        let framing = match parse_request_body_framing(header_lines) {
+            Ok(f) => f,
+            Err(_) => {
+                let _ = client.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n");
+                return;
+            }
+        };
+        match framing {
+            RequestBodyFraming::None if !leftover.is_empty() => {
+                let _ = client.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n");
+                return;
+            }
+            RequestBodyFraming::ContentLength(n) if (leftover.len() as u64) > n => {
+                let _ = client.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n");
+                return;
+            }
+            _ => framing,
+        }
+    } else {
+        RequestBodyFraming::None
+    };
+    let target_url_to_validate = if let Some(ref canon) = canonical_connect_target {
+        format!("https://{}", canon)
     } else {
         target.to_string()
     };
@@ -990,6 +1220,10 @@ fn handle_forwarder_connection(
 
     match upstream {
         None => {
+            if !is_connect && parsed_target.scheme() != "http" {
+                let _ = client.write_all(b"HTTP/1.1 403 Forbidden\r\n\r\n");
+                return;
+            }
             // Direct egress mode: resolve DNS ONCE, verify every returned IP is public,
             // and dial the exact pinned SocketAddr (no second DNS lookup / TOCTOU).
             let pinned_addrs =
@@ -1036,10 +1270,13 @@ fn handle_forwarder_connection(
                 if origin.write_all(rebuilt.as_bytes()).is_err() {
                     return;
                 }
-                if !leftover.is_empty() && origin.write_all(leftover).is_err() {
-                    return;
-                }
-                relay_bidirectional(client, origin, "pdm-egress-http-copy");
+                forward_http_response_only(
+                    client,
+                    origin,
+                    body_framing,
+                    leftover,
+                    "pdm-egress-http-copy",
+                );
             }
         }
         Some(up) => {
@@ -1052,8 +1289,14 @@ fn handle_forwarder_connection(
             }
 
             let mut rebuilt = String::with_capacity(head_bytes.len() + 128);
-            rebuilt.push_str(request_line);
-            rebuilt.push_str("\r\n");
+            if let Some(ref canon) = canonical_connect_target {
+                rebuilt.push_str("CONNECT ");
+                rebuilt.push_str(canon);
+                rebuilt.push_str(" HTTP/1.1\r\n");
+            } else {
+                rebuilt.push_str(request_line);
+                rebuilt.push_str("\r\n");
+            }
             for line in header_lines {
                 if line.is_empty() {
                     continue;
@@ -1147,10 +1390,13 @@ fn handle_forwarder_connection(
                 }
                 relay_bidirectional(client, upstream_stream, "pdm-proxy-fwd-connect-copy");
             } else {
-                if !leftover.is_empty() && upstream_stream.write_all(leftover).is_err() {
-                    return;
-                }
-                relay_bidirectional(client, upstream_stream, "pdm-proxy-fwd-copy");
+                forward_http_response_only(
+                    client,
+                    upstream_stream,
+                    body_framing,
+                    leftover,
+                    "pdm-proxy-fwd-copy",
+                );
             }
         }
     }
@@ -1338,7 +1584,7 @@ impl ProxyRouterState {
             *cfg_guard = config;
         }
         let rev = self.revision.fetch_add(1, Ordering::AcqRel) + 1;
-        self.shutdown_all_forwarders();
+        self.shutdown_upstream_forwarders();
         Ok(self.build_status_with_rev(rev))
     }
 
@@ -1404,7 +1650,7 @@ impl ProxyRouterState {
         drop(cfg_guard);
 
         self.revision.fetch_add(1, Ordering::AcqRel);
-        self.shutdown_all_forwarders();
+        self.shutdown_upstream_forwarders();
         Ok(())
     }
 
@@ -1428,7 +1674,7 @@ impl ProxyRouterState {
         drop(creds);
 
         self.revision.fetch_add(1, Ordering::AcqRel);
-        self.shutdown_all_forwarders();
+        self.shutdown_upstream_forwarders();
         Ok(())
     }
 
@@ -1694,17 +1940,25 @@ impl ProxyRouterState {
         result
     }
 
-    pub fn shutdown_all_forwarders(&self) {
-        let mut detached: Vec<ForwarderInstance> = match self.forwarders.lock() {
+    /// Shuts down only upstream proxy forwarders (called on config/credential changes),
+    /// keeping `direct_egress` alive for resumed/in-flight `aria2c` downloads.
+    pub fn shutdown_upstream_forwarders(&self) {
+        let detached: Vec<ForwarderInstance> = match self.forwarders.lock() {
             Ok(mut guard) => guard.drain().map(|(_, fwd)| fwd).collect(),
-            Err(_) => Vec::new(),
+            Err(_) => return,
         };
-        if let Ok(mut direct_guard) = self.direct_egress.lock() {
-            if let Some(direct) = direct_guard.take() {
-                detached.push(direct);
-            }
-        }
         for mut fwd in detached {
+            fwd.shutdown();
+        }
+    }
+
+    pub fn shutdown_all_forwarders(&self) {
+        self.shutdown_upstream_forwarders();
+        let direct = match self.direct_egress.lock() {
+            Ok(mut guard) => guard.take(),
+            Err(_) => None,
+        };
+        if let Some(mut fwd) = direct {
             fwd.shutdown();
         }
     }
@@ -2866,7 +3120,174 @@ mod tests {
         assert_eq!(url1, url2);
         assert_eq!(tok1, tok2);
         assert!(!tok1.is_empty());
+
+        // set_config must shut down upstream forwarders only, keeping direct_egress alive
+        state
+            .set_config(ProxyConfig {
+                enabled: true,
+                allow_local_proxy: false,
+                default_mode: ProxyDefaultMode::Direct,
+                default_proxy_id: None,
+                proxies: vec![sample_proxy("p1", "1.1.1.1", 8080, 1)],
+                rules: vec![],
+            })
+            .expect("update config");
+        let (url3, tok3) = state
+            .ensure_aria2_egress_proxy(None)
+            .expect("direct egress still alive");
+        assert_eq!(url1, url3);
+        assert_eq!(tok1, tok3);
+
         state.shutdown_all_forwarders();
         assert!(state.direct_egress.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn test_relay_bidirectional_silent_client_completes_past_handshake_timeout() {
+        let origin_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin_addr = origin_listener.local_addr().unwrap();
+        let relay_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let relay_addr = relay_listener.local_addr().unwrap();
+
+        let origin_thread = thread::spawn(move || {
+            let (mut sock, _) = origin_listener.accept().unwrap();
+            thread::sleep(Duration::from_millis(200));
+            let _ = sock.write_all(b"delayed-download-payload");
+        });
+
+        let relay_thread = thread::spawn(move || {
+            let (client_side, _) = relay_listener.accept().unwrap();
+            let origin_side = TcpStream::connect(origin_addr).unwrap();
+            // Simulate short handshake timeout set prior to entering relay_bidirectional
+            client_side
+                .set_read_timeout(Some(Duration::from_millis(50)))
+                .unwrap();
+            origin_side
+                .set_read_timeout(Some(Duration::from_millis(50)))
+                .unwrap();
+            relay_bidirectional(client_side, origin_side, "test-relay-timeout");
+        });
+
+        let mut client = TcpStream::connect(relay_addr).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let mut received = String::new();
+        client.read_to_string(&mut received).unwrap();
+        assert_eq!(received, "delayed-download-payload");
+        origin_thread.join().unwrap();
+        relay_thread.join().unwrap();
+    }
+
+    #[test]
+    fn test_http_canonicalization_and_pipelining_smuggling_rejected() {
+        assert!(parse_strict_request_line("GET http://example.com/ HTTP/1.1").is_some());
+        assert!(parse_strict_request_line("GET  http://example.com/ HTTP/1.1").is_none());
+        assert!(parse_strict_request_line("GET\thttp://example.com/ HTTP/1.1").is_none());
+        assert!(parse_strict_request_line("GET http://example.com/ HTTP/1.2").is_none());
+
+        assert_eq!(
+            parse_strict_connect_target("example.com:443"),
+            Some(("example.com".to_string(), 443))
+        );
+        assert_eq!(
+            parse_strict_connect_target("[::1]:443"),
+            Some(("[::1]".to_string(), 443))
+        );
+        assert!(parse_strict_connect_target("example.com:443/path").is_none());
+        assert!(parse_strict_connect_target("example.com:443?x=1").is_none());
+        assert!(parse_strict_connect_target("example.com:443#frag").is_none());
+        assert!(parse_strict_connect_target("user@example.com:443").is_none());
+        assert!(parse_strict_connect_target("example.com").is_none());
+
+        // Host canonicalization + Keep-Alive + Connection hop-by-hop stripping
+        let parsed = reqwest::Url::parse("http://canon.example.com:8080/a?b=1").unwrap();
+        let built = build_direct_origin_request(
+            "GET",
+            &parsed,
+            "HTTP/1.1",
+            &[
+                "Host: evil.example",
+                "Host: duplicate.example",
+                "Keep-Alive: timeout=5",
+                "Connection: X-Hop-Secret, keep-alive",
+                "X-Hop-Secret: leak",
+                "Accept: */*",
+            ],
+            128,
+        );
+        assert!(built.contains("Host: canon.example.com:8080\r\n"));
+        assert!(!built.contains("evil.example"));
+        assert!(!built.contains("duplicate.example"));
+        assert!(!built.contains("Keep-Alive"));
+        assert!(!built.contains("X-Hop-Secret"));
+        assert!(built.contains("Accept: */*\r\n"));
+
+        // Live direct egress checks: GET https://, bad CONNECT target, pipelined 2nd request
+        let dial_count = Arc::new(AtomicUsize::new(0));
+        let dial_count_t = Arc::clone(&dial_count);
+        let inst = spawn_forwarder_with_deps(
+            "canon-check",
+            None,
+            1,
+            Arc::new(|_host, port| {
+                Ok(vec![SocketAddr::new(
+                    "93.184.216.34".parse().unwrap(),
+                    port,
+                )])
+            }),
+            Arc::new(move |_addr, _timeout| {
+                dial_count_t.fetch_add(1, Ordering::SeqCst);
+                Err(io::Error::new(
+                    io::ErrorKind::ConnectionRefused,
+                    "must not dial",
+                ))
+            }),
+        )
+        .expect("spawn");
+        let auth = base64_encode(format!("pdm:{}", inst.auth_token).as_bytes());
+
+        // GET https:// rejected in direct mode -> 403
+        let r_https = send_raw_proxy_request(
+            inst.port,
+            &format!(
+                "GET https://example.com/ HTTP/1.1\r\nHost: example.com\r\nProxy-Authorization: Basic {}\r\n\r\n",
+                auth
+            ),
+        );
+        assert!(r_https.contains("403 Forbidden"));
+
+        // CONNECT with path/userinfo rejected -> 403
+        let r_bad_conn = send_raw_proxy_request(
+            inst.port,
+            &format!(
+                "CONNECT example.com:443/path HTTP/1.1\r\nHost: example.com:443\r\nProxy-Authorization: Basic {}\r\n\r\n",
+                auth
+            ),
+        );
+        assert!(r_bad_conn.contains("403 Forbidden"));
+
+        // Pipelined 2nd request on GET without body headers -> 400
+        let r_pipe = send_raw_proxy_request(
+            inst.port,
+            &format!(
+                "GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\nProxy-Authorization: Basic {}\r\n\r\nGET http://127.0.0.1/ HTTP/1.1\r\n\r\n",
+                auth
+            ),
+        );
+        assert!(r_pipe.contains("400 Bad Request"));
+
+        // Conflicting Content-Length -> 400
+        let r_cl = send_raw_proxy_request(
+            inst.port,
+            &format!(
+                "POST http://example.com/ HTTP/1.1\r\nHost: example.com\r\nContent-Length: 5\r\nContent-Length: 10\r\nProxy-Authorization: Basic {}\r\n\r\nhello",
+                auth
+            ),
+        );
+        assert!(r_cl.contains("400 Bad Request"));
+
+        assert_eq!(dial_count.load(Ordering::SeqCst), 0);
+        drop(inst);
     }
 }

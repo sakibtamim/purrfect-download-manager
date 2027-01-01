@@ -1074,6 +1074,21 @@ async fn run_command_buffered_once(
     }
 }
 
+/// Returns cleared proxy env vars so child `yt-dlp` never inherits host proxy or
+/// `NO_PROXY` bypass settings.
+pub(crate) fn cleared_ytdlp_proxy_env() -> Vec<(String, String)> {
+    vec![
+        ("HTTP_PROXY".to_string(), String::new()),
+        ("HTTPS_PROXY".to_string(), String::new()),
+        ("ALL_PROXY".to_string(), String::new()),
+        ("http_proxy".to_string(), String::new()),
+        ("https_proxy".to_string(), String::new()),
+        ("all_proxy".to_string(), String::new()),
+        ("NO_PROXY".to_string(), String::new()),
+        ("no_proxy".to_string(), String::new()),
+    ]
+}
+
 /// Builds child-process proxy environment variables for `yt-dlp` so the ephemeral
 /// loopback egress token never appears in OS process `argv` / `ps` listings.
 pub(crate) fn build_ytdlp_proxy_env(proxy_url: &str, token: &str) -> Vec<(String, String)> {
