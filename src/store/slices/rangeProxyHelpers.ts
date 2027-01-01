@@ -134,6 +134,7 @@ export async function rebindStaleProxyUri(
     if (!LOOPBACK_RANGE_PROXY_RE.test(freshUri)) {
       return false;
     }
+    await aria2Client.changeOption(gid, { 'all-proxy': '' });
     if (freshUri !== staleUri) {
       await aria2Client.changeUri(gid, 1, [staleUri], [freshUri]);
     }

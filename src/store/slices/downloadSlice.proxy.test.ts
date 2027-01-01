@@ -126,6 +126,10 @@ describe('googlevideo range proxy integration', () => {
     );
 
     const callOrder: string[] = [];
+    const changeOptionSpy = vi.spyOn(aria2Client, 'changeOption').mockImplementation(async () => {
+      callOrder.push('changeOption');
+      return 'OK';
+    });
     const changeUriSpy = vi.spyOn(aria2Client, 'changeUri').mockImplementation(async () => {
       callOrder.push('changeUri');
       return [1, 1];
@@ -158,9 +162,10 @@ describe('googlevideo range proxy integration', () => {
 
     await useTestStore.getState().resumeDownload('gid-stale');
 
+    expect(changeOptionSpy).toHaveBeenCalledWith('gid-stale', { 'all-proxy': '' });
     expect(changeUriSpy).toHaveBeenCalledWith('gid-stale', 1, [staleProxyUri], [freshProxyUri]);
     expect(unpauseSpy).toHaveBeenCalledWith('gid-stale');
-    expect(callOrder).toEqual(['changeUri', 'unpause']);
+    expect(callOrder).toEqual(['changeOption', 'changeUri', 'unpause']);
   });
 
   it('fetchDownloads preserves original downloadUrl on completion and rebinds paused/waiting stale proxy URIs', async () => {
@@ -230,6 +235,7 @@ describe('googlevideo range proxy integration', () => {
         ],
       },
     ]);
+    const changeOptionSpy = vi.spyOn(aria2Client, 'changeOption').mockResolvedValue('OK');
     const changeUriSpy = vi.spyOn(aria2Client, 'changeUri').mockResolvedValue([1, 1]);
 
     const useTestStore = createDownloadTestStore();
@@ -238,6 +244,7 @@ describe('googlevideo range proxy integration', () => {
     expect((await metaStore.get<CachedMeta>('gid-complete-proxy'))?.downloadUrl).toBe(
       originalCompleteUrl
     );
+    expect(changeOptionSpy).toHaveBeenCalledWith('gid-paused-proxy', { 'all-proxy': '' });
     expect(changeUriSpy).toHaveBeenCalledTimes(1);
     expect(changeUriSpy).toHaveBeenCalledWith(
       'gid-paused-proxy',
@@ -273,6 +280,7 @@ describe('googlevideo range proxy integration', () => {
       return undefined;
     });
 
+    const changeOptionSpy = vi.spyOn(aria2Client, 'changeOption').mockResolvedValue('OK');
     const changeUriSpy = vi.spyOn(aria2Client, 'changeUri').mockResolvedValue([1, 1]);
     vi.spyOn(aria2Client, 'unpause').mockResolvedValue('gid-retry-rebind');
     vi.spyOn(aria2Client, 'tellActive').mockResolvedValue([
@@ -324,6 +332,7 @@ describe('googlevideo range proxy integration', () => {
 
     shouldFail = false;
     await useTestStore.getState().resumeDownload('gid-retry-rebind');
+    expect(changeOptionSpy).toHaveBeenCalledWith('gid-retry-rebind', { 'all-proxy': '' });
     expect(changeUriSpy).toHaveBeenCalledTimes(1);
     expect(changeUriSpy).toHaveBeenCalledWith('gid-retry-rebind', 1, [staleProxy], [freshProxy]);
     expect((await metaStore.get<CachedMeta>('gid-retry-rebind'))?.downloadUrl).toBe(originalUrl);

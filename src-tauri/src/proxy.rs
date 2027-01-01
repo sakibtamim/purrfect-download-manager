@@ -1054,7 +1054,6 @@ fn forward_http_response_only(
             }
             let remaining = total.saturating_sub(leftover_len);
             if remaining == 0 {
-                let _ = upstream.shutdown(std::net::Shutdown::Write);
                 let _ = io::copy(&mut upstream, &mut client);
                 let _ = client.shutdown(std::net::Shutdown::Write);
                 return;
@@ -1078,7 +1077,7 @@ fn forward_http_response_only(
                 }
             };
             let _ = io::copy(&mut upstream, &mut client);
-            let _ = client.shutdown(std::net::Shutdown::Write);
+            let _ = client.shutdown(std::net::Shutdown::Both);
             let _ = t1.join();
         }
         RequestBodyFraming::TransferEncoding => {
