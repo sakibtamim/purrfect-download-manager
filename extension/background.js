@@ -319,15 +319,21 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message.type === "MUTE_HOST") {
     let senderHost = "";
     if (sender.tab) {
-      if (sender.tab.url && isHttpUrl(sender.tab.url)) {
+      const sourceUrl =
+        sender.url && isHttpUrl(sender.url)
+          ? sender.url
+          : sender.tab.url && isHttpUrl(sender.tab.url)
+            ? sender.tab.url
+            : "";
+      if (sourceUrl) {
         try {
-          senderHost = new URL(sender.tab.url).hostname;
+          senderHost = normalizeHost(new URL(sourceUrl).hostname);
         } catch {
           senderHost = "";
         }
       }
     } else {
-      senderHost = typeof message.host === "string" ? message.host.trim() : "";
+      senderHost = normalizeHost(typeof message.host === "string" ? message.host : "");
     }
     return respondAsync(handleMuteHost(senderHost, message.muted), "Mute failed");
   }

@@ -542,4 +542,245 @@ describe('extension bg-media-sniffer opaque names, dedupe, and audio badges', ()
     clear(7);
     clear(8);
   });
+
+  it('persists and hydrates bounded tabBuckets across simulated worker restarts and degrades when session storage is absent', async () => {
+    const store: Record<string, unknown> = {};
+    const makeSessionChrome = () => ({
+      runtime: {},
+      storage: {
+        session: {
+          get: async (key: string) => ({ [key]: store[key] }),
+          set: async (items: Record<string, unknown>) => {
+            Object.assign(store, items);
+          },
+        },
+      },
+    });
+
+    const worker1 = loadBgSniffer(makeSessionChrome());
+    const process1 = worker1.processHeadersReceived as (details: unknown) => unknown;
+    const persist1 = worker1.persistTabBuckets as () => Promise<void>;
+    const hydrate1 = worker1.hydrateTabBuckets as () => Promise<void>;
+
+    await hydrate1();
+    process1({
+      tabId: 12,
+      frameId: 0,
+      statusCode: 200,
+      documentUrl: 'https://video.example/watch',
+      url: 'https://cdn.example/movie.mp4',
+      responseHeaders: [
+        { name: 'Content-Type', value: 'video/mp4' },
+        { name: 'Content-Length', value: '500000' },
+      ],
+    });
+    await persist1();
+
+    // Simulate MV3 service worker suspension and restart with a fresh module instance.
+    const worker2 = loadBgSniffer(makeSessionChrome());
+    const hydrate2 = worker2.hydrateTabBuckets as () => Promise<void>;
+    const getStreams2 = worker2.getTabStreams as (tabId: number) => Array<Record<string, unknown>>;
+    const clear2 = worker2.clearTabStreams as (tabId: number) => void;
+    const process2 = worker2.processHeadersReceived as (details: unknown) => unknown;
+
+    // Capture a live stream before hydration resolves — merge must keep both streams.
+    process2({
+      tabId: 12,
+      frameId: 0,
+      statusCode: 200,
+      documentUrl: 'https://video.example/watch',
+      url: 'https://cdn.example/audio.m4a',
+      responseHeaders: [
+        { name: 'Content-Type', value: 'audio/mp4' },
+        { name: 'Content-Length', value: '120000' },
+      ],
+    });
+    await hydrate2();
+
+    const urls = getStreams2(12).map((s) => s.url);
+    expect(urls).toContain('https://cdn.example/movie.mp4');
+    expect(urls).toContain('https://cdn.example/audio.m4a');
+    clear2(12);
+
+    // Gracefully skips when chrome.storage.session is absent (e.g. Firefox or older environments).
+    const noSessionWorker = loadBgSniffer({ runtime: {} });
+    await expect((noSessionWorker.hydrateTabBuckets as () => Promise<void>)()).resolves.toBeUndefined();
+    await expect((noSessionWorker.persistTabBuckets as () => Promise<void>)()).resolves.toBeUndefined();
+  });
+});
+
+function loadBgHashCache(chromeMock?: Record<string, unknown>) {
+  const code = fs.readFileSync(path.join(EXTENSION_DIR, 'bg-hash-cache.js'), 'utf8');
+  const sandbox: Record<string, unknown> = {
+    URL,
+    Date,
+    Math,
+    Number,
+    Map,
+    Set,
+    Array,
+    Object,
+    String,
+    Boolean,
+    RegExp,
+    Promise,
+    setTimeout: () => 0,
+    clearTimeout: () => {},
+    console,
+    ...(chromeMock ? { chrome: chromeMock } : {}),
+  };
+  sandbox.globalThis = sandbox;
+  vm.runInNewContext(code, sandbox, { filename: 'bg-hash-cache.js' });
+  return sandbox.__pdmBg as Record<string, (...args: unknown[]) => unknown>;
+}
+
+describe('MV3 session persistence for hash cache and iframe mute host', () => {
+  it('persists and hydrates bounded sniffedHashes via chrome.storage.session and skips gracefully when absent', async () => {
+    const store: Record<string, unknown> = {};
+    const makeSessionChrome = () => ({
+      runtime: {},
+      storage: {
+        session: {
+          get: async (key: string) => ({ [key]: store[key] }),
+          set: async (items: Record<string, unknown>) => {
+            Object.assign(store, items);
+          },
+        },
+      },
+    });
+
+    const digest = 'a'.repeat(64);
+    const worker1 = loadBgHashCache(makeSessionChrome());
+    await (worker1.hydrateSniffedHashes as () => Promise<void>)();
+    (worker1.storeHash as (url: string, checksum: unknown) => void)(
+      'https://cdn.example/archive.tar.gz',
+      { algorithm: 'sha256', digest, source: 'dom' }
+    );
+    await (worker1.persistSniffedHashes as () => Promise<void>)();
+
+    const worker2 = loadBgHashCache(makeSessionChrome());
+    await (worker2.hydrateSniffedHashes as () => Promise<void>)();
+    const found = (worker2.lookupHash as (u: string) => Record<string, unknown> | null)(
+      'https://cdn.example/archive.tar.gz'
+    );
+    expect(found).not.toBeNull();
+    expect(found?.algorithm).toBe('sha256');
+    expect(found?.digest).toBe(digest);
+
+    // Gracefully skips when chrome.storage.session is absent.
+    const noSessionWorker = loadBgHashCache({ runtime: {} });
+    await expect((noSessionWorker.hydrateSniffedHashes as () => Promise<void>)()).resolves.toBeUndefined();
+    await expect((noSessionWorker.persistSniffedHashes as () => Promise<void>)()).resolves.toBeUndefined();
+  });
+
+  it('MUTE_HOST from a cross-origin iframe mutes the iframe host instead of the parent site', async () => {
+    const localStore: Record<string, unknown> = { pdm_enabled: true, pdm_muted_hosts: [] };
+    let messageListener:
+      | ((message: unknown, sender: unknown, sendResponse: (res: unknown) => void) => boolean)
+      | null = null;
+
+    const chromeMock = {
+      runtime: {
+        id: 'pdm-test-ext',
+        onMessage: {
+          addListener: (
+            fn: (message: unknown, sender: unknown, sendResponse: (res: unknown) => void) => boolean
+          ) => {
+            messageListener = fn;
+          },
+        },
+        onInstalled: { addListener: () => {} },
+        onStartup: { addListener: () => {} },
+        sendNativeMessage: () => {},
+      },
+      storage: {
+        local: {
+          get: async (keys: string[]) => {
+            const out: Record<string, unknown> = {};
+            for (const k of keys) out[k] = localStore[k];
+            return out;
+          },
+          set: async (items: Record<string, unknown>) => {
+            Object.assign(localStore, items);
+          },
+        },
+        onChanged: { addListener: () => {} },
+      },
+      tabs: {
+        onUpdated: { addListener: () => {} },
+        onRemoved: { addListener: () => {} },
+        query: async () => [],
+      },
+      contextMenus: {
+        create: () => {},
+        removeAll: (cb?: () => void) => cb?.(),
+        onClicked: { addListener: () => {} },
+      },
+      downloads: {
+        onDeterminingFilename: { addListener: () => {} },
+      },
+      notifications: { create: () => {} },
+      webRequest: { onHeadersReceived: { addListener: () => {} } },
+      scripting: { executeScript: async () => {} },
+    };
+
+    const sandbox: Record<string, unknown> = {
+      URL,
+      Date,
+      Math,
+      Number,
+      Map,
+      Set,
+      Array,
+      Object,
+      String,
+      Boolean,
+      RegExp,
+      Promise,
+      decodeURIComponent,
+      setTimeout: () => 0,
+      clearTimeout: () => {},
+      console,
+      chrome: chromeMock,
+      navigator: { userAgent: 'Mozilla/5.0 PDMTest' },
+    };
+    sandbox.globalThis = sandbox;
+
+    for (const file of ['bg-hash-cache.js', 'bg-transport.js', 'bg-media-sniffer.js', 'background.js']) {
+      const code = fs.readFileSync(path.join(EXTENSION_DIR, file), 'utf8');
+      vm.runInNewContext(code, sandbox, { filename: file });
+    }
+
+    expect(messageListener).not.toBeNull();
+
+    const sendMute = (sender: unknown, message: unknown) =>
+      new Promise<Record<string, unknown>>((resolve) => {
+        messageListener!(message, sender, (res) => resolve(res as Record<string, unknown>));
+      });
+
+    const iframeRes = await sendMute(
+      {
+        id: 'pdm-test-ext',
+        url: 'https://player.embed.example/v',
+        tab: { id: 1, url: 'https://parent.site/page' },
+      },
+      { type: 'MUTE_HOST', host: 'player.embed.example', muted: true }
+    );
+    expect(iframeRes.ok).toBe(true);
+    expect(iframeRes.host).toBe('player.embed.example');
+    expect(iframeRes.mutedHosts).toEqual(['player.embed.example']);
+    expect(iframeRes.mutedHosts).not.toContain('parent.site');
+
+    // Non-http(s) iframe sender (about:blank) falls back cleanly to sender.tab.url.
+    const blankIframeRes = await sendMute(
+      {
+        id: 'pdm-test-ext',
+        url: 'about:blank',
+        tab: { id: 2, url: 'https://Parent.Site./page' },
+      },
+      { type: 'MUTE_HOST', muted: true }
+    );
+    expect(blankIframeRes.ok).toBe(true);
+    expect(blankIframeRes.host).toBe('parent.site');
+  });
 });

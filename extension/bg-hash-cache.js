@@ -4,6 +4,8 @@
   const HASH_TTL_MS = 10 * 60 * 1000;
   const MAX_BATCH_URLS = 100;
   const MAX_MUTED_HOSTS = 200;
+  const SESSION_HASHES_KEY = "pdm_sniffed_hashes";
+  const SESSION_PERSIST_DEBOUNCE_MS = 150;
 
   const VALID_ALGO_LENGTHS = {
     md5: 32,
@@ -16,6 +18,120 @@
   const HEX_DIGEST_REGEX = /^[a-fA-F0-9]+$/;
 
   const sniffedHashes = new Map();
+  let persistTimer = null;
+  let hydrationDone = false;
+  let hydrationPromise = null;
+
+  function getSessionStorage() {
+    if (typeof chrome === "undefined") return null;
+    const session = chrome.storage?.session;
+    if (!session || typeof session.get !== "function" || typeof session.set !== "function") {
+      return null;
+    }
+    return session;
+  }
+
+  function serializeSniffedHashes(now = Date.now()) {
+    pruneExpiredHashes(now);
+    const entries = [];
+    for (const [key, entry] of sniffedHashes) {
+      if (!entry || now > entry.expiresAt || !isValidChecksum(entry.checksum)) continue;
+      entries.push([key, { checksum: entry.checksum, expiresAt: entry.expiresAt }]);
+    }
+    return entries.length > MAX_SNIFFED_HASHES
+      ? entries.slice(entries.length - MAX_SNIFFED_HASHES)
+      : entries;
+  }
+
+  function persistSniffedHashes() {
+    if (persistTimer !== null) {
+      clearTimeout(persistTimer);
+      persistTimer = null;
+    }
+    const session = getSessionStorage();
+    if (!session) return Promise.resolve();
+    if (!hydrationDone && hydrationPromise) {
+      return hydrationPromise.then(() => persistSniffedHashes());
+    }
+    try {
+      const res = session.set({ [SESSION_HASHES_KEY]: serializeSniffedHashes() });
+      if (res && typeof res.then === "function") {
+        return res.catch(() => {});
+      }
+      return Promise.resolve();
+    } catch {
+      return Promise.resolve();
+    }
+  }
+
+  function schedulePersistHashes() {
+    if (!getSessionStorage()) return;
+    if (persistTimer !== null) clearTimeout(persistTimer);
+    persistTimer = setTimeout(() => {
+      persistTimer = null;
+      persistSniffedHashes();
+    }, SESSION_PERSIST_DEBOUNCE_MS);
+  }
+
+  function hydrateSniffedHashes() {
+    if (hydrationPromise) return hydrationPromise;
+    const session = getSessionStorage();
+    if (!session) {
+      hydrationDone = true;
+      hydrationPromise = Promise.resolve();
+      return hydrationPromise;
+    }
+    hydrationPromise = (async () => {
+      try {
+        const data = await session.get(SESSION_HASHES_KEY);
+        if (typeof chrome !== "undefined" && chrome.runtime?.lastError) return;
+        const raw = data?.[SESSION_HASHES_KEY];
+        if (!Array.isArray(raw)) return;
+
+        const now = Date.now();
+        const hydrated = new Map();
+        for (const item of raw) {
+          if (!Array.isArray(item) || item.length !== 2) continue;
+          const [key, entry] = item;
+          if (typeof key !== "string" || !key || !entry || typeof entry !== "object") continue;
+          if (typeof entry.expiresAt !== "number" || now > entry.expiresAt) continue;
+          if (!isValidChecksum(entry.checksum)) continue;
+          hydrated.set(key, {
+            checksum: {
+              algorithm: entry.checksum.algorithm.toLowerCase(),
+              digest: entry.checksum.digest.trim().toLowerCase(),
+              source: typeof entry.checksum.source === "string" ? entry.checksum.source.slice(0, 32) : "dom",
+              timestamp: typeof entry.checksum.timestamp === "number" ? entry.checksum.timestamp : now,
+            },
+            expiresAt: entry.expiresAt,
+          });
+        }
+
+        // Merge live entries captured before hydration resolved so nothing new is overwritten.
+        for (const [key, entry] of sniffedHashes) {
+          if (!entry || now > entry.expiresAt) continue;
+          hydrated.delete(key);
+          hydrated.set(key, entry);
+        }
+
+        while (hydrated.size > MAX_SNIFFED_HASHES) {
+          const oldestKey = hydrated.keys().next().value;
+          if (oldestKey === undefined) break;
+          hydrated.delete(oldestKey);
+        }
+
+        sniffedHashes.clear();
+        for (const [key, entry] of hydrated) {
+          sniffedHashes.set(key, entry);
+        }
+      } catch {
+        // Degrade gracefully when session storage is unavailable or fails
+      } finally {
+        hydrationDone = true;
+      }
+    })();
+    return hydrationPromise;
+  }
 
   function normalizeHost(rawHost) {
     if (!rawHost || typeof rawHost !== "string") return "";
@@ -124,6 +240,7 @@
       }
     }
     sniffedHashes.set(key, { checksum, expiresAt: now + HASH_TTL_MS });
+    schedulePersistHashes();
   }
 
   function getHashEntry(key) {
@@ -132,6 +249,7 @@
     if (!entry) return null;
     if (Date.now() > entry.expiresAt) {
       sniffedHashes.delete(key);
+      schedulePersistHashes();
       return null;
     }
     sniffedHashes.delete(key);
@@ -249,9 +367,12 @@
     return "";
   }
 
+  hydrateSniffedHashes();
+
   global.__pdmBg = Object.assign(global.__pdmBg || {}, {
     MAX_BATCH_URLS,
     MAX_MUTED_HOSTS,
+    SESSION_HASHES_KEY,
     normalizeHost,
     sanitizeMutedHosts,
     isHttpUrl,
@@ -261,6 +382,8 @@
     isValidChecksum,
     storeHash,
     lookupHash,
+    hydrateSniffedHashes,
+    persistSniffedHashes,
     collectCookiesForUrl,
   });
 })(globalThis);
