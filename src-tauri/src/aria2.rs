@@ -99,6 +99,7 @@ impl Aria2Lifecycle {
 pub(crate) enum Aria2BinaryChoice {
     Sidecar,
     System(PathBuf),
+    Missing,
 }
 
 pub(crate) fn parse_aria2_version(stdout: &str) -> Option<(u32, u32, u32)> {
@@ -149,7 +150,7 @@ fn should_prefer_system_aria2(
 }
 
 #[cfg(unix)]
-fn validate_trusted_system_binary(path: &Path) -> Option<PathBuf> {
+pub(crate) fn validate_trusted_system_binary(path: &Path) -> Option<PathBuf> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
     if !path.is_absolute() {
@@ -238,25 +239,27 @@ fn probe_aria2_binary_version(program: &std::ffi::OsStr) -> Option<(u32, u32, u3
     parse_aria2_version(&stdout)
 }
 
-pub(crate) fn select_aria2_binary() -> Aria2BinaryChoice {
-    let trusted_system = resolve_trusted_system_aria2_path();
-    let Some(sidecar_path) = crate::sidecars::resolve_sidecar_binary_path("pdm-aria2c")
-        .filter(|p| crate::sidecars::is_usable_sidecar_binary(p))
+pub(crate) fn select_aria2_binary_from(
+    sidecar_path: Option<&Path>,
+    trusted_system: Option<&Path>,
+    probe_version: impl Fn(&std::ffi::OsStr) -> Option<(u32, u32, u32)>,
+) -> Aria2BinaryChoice {
+    let Some(sidecar_path) = sidecar_path.filter(|p| crate::sidecars::is_usable_sidecar_binary(p))
     else {
         if let Some(sys_path) = trusted_system {
             log::info!(
                 "Bundled pdm-aria2c sidecar is empty/missing; using trusted system aria2c at '{}'",
                 sys_path.display()
             );
-            return Aria2BinaryChoice::System(sys_path);
+            return Aria2BinaryChoice::System(sys_path.to_path_buf());
         }
         log::info!(
             "Bundled pdm-aria2c sidecar is empty/missing and no trusted system aria2c was found"
         );
-        return Aria2BinaryChoice::Sidecar;
+        return Aria2BinaryChoice::Missing;
     };
 
-    let sidecar_ver = probe_aria2_binary_version(sidecar_path.as_os_str());
+    let sidecar_ver = probe_version(sidecar_path.as_os_str());
     let Some(side_ver) = sidecar_ver else {
         log::warn!("Failed to parse bundled pdm-aria2c version; failing closed to bundled sidecar");
         return Aria2BinaryChoice::Sidecar;
@@ -264,7 +267,7 @@ pub(crate) fn select_aria2_binary() -> Aria2BinaryChoice {
     let Some(sys_path) = trusted_system else {
         return Aria2BinaryChoice::Sidecar;
     };
-    let sys_ver = probe_aria2_binary_version(sys_path.as_os_str());
+    let sys_ver = probe_version(sys_path.as_os_str());
     if should_prefer_system_aria2(Some(side_ver), sys_ver) {
         log::info!(
             "Using newer trusted system aria2c ({:?}) at '{}' over bundled ({:?})",
@@ -272,10 +275,20 @@ pub(crate) fn select_aria2_binary() -> Aria2BinaryChoice {
             sys_path.display(),
             side_ver
         );
-        Aria2BinaryChoice::System(sys_path)
+        Aria2BinaryChoice::System(sys_path.to_path_buf())
     } else {
         Aria2BinaryChoice::Sidecar
     }
+}
+
+pub(crate) fn select_aria2_binary() -> Aria2BinaryChoice {
+    let trusted_system = resolve_trusted_system_aria2_path();
+    let sidecar_path = crate::sidecars::resolve_sidecar_binary_path("pdm-aria2c");
+    select_aria2_binary_from(
+        sidecar_path.as_deref(),
+        trusted_system.as_deref(),
+        probe_aria2_binary_version,
+    )
 }
 
 struct RestartBudget {
@@ -449,6 +462,10 @@ fn spawn_aria2_process(
             .args(args.iter().map(String::as_str))
             .envs(ARIA2_CLEARED_PROXY_ENV.iter().copied())
             .spawn(),
+        Aria2BinaryChoice::Missing => Err(tauri_plugin_shell::Error::Io(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "aria2c binary not found (no bundled sidecar or trusted system binary)",
+        ))),
     }
 }
 
@@ -1400,10 +1417,22 @@ pub(crate) fn start_aria2_daemon(
     );
 
     let binary_choice = select_aria2_binary();
+    if matches!(binary_choice, Aria2BinaryChoice::Missing) {
+        let err_msg = "aria2 is not installed on this system. Install the aria2 package (e.g. apt install aria2, pacman -S aria2, or dnf install aria2) or run pnpm setup to bundle sidecars.".to_string();
+        log::error!("{}", err_msg);
+        eprintln!("{}", err_msg);
+        if let Some(log_buf) = app.try_state::<crate::diagnostics::DiagnosticsLogBuffer>() {
+            log_buf.push("error", "aria2", &err_msg);
+        }
+        set_aria2_error(error_state, Some(err_msg.clone()));
+        let _ = app.emit("aria2-error", err_msg);
+        return Ok(aria2_port);
+    }
     if let Some(log_buf) = app.try_state::<crate::diagnostics::DiagnosticsLogBuffer>() {
         let src_label = match &binary_choice {
             Aria2BinaryChoice::Sidecar => "bundled sidecar",
             Aria2BinaryChoice::System(_) => "system binary",
+            Aria2BinaryChoice::Missing => "missing",
         };
         log_buf.push(
             "info",
@@ -1598,7 +1627,7 @@ pub(crate) fn start_aria2_daemon(
         }
         Err(err) => {
             let err_msg = format!(
-                "Failed to spawn aria2 daemon: {}. Please ensure aria2 is installed via pacman -S aria2 or run pnpm setup.",
+                "Failed to spawn aria2 daemon: {}. Install the aria2 package (e.g. apt install aria2, pacman -S aria2, or dnf install aria2) or run pnpm setup to bundle sidecars.",
                 err
             );
             log::error!("{}", err_msg);
@@ -1835,6 +1864,40 @@ mod tests {
         // Fail closed when sidecar version cannot be parsed
         assert!(!should_prefer_system_aria2(None, Some((1, 37, 0))));
         assert!(!should_prefer_system_aria2(None, None));
+    }
+
+    #[test]
+    fn test_select_aria2_binary_handles_absent_bundled_sidecar() {
+        let missing_sidecar = Path::new("/nonexistent/pdm-aria2c");
+        let sys_path = Path::new("/usr/bin/aria2c");
+
+        // Absent bundled sidecar + trusted system -> System immediately without probing
+        assert_eq!(
+            select_aria2_binary_from(Some(missing_sidecar), Some(sys_path), |_| {
+                panic!("must not probe when bundled sidecar is absent")
+            }),
+            Aria2BinaryChoice::System(sys_path.to_path_buf())
+        );
+        assert_eq!(
+            select_aria2_binary_from(None, Some(sys_path), |_| {
+                panic!("must not probe when bundled sidecar is absent")
+            }),
+            Aria2BinaryChoice::System(sys_path.to_path_buf())
+        );
+
+        // Absent bundled sidecar + absent trusted system -> Missing (no misleading Sidecar)
+        assert_eq!(
+            select_aria2_binary_from(Some(missing_sidecar), None, |_| {
+                panic!("must not probe when bundled sidecar is absent")
+            }),
+            Aria2BinaryChoice::Missing
+        );
+        assert_eq!(
+            select_aria2_binary_from(None, None, |_| {
+                panic!("must not probe when bundled sidecar is absent")
+            }),
+            Aria2BinaryChoice::Missing
+        );
     }
 
     #[test]

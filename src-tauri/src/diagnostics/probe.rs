@@ -184,17 +184,10 @@ pub(super) fn probe_aria2_diagnostic() -> BinaryDiagnostic {
             {
                 (BinarySource::Bundled, Some(side))
             } else {
-                #[cfg(windows)]
-                let names = &["aria2c.exe", "aria2c"];
-                #[cfg(not(windows))]
-                let names = &["aria2c"];
-                if let Some(sys) = find_executable_on_path(names) {
-                    (BinarySource::System, Some(sys))
-                } else {
-                    (BinarySource::Missing, None)
-                }
+                (BinarySource::Missing, None)
             }
         }
+        Aria2BinaryChoice::Missing => (BinarySource::Missing, None),
     };
     let version = path
         .as_deref()
@@ -216,25 +209,45 @@ pub(super) fn probe_ytdlp_diagnostic(
     let sys_names = &["yt-dlp.exe", "yt-dlp"];
     #[cfg(not(windows))]
     let sys_names = &["yt-dlp"];
-    let system_path = find_executable_on_path(sys_names);
+    let trusted_system_path = sidecars::resolve_trusted_system_ytdlp_path();
 
-    let selection = sidecars::resolve_ytdlp_binary_order(
-        managed_path,
-        bundled_path.as_deref(),
-        system_path.as_deref(),
-    );
+    let (source, path, version) =
+        if let Some(m_path) = managed_path.filter(|p| sidecars::is_valid_managed_binary(p)) {
+            let m_out = run_probe_with_timeout(m_path, &["--version"], PROBE_TIMEOUT);
+            let m_segs = m_out.as_deref().and_then(sidecars::parse_ytdlp_version);
+            let m_ver = m_out.as_deref().and_then(parse_ytdlp_version_string);
 
-    let (source, path) = match selection {
-        YtdlpBinarySource::Managed(p) => (BinarySource::Managed, Some(p)),
-        YtdlpBinarySource::Bundled(p) => (BinarySource::Bundled, Some(p)),
-        YtdlpBinarySource::System(p) => (BinarySource::System, Some(p)),
-        YtdlpBinarySource::Missing => (BinarySource::Missing, None),
-    };
-
-    let version = path
-        .as_deref()
-        .and_then(|p| run_probe_with_timeout(p, &["--version"], PROBE_TIMEOUT))
-        .and_then(|out| parse_ytdlp_version_string(&out));
+            if let Some(ref s_path) = trusted_system_path {
+                let s_out = run_probe_with_timeout(s_path, &["--version"], PROBE_TIMEOUT);
+                let s_segs = s_out.as_deref().and_then(sidecars::parse_ytdlp_version);
+                let s_ver = s_out.as_deref().and_then(parse_ytdlp_version_string);
+                if sidecars::should_prefer_system_ytdlp(m_segs.as_deref(), s_segs.as_deref()) {
+                    (BinarySource::System, Some(s_path.clone()), s_ver)
+                } else {
+                    (BinarySource::Managed, Some(m_path.to_path_buf()), m_ver)
+                }
+            } else {
+                (BinarySource::Managed, Some(m_path.to_path_buf()), m_ver)
+            }
+        } else {
+            let system_path = trusted_system_path.or_else(|| find_executable_on_path(sys_names));
+            let selection = sidecars::resolve_ytdlp_binary_order(
+                None,
+                bundled_path.as_deref(),
+                system_path.as_deref(),
+            );
+            let (src, p) = match selection {
+                YtdlpBinarySource::Managed(p) => (BinarySource::Managed, Some(p)),
+                YtdlpBinarySource::Bundled(p) => (BinarySource::Bundled, Some(p)),
+                YtdlpBinarySource::System(p) => (BinarySource::System, Some(p)),
+                YtdlpBinarySource::Missing => (BinarySource::Missing, None),
+            };
+            let ver = p
+                .as_deref()
+                .and_then(|bin| run_probe_with_timeout(bin, &["--version"], PROBE_TIMEOUT))
+                .and_then(|out| parse_ytdlp_version_string(&out));
+            (src, p, ver)
+        };
 
     let managed_status = if source == BinarySource::Managed {
         YtdlpManagedOverrideStatus {

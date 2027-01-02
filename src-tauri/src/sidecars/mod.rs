@@ -54,10 +54,11 @@ pub(crate) use ytdlp::{
 pub(crate) use ytdlp::{
     build_ytdlp_download_args_with_options, build_ytdlp_extract_args_with_options,
     build_ytdlp_playlist_args_with_options, ensure_managed_bin_dir, has_usable_sidecar,
-    is_usable_sidecar_binary, is_valid_managed_binary, managed_ytdlp_path,
-    resolve_sidecar_binary_path, resolve_ytdlp_binary_order, sanitize_extract_header_value,
-    should_use_bundled_ffmpeg_location, validate_playlist_max_items, YtdlpBinarySource,
-    YtdlpDownloadOptions, YtdlpExtractOptions, YTDLP_MANAGED_BIN_NAME,
+    is_usable_sidecar_binary, is_valid_managed_binary, managed_ytdlp_path, parse_ytdlp_version,
+    resolve_sidecar_binary_path, resolve_trusted_system_ytdlp_path, resolve_ytdlp_binary_order,
+    resolve_ytdlp_binary_order_with_versions, sanitize_extract_header_value,
+    should_prefer_system_ytdlp, should_use_bundled_ffmpeg_location, validate_playlist_max_items,
+    YtdlpBinarySource, YtdlpDownloadOptions, YtdlpExtractOptions, YTDLP_MANAGED_BIN_NAME,
 };
 use ytdlp::{
     build_ytdlp_proxy_env, cleared_ytdlp_proxy_env, concise_stderr, has_node_on_path,
