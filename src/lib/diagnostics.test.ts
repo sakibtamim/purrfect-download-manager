@@ -3,6 +3,7 @@ import {
   formatBinarySourceLabel,
   formatDiagnosticsBundle,
   formatInvokeError,
+  getMissingBinaryHint,
   getYtdlpDiagnostic,
   isSafePdmReleaseUrl,
   type DiagnosticsReport,
@@ -81,5 +82,25 @@ describe("diagnostics helpers", () => {
     expect(formatInvokeError(new Error("   "), "fallback")).toBe("fallback");
     expect(formatInvokeError(null, "fallback")).toBe("fallback");
     expect(formatInvokeError({ code: 500 }, "fallback")).toBe("fallback");
+  });
+
+  it("returns concise install hints for known missing companion binaries", () => {
+    expect(getMissingBinaryHint("aria2c")).toBe(
+      "Install aria2 via apt, dnf, or pacman."
+    );
+    expect(getMissingBinaryHint("aria2")).toBe(
+      "Install aria2 via apt, dnf, or pacman."
+    );
+    expect(getMissingBinaryHint("yt-dlp")).toBe(
+      "Install yt-dlp via apt, dnf, or pacman, or use the updater below."
+    );
+    expect(getMissingBinaryHint("ffmpeg")).toBe(
+      "Install ffmpeg via apt, dnf, or pacman."
+    );
+    expect(getMissingBinaryHint("node")).toBe(
+      "Install nodejs via apt, dnf, or pacman."
+    );
+    expect(getMissingBinaryHint("deno")).toBeNull();
+    expect(getMissingBinaryHint("unknown-tool")).toBeNull();
   });
 });

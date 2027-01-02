@@ -29,6 +29,7 @@ import {
   formatInvokeError,
   getBinarySourceBadgeClasses,
   getDiagnosticsReport,
+  getMissingBinaryHint,
   isSafePdmReleaseUrl,
   resetYtdlpManaged,
   updateYtdlpManaged,
@@ -581,6 +582,8 @@ export function DiagnosticsCard({
               const Icon = getBinaryIcon(bin.name);
               const isYtdlp = bin.name === "yt-dlp";
               const isCopiedPath = copiedPathName === bin.name;
+              const missingHint =
+                bin.source === "missing" ? getMissingBinaryHint(bin.name) : null;
 
               return (
                 <div
@@ -621,6 +624,12 @@ export function DiagnosticsCard({
                       <p className="text-[11px] text-muted-foreground">
                         {getFriendlySourceLabel(bin.source)}
                       </p>
+
+                      {missingHint && (
+                        <p className="text-[11px] text-muted-foreground/90 leading-snug">
+                          {missingHint}
+                        </p>
+                      )}
 
                       {pathsOpen && (
                         <div className="flex items-center gap-1 min-w-0">

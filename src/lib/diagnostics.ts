@@ -97,6 +97,22 @@ export function isSafePdmReleaseUrl(rawUrl: string): boolean {
   }
 }
 
+export function getMissingBinaryHint(name: string): string | null {
+  switch (name.trim().toLowerCase()) {
+    case "aria2c":
+    case "aria2":
+      return "Install aria2 via apt, dnf, or pacman.";
+    case "yt-dlp":
+      return "Install yt-dlp via apt, dnf, or pacman, or use the updater below.";
+    case "ffmpeg":
+      return "Install ffmpeg via apt, dnf, or pacman.";
+    case "node":
+      return "Install nodejs via apt, dnf, or pacman.";
+    default:
+      return null;
+  }
+}
+
 export function getYtdlpDiagnostic(
   report: DiagnosticsReport | null
 ): BinaryDiagnostic | undefined {
