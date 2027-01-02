@@ -97,13 +97,19 @@ export function isSafePdmReleaseUrl(rawUrl: string): boolean {
   }
 }
 
-export function getMissingBinaryHint(name: string): string | null {
+export function getMissingBinaryHint(
+  name: string,
+  platform?: string
+): string | null {
+  if (platform?.trim().toLowerCase() !== "linux") {
+    return null;
+  }
   switch (name.trim().toLowerCase()) {
     case "aria2c":
     case "aria2":
       return "Install aria2 via apt, dnf, or pacman.";
     case "yt-dlp":
-      return "Install yt-dlp via apt, dnf, or pacman, or use the updater below.";
+      return "Install yt-dlp via apt, dnf, or pacman.";
     case "ffmpeg":
       return "Install ffmpeg via apt, dnf, or pacman.";
     case "node":

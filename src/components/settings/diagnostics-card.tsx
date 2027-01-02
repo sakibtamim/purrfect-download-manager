@@ -583,7 +583,9 @@ export function DiagnosticsCard({
               const isYtdlp = bin.name === "yt-dlp";
               const isCopiedPath = copiedPathName === bin.name;
               const missingHint =
-                bin.source === "missing" ? getMissingBinaryHint(bin.name) : null;
+                bin.source === "missing"
+                  ? getMissingBinaryHint(bin.name, report.platform)
+                  : null;
 
               return (
                 <div
@@ -626,7 +628,7 @@ export function DiagnosticsCard({
                       </p>
 
                       {missingHint && (
-                        <p className="text-[11px] text-muted-foreground/90 leading-snug">
+                        <p className="text-[11px] text-muted-foreground leading-snug">
                           {missingHint}
                         </p>
                       )}

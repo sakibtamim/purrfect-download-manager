@@ -84,23 +84,26 @@ describe("diagnostics helpers", () => {
     expect(formatInvokeError({ code: 500 }, "fallback")).toBe("fallback");
   });
 
-  it("returns concise install hints for known missing companion binaries", () => {
-    expect(getMissingBinaryHint("aria2c")).toBe(
+  it("returns concise Linux install hints for known missing companion binaries", () => {
+    expect(getMissingBinaryHint("aria2c", "linux")).toBe(
       "Install aria2 via apt, dnf, or pacman."
     );
-    expect(getMissingBinaryHint("aria2")).toBe(
+    expect(getMissingBinaryHint("aria2", "Linux")).toBe(
       "Install aria2 via apt, dnf, or pacman."
     );
-    expect(getMissingBinaryHint("yt-dlp")).toBe(
-      "Install yt-dlp via apt, dnf, or pacman, or use the updater below."
+    expect(getMissingBinaryHint("yt-dlp", "linux")).toBe(
+      "Install yt-dlp via apt, dnf, or pacman."
     );
-    expect(getMissingBinaryHint("ffmpeg")).toBe(
+    expect(getMissingBinaryHint("ffmpeg", "linux")).toBe(
       "Install ffmpeg via apt, dnf, or pacman."
     );
-    expect(getMissingBinaryHint("node")).toBe(
+    expect(getMissingBinaryHint("node", "linux")).toBe(
       "Install nodejs via apt, dnf, or pacman."
     );
-    expect(getMissingBinaryHint("deno")).toBeNull();
-    expect(getMissingBinaryHint("unknown-tool")).toBeNull();
+    expect(getMissingBinaryHint("deno", "linux")).toBeNull();
+    expect(getMissingBinaryHint("unknown-tool", "linux")).toBeNull();
+    expect(getMissingBinaryHint("aria2c", "windows")).toBeNull();
+    expect(getMissingBinaryHint("ffmpeg", "macos")).toBeNull();
+    expect(getMissingBinaryHint("yt-dlp")).toBeNull();
   });
 });

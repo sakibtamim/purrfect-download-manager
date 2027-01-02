@@ -212,15 +212,33 @@ describe("DiagnosticsCard", () => {
     );
 
     expect(html).toContain("Install aria2 via apt, dnf, or pacman.");
-    expect(html).toContain(
-      "Install yt-dlp via apt, dnf, or pacman, or use the updater below."
-    );
+    expect(html).toContain("Install yt-dlp via apt, dnf, or pacman.");
     expect(html).toContain("Install nodejs via apt, dnf, or pacman.");
     expect(html).not.toContain("Install ffmpeg via apt, dnf, or pacman.");
     expect(html).toContain("Update yt-dlp");
     expect(html).toContain(
       "Download a verified copy of yt-dlp into app data — system files stay untouched."
     );
+  });
+
+  it("does not show Linux install hints on non-Linux platforms", () => {
+    const windowsReport: DiagnosticsReport = {
+      ...baseReport,
+      platform: "windows",
+      binaries: [
+        { name: "aria2c", source: "missing" },
+        { name: "yt-dlp", source: "missing" },
+        { name: "ffmpeg", source: "missing" },
+        { name: "node", source: "missing" },
+      ],
+    };
+
+    const html = renderToStaticMarkup(
+      React.createElement(DiagnosticsCard, { initialReport: windowsReport })
+    );
+
+    expect(html).not.toContain("via apt, dnf, or pacman");
+    expect(html).toContain("Update yt-dlp");
   });
 
   it("does not show install hints when all companion binaries are present", () => {
