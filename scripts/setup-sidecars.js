@@ -468,6 +468,62 @@ function processTarget(
   });
 }
 
+const PORTABLE_LINK_FALLBACK_CODES = new Set([
+  'EXDEV',
+  'EPERM',
+  'EACCES',
+  'ENOTSUP',
+  'EMLINK',
+  'EOPNOTSUPP',
+]);
+
+function unlinkIfPresent(filePath, fsOps = fs) {
+  try {
+    fsOps.unlinkSync(filePath);
+  } catch (err) {
+    if (!err || err.code !== 'ENOENT') {
+      throw err;
+    }
+  }
+}
+
+function mirrorSidecar(srcPath, destPath, fsOps = fs) {
+  const tmpDestPath = `${destPath}.tmp.${process.pid}`;
+  unlinkIfPresent(tmpDestPath, fsOps);
+  let mode = 'copy';
+
+  try {
+    try {
+      fsOps.linkSync(srcPath, tmpDestPath);
+      mode = 'hardlink';
+      fsOps.chmodSync(tmpDestPath, 0o755);
+    } catch (linkErr) {
+      unlinkIfPresent(tmpDestPath, fsOps);
+      if (!linkErr || !PORTABLE_LINK_FALLBACK_CODES.has(linkErr.code)) {
+        throw linkErr;
+      }
+      try {
+        fsOps.symlinkSync(path.resolve(srcPath), tmpDestPath);
+        mode = 'symlink';
+      } catch (symlinkErr) {
+        unlinkIfPresent(tmpDestPath, fsOps);
+        if (!symlinkErr || !PORTABLE_LINK_FALLBACK_CODES.has(symlinkErr.code)) {
+          throw symlinkErr;
+        }
+        fsOps.copyFileSync(srcPath, tmpDestPath);
+        fsOps.chmodSync(tmpDestPath, 0o755);
+        mode = 'copy';
+      }
+    }
+
+    fsOps.renameSync(tmpDestPath, destPath);
+    return mode;
+  } catch (err) {
+    unlinkIfPresent(tmpDestPath, fsOps);
+    throw err;
+  }
+}
+
 async function main() {
   const { forceUpdate, allowUnverified, filterPattern } = parseCliArgs(process.argv.slice(2));
   const preferSystem =
@@ -535,17 +591,12 @@ async function main() {
       }
       const srcPath = path.join(binDir, m.src);
       const destPath = path.join(targetDebugDir, m.dest);
-      const tmpDestPath = `${destPath}.tmp.${process.pid}`;
       if (fs.existsSync(srcPath)) {
         try {
-          fs.copyFileSync(srcPath, tmpDestPath);
-          fs.chmodSync(tmpDestPath, 0o755);
-          fs.renameSync(tmpDestPath, destPath);
-          console.log(`[MIRROR] ${m.dest} copied to target/debug`);
+          const mode = mirrorSidecar(srcPath, destPath);
+          const verb = mode === 'copy' ? 'copied' : `${mode}ed`;
+          console.log(`[MIRROR] ${m.dest} ${verb} to target/debug`);
         } catch (err) {
-          if (fs.existsSync(tmpDestPath)) {
-            fs.unlinkSync(tmpDestPath);
-          }
           if (err.code === 'ETXTBSY') {
             console.log(
               `[INFO] ${m.dest} is currently running in target/debug (skipped active process).`
@@ -581,6 +632,7 @@ module.exports = {
   computeSha256,
   downloadFile,
   isSystemBinaryAvailable,
+  mirrorSidecar,
   parseCliArgs,
   processTarget,
   resolveTargetTriple,

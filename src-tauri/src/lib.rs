@@ -125,6 +125,7 @@ pub fn run() {
                 desktop::ensure_linux_desktop_window_rules(enable_kwin_focus_rule);
             }
 
+            bridge::remove_legacy_bridge_config(app.handle());
             sidecars::prune_orphaned_cookie_files(app.handle());
             sidecars::prune_orphaned_proxy_config_files(app.handle());
 
@@ -172,13 +173,12 @@ pub fn run() {
                 }
             }
 
-            if cfg!(debug_assertions) {
-                app.handle().plugin(
-                    tauri_plugin_log::Builder::default()
-                        .level(log::LevelFilter::Info)
-                        .build(),
-                )?;
-            }
+            #[cfg(debug_assertions)]
+            app.handle().plugin(
+                tauri_plugin_log::Builder::default()
+                    .level(log::LevelFilter::Info)
+                    .build(),
+            )?;
 
             let _tray = desktop::setup_tray(app)?;
 

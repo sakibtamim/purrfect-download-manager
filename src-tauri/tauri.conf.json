@@ -30,7 +30,16 @@
   "bundle": {
     "active": true,
     "targets": "all",
+    "category": "Utility",
     "publisher": "Purrfect Software Limited",
+    "linux": {
+      "deb": {
+        "desktopTemplate": "linux/desktop.hbs"
+      },
+      "rpm": {
+        "desktopTemplate": "linux/desktop.hbs"
+      }
+    },
     "windows": {
       "nsis": {
         "installMode": "perMachine"

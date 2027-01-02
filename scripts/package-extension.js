@@ -119,18 +119,31 @@ function createZipBuffer(entries) {
   return Buffer.concat([...localParts, centralDir, eocd]);
 }
 
+const EXCLUDED_FILE_NAMES = new Set(['.DS_Store', 'Thumbs.db']);
+const EXCLUDED_DIR_NAMES = new Set(['__tests__', 'node_modules']);
+const TEST_FILE_PATTERN = /\.(?:test|spec)\.(?:[cm]?[jt]sx?)$/i;
+
+function shouldExcludeExtensionFile(name) {
+  return EXCLUDED_FILE_NAMES.has(name) || TEST_FILE_PATTERN.test(name);
+}
+
 function collectExtensionFiles(dir, baseDir = dir) {
   const results = [];
   const items = fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
 
   for (const item of items) {
-    if (item.name === '.DS_Store' || item.name === 'Thumbs.db') continue;
+    if (item.isDirectory()) {
+      if (EXCLUDED_DIR_NAMES.has(item.name)) continue;
+      const fullPath = path.join(dir, item.name);
+      results.push(...collectExtensionFiles(fullPath, baseDir));
+      continue;
+    }
+
+    if (shouldExcludeExtensionFile(item.name)) continue;
     const fullPath = path.join(dir, item.name);
     const relPath = path.relative(baseDir, fullPath).split(path.sep).join('/');
 
-    if (item.isDirectory()) {
-      results.push(...collectExtensionFiles(fullPath, baseDir));
-    } else if (item.isFile() && relPath !== 'manifest.json') {
+    if (item.isFile() && relPath !== 'manifest.json') {
       results.push({
         name: relPath,
         data: fs.readFileSync(fullPath),
@@ -206,4 +219,5 @@ module.exports = {
   collectExtensionFiles,
   createZipBuffer,
   packageExtension,
+  shouldExcludeExtensionFile,
 };
