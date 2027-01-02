@@ -6,6 +6,7 @@ import type { MuxAudioTrackMeta, PendingMux } from '../../types';
 import { isSamePendingMux } from '../muxSlice';
 import {
   type CachedMeta,
+  createMuxProgressThrottler,
   getMuxAudioTracks,
   getMuxAudioGids,
   getMuxSubtitleTracks,
@@ -431,6 +432,33 @@ export async function launchWaitingMuxes(params: {
               undefined;
 
             launchedMux = true;
+            const flushMuxProgress = createMuxProgressThrottler((pct) => {
+              set((state) => {
+                const muxChanged = state.pendingMuxes.some(
+                  (m) => m.videoGid === mux.videoGid && m.progress !== pct
+                );
+                const activeChanged = state.active.some(
+                  (a) => a.gid === mux.videoGid && a.muxProgress !== pct
+                );
+                if (!muxChanged && !activeChanged) return state;
+                return {
+                  pendingMuxes: muxChanged
+                    ? state.pendingMuxes.map((m) =>
+                        m.videoGid === mux.videoGid && m.progress !== pct
+                          ? { ...m, progress: pct }
+                          : m
+                      )
+                    : state.pendingMuxes,
+                  active: activeChanged
+                    ? state.active.map((a) =>
+                        a.gid === mux.videoGid && a.muxProgress !== pct
+                          ? { ...a, muxProgress: pct }
+                          : a
+                      )
+                    : state.active,
+                };
+              });
+            });
             runFfmpegMux({
               vPath,
               audioInputs: tracks.map((track, idx) => ({
@@ -454,14 +482,7 @@ export async function launchWaitingMuxes(params: {
               totalBytesToMux,
               onProgress: (pct) => {
                 mux.progress = pct;
-                set((state) => ({
-                  pendingMuxes: state.pendingMuxes.map((m) =>
-                    m.videoGid === mux.videoGid ? { ...m, progress: pct } : m
-                  ),
-                  active: state.active.map((a) =>
-                    a.gid === mux.videoGid ? { ...a, muxProgress: pct } : a
-                  ),
-                }));
+                flushMuxProgress(pct);
               },
             })
               .then(async (output) => {

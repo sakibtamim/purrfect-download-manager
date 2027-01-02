@@ -103,8 +103,11 @@ function DownloadDetailsPanelContent({ selectedDownloadId }: { selectedDownloadI
   const isPlayfulMode = useAppStore((state) => state.isPlayfulMode);
   const speedUnit = useAppStore((state) => state.speedUnit);
   const downloadMetadata = useAppStore((state) => state.downloadMetadata);
-  const download = useAppStore((state) =>
-    [...state.active, ...state.completed, ...state.failed].find((d) => d.gid === selectedDownloadId)
+  const download = useAppStore(
+    (state) =>
+      state.active.find((d) => d.gid === selectedDownloadId) ??
+      state.completed.find((d) => d.gid === selectedDownloadId) ??
+      state.failed.find((d) => d.gid === selectedDownloadId)
   );
 
   const [activeTab, setActiveTab] = useState<'overview' | 'pieces' | 'network'>('overview');

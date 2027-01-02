@@ -47,6 +47,141 @@ const FETCH_STATUS_KEYS = [
   'pieceLength',
 ];
 
+function isSameAria2File(
+  a: Aria2Download['files'][number],
+  b: Aria2Download['files'][number]
+): boolean {
+  if (a === b) return true;
+  if (
+    a.path !== b.path ||
+    a.length !== b.length ||
+    a.completedLength !== b.completedLength
+  ) {
+    return false;
+  }
+  const aUris = a.uris ?? [];
+  const bUris = b.uris ?? [];
+  if (aUris.length !== bUris.length) return false;
+  for (let i = 0; i < aUris.length; i++) {
+    if (aUris[i].status !== bUris[i].status || aUris[i].uri !== bUris[i].uri) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export function reconcileDownloadItem(
+  prev: Aria2Download | undefined,
+  next: Aria2Download
+): Aria2Download {
+  if (!prev) return next;
+  const prevFiles = prev.files ?? [];
+  const nextFiles = next.files ?? [];
+  let filesEqual = prevFiles.length === nextFiles.length;
+  let mergedFiles: Aria2Download['files'] | null = null;
+  if (filesEqual) {
+    for (let i = 0; i < nextFiles.length; i++) {
+      if (!isSameAria2File(prevFiles[i], nextFiles[i])) {
+        filesEqual = false;
+        break;
+      }
+    }
+  }
+  if (!filesEqual) {
+    mergedFiles = nextFiles.map((nf, i) =>
+      i < prevFiles.length && isSameAria2File(prevFiles[i], nf) ? prevFiles[i] : nf
+    );
+  }
+
+  const scalarsEqual =
+    prev.gid === next.gid &&
+    prev.status === next.status &&
+    prev.totalLength === next.totalLength &&
+    prev.completedLength === next.completedLength &&
+    prev.downloadSpeed === next.downloadSpeed &&
+    prev.dir === next.dir &&
+    prev.errorMessage === next.errorMessage &&
+    prev.errorCode === next.errorCode &&
+    prev.bitfield === next.bitfield &&
+    prev.numPieces === next.numPieces &&
+    prev.connections === next.connections &&
+    prev.pieceLength === next.pieceLength &&
+    prev.addedAt === next.addedAt &&
+    prev.fileMissing === next.fileMissing &&
+    prev.fileCorrupt === next.fileCorrupt &&
+    prev.muxProgress === next.muxProgress;
+
+  if (scalarsEqual && filesEqual) {
+    return prev;
+  }
+
+  return {
+    ...next,
+    files: filesEqual ? prev.files : (mergedFiles ?? next.files),
+  };
+}
+
+export function reconcileDownloadList(
+  prev: Aria2Download[],
+  next: Aria2Download[]
+): Aria2Download[] {
+  if (prev.length === 0 && next.length === 0) return prev;
+  const prevByGid = new Map<string, Aria2Download>();
+  for (const item of prev) {
+    prevByGid.set(item.gid, item);
+  }
+  let changed = prev.length !== next.length;
+  const result = new Array<Aria2Download>(next.length);
+  for (let i = 0; i < next.length; i++) {
+    const reconciled = reconcileDownloadItem(prevByGid.get(next[i].gid), next[i]);
+    result[i] = reconciled;
+    if (!changed && reconciled !== prev[i]) {
+      changed = true;
+    }
+  }
+  return changed ? result : prev;
+}
+
+function mergeDownloadMetadataIfChanged(
+  prev: Record<string, DownloadMetadata>,
+  updates: Record<string, DownloadMetadata>
+): Record<string, DownloadMetadata> {
+  let merged: Record<string, DownloadMetadata> | null = null;
+  for (const [gidKey, entry] of Object.entries(updates)) {
+    const existing = prev[gidKey];
+    if (!existing) {
+      if (!merged) merged = { ...prev };
+      merged[gidKey] = entry;
+      continue;
+    }
+    const nextSourceUrl = entry.sourceUrl && !existing.sourceUrl ? entry.sourceUrl : existing.sourceUrl;
+    const nextTitle = entry.title && !existing.title ? entry.title : existing.title;
+    const nextDownloadUrl =
+      entry.downloadUrl && !existing.downloadUrl ? entry.downloadUrl : existing.downloadUrl;
+    const nextLimit =
+      entry.maxDownloadLimit !== undefined && existing.maxDownloadLimit === undefined
+        ? entry.maxDownloadLimit
+        : existing.maxDownloadLimit;
+
+    if (
+      nextSourceUrl !== existing.sourceUrl ||
+      nextTitle !== existing.title ||
+      nextDownloadUrl !== existing.downloadUrl ||
+      nextLimit !== existing.maxDownloadLimit
+    ) {
+      if (!merged) merged = { ...prev };
+      merged[gidKey] = {
+        ...existing,
+        ...(nextSourceUrl !== undefined ? { sourceUrl: nextSourceUrl } : {}),
+        ...(nextTitle !== undefined ? { title: nextTitle } : {}),
+        ...(nextDownloadUrl !== undefined ? { downloadUrl: nextDownloadUrl } : {}),
+        ...(nextLimit !== undefined ? { maxDownloadLimit: nextLimit } : {}),
+      };
+    }
+  }
+  return merged ?? prev;
+}
+
 async function executeFetchDownloads(ctx: DownloadSliceContext, myGen: number): Promise<void> {
   const { set, get, getFetchGeneration } = ctx;
   try {
@@ -450,23 +585,13 @@ async function executeFetchDownloads(ctx: DownloadSliceContext, myGen: number): 
     let postQueueNotify: { title: string; body: string } | undefined;
 
     set((state) => {
-      const mergedMetadata: Record<string, DownloadMetadata> = { ...state.downloadMetadata };
-      for (const [gidKey, entry] of Object.entries(fetchedMetadataUpdates)) {
-        const existing = mergedMetadata[gidKey];
-        if (!existing) {
-          mergedMetadata[gidKey] = entry;
-        } else {
-          mergedMetadata[gidKey] = {
-            ...existing,
-            ...(entry.sourceUrl && !existing.sourceUrl ? { sourceUrl: entry.sourceUrl } : {}),
-            ...(entry.title && !existing.title ? { title: entry.title } : {}),
-            ...(entry.downloadUrl && !existing.downloadUrl ? { downloadUrl: entry.downloadUrl } : {}),
-            ...(entry.maxDownloadLimit !== undefined && existing.maxDownloadLimit === undefined
-              ? { maxDownloadLimit: entry.maxDownloadLimit }
-              : {}),
-          };
-        }
-      }
+      const nextActive = reconcileDownloadList(state.active, uniqueActive);
+      const nextCompleted = reconcileDownloadList(state.completed, uniqueCompleted);
+      const nextFailed = reconcileDownloadList(state.failed, uniqueFailed);
+      const mergedMetadata = mergeDownloadMetadataIfChanged(
+        state.downloadMetadata,
+        fetchedMetadataUpdates
+      );
 
       const pendingMuxesState = state.pendingMuxes || [];
       const nonErrorPendingMuxCount = pendingMuxesState.filter((m) => m.status !== 'error').length;
@@ -479,16 +604,32 @@ async function executeFetchDownloads(ctx: DownloadSliceContext, myGen: number): 
         postQueueSawError: state.postQueueSawError,
         pendingPostQueueAction: state.pendingPostQueueAction,
         wasInitialFetch,
-        activeCount: uniqueActive.length,
+        activeCount: nextActive.length,
         nonErrorPendingMuxCount,
         sawNewError,
       });
       postQueueNotify = postQueueEval.triggerNotify;
 
+      const patchKeys = Object.keys(postQueueEval.patch) as Array<keyof typeof postQueueEval.patch>;
+      const patchChanged = patchKeys.some((k) => postQueueEval.patch[k] !== state[k]);
+
+      if (
+        nextActive === state.active &&
+        nextCompleted === state.completed &&
+        nextFailed === state.failed &&
+        stats.downloadSpeed === state.globalSpeed &&
+        mergedMetadata === state.downloadMetadata &&
+        state.engineStatus === 'connected' &&
+        state.engineError === null &&
+        !patchChanged
+      ) {
+        return state;
+      }
+
       return {
-        active: uniqueActive,
-        completed: uniqueCompleted,
-        failed: uniqueFailed,
+        active: nextActive,
+        completed: nextCompleted,
+        failed: nextFailed,
         globalSpeed: stats.downloadSpeed,
         downloadMetadata: mergedMetadata,
         engineStatus: 'connected',

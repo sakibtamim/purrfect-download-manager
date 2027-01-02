@@ -272,6 +272,28 @@ export function deleteMuxArtifactPaths(paths: string[], customDir: string | unde
   }
 }
 
+export const MUX_PROGRESS_FLUSH_INTERVAL_MS = 250;
+
+export function createMuxProgressThrottler(
+  onFlush: (pct: number) => void,
+  intervalMs = MUX_PROGRESS_FLUSH_INTERVAL_MS,
+  nowFn: () => number = () => Date.now()
+): (pct: number) => void {
+  let lastReportedPct = -1;
+  let lastFlushMs = 0;
+
+  return (pct: number) => {
+    if (pct === lastReportedPct) return;
+    const now = nowFn();
+    if (lastFlushMs !== 0 && now - lastFlushMs < intervalMs) {
+      return;
+    }
+    lastReportedPct = pct;
+    lastFlushMs = now;
+    onFlush(pct);
+  };
+}
+
 function createMuxTaskId(): string {
   return createId('mux');
 }
@@ -311,6 +333,10 @@ export async function runFfmpegMux(params: {
     };
   });
 
+  const emitProgress = params.onProgress
+    ? createMuxProgressThrottler(params.onProgress)
+    : undefined;
+
   let unlisten: (() => void) | undefined;
   try {
     unlisten = await listen<FfmpegProgressEvent>('ffmpeg-progress', (event) => {
@@ -322,7 +348,7 @@ export async function runFfmpegMux(params: {
         const currentBytes = parseInt(match[1], 10);
         if (!isNaN(currentBytes) && currentBytes > 0 && params.totalBytesToMux > 0) {
           const pct = Math.min(99, Math.max(0, Math.round((currentBytes / params.totalBytesToMux) * 100)));
-          params.onProgress?.(pct);
+          emitProgress?.(pct);
         }
       }
     });
