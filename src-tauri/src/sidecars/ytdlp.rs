@@ -119,6 +119,82 @@ pub(crate) fn sanitize_extract_header_value(raw: Option<&str>) -> Option<String>
     }
 }
 
+pub(super) const PROGRESS_EMIT_MIN_INTERVAL: Duration = Duration::from_millis(100);
+
+fn is_throttlable_progress_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    trimmed.starts_with("PDM_PROGRESS:")
+        || (trimmed.starts_with("[download]") && trimmed.contains('%'))
+        || trimmed.starts_with("total_size=")
+        || trimmed == "progress=continue"
+}
+
+fn is_final_progress_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    trimmed == "progress=end"
+        || trimmed.starts_with("PDM_FILEPATH:")
+        || trimmed.contains("100%")
+        || trimmed.contains("100.0%")
+}
+
+pub(super) struct ProgressEmitThrottle {
+    min_interval: Duration,
+    last_emit: Option<Instant>,
+    pending_line: Option<String>,
+}
+
+impl ProgressEmitThrottle {
+    pub(super) fn new(min_interval: Duration) -> Self {
+        Self {
+            min_interval,
+            last_emit: None,
+            pending_line: None,
+        }
+    }
+
+    pub(super) fn handle_line(&mut self, line: String, now: Instant, mut emit: impl FnMut(String)) {
+        if is_final_progress_line(&line) || !is_throttlable_progress_line(&line) {
+            if let Some(pending) = self.pending_line.take() {
+                emit(pending);
+            }
+            self.last_emit = Some(now);
+            emit(line);
+            return;
+        }
+
+        let due = match self.last_emit {
+            None => true,
+            Some(prev) => now.saturating_duration_since(prev) >= self.min_interval,
+        };
+        if due {
+            self.pending_line = None;
+            self.last_emit = Some(now);
+            emit(line);
+        } else {
+            self.pending_line = Some(line);
+        }
+    }
+
+    pub(super) fn handle_immediate(
+        &mut self,
+        line: String,
+        now: Instant,
+        mut emit: impl FnMut(String),
+    ) {
+        if let Some(pending) = self.pending_line.take() {
+            emit(pending);
+        }
+        self.last_emit = Some(now);
+        emit(line);
+    }
+
+    pub(super) fn flush(&mut self, mut emit: impl FnMut(String)) {
+        if let Some(pending) = self.pending_line.take() {
+            emit(pending);
+        }
+    }
+}
+
 pub(crate) fn build_ytdlp_extract_args_with_options(
     validated_url: &str,
     include_node_runtime: bool,
@@ -126,6 +202,7 @@ pub(crate) fn build_ytdlp_extract_args_with_options(
 ) -> Vec<String> {
     let mut args = vec![
         "--ignore-config".to_string(),
+        "--no-cache-dir".to_string(),
         "-f".to_string(),
         "bestvideo+bestaudio/best".to_string(),
         "-J".to_string(),
@@ -180,6 +257,7 @@ pub(crate) fn build_ytdlp_playlist_args_with_options(
     let cap = validate_playlist_max_items(max_items)?;
     let mut args = vec![
         "--ignore-config".to_string(),
+        "--no-cache-dir".to_string(),
         "--flat-playlist".to_string(),
         "--dump-single-json".to_string(),
         "--no-warnings".to_string(),
@@ -253,6 +331,7 @@ pub(crate) fn build_ytdlp_download_args_with_options(
 ) -> Vec<String> {
     let mut args = vec![
         "--ignore-config".to_string(),
+        "--no-cache-dir".to_string(),
         "--windows-filenames".to_string(),
         "--no-overwrites".to_string(),
         "-N".to_string(),
@@ -851,6 +930,17 @@ async fn run_command_streaming_once(
     let mut stderr = String::new();
     let mut terminated_code: Option<i32> = None;
     let mut proc_error: Option<String> = None;
+    let mut progress_throttle = ProgressEmitThrottle::new(PROGRESS_EMIT_MIN_INTERVAL);
+
+    let emit_progress = |line: String| {
+        let _ = app.emit(
+            progress_event,
+            SidecarProgressPayload {
+                task_id: task_id.to_string(),
+                line,
+            },
+        );
+    };
 
     while let Some(event) = rx.recv().await {
         match event {
@@ -861,13 +951,7 @@ async fn run_command_streaming_once(
                 );
                 let line = String::from_utf8_lossy(&bytes).into_owned();
                 append_bounded_line(&mut stdout, &line);
-                let _ = app.emit(
-                    progress_event,
-                    SidecarProgressPayload {
-                        task_id: task_id.to_string(),
-                        line,
-                    },
-                );
+                progress_throttle.handle_line(line, Instant::now(), emit_progress);
             }
             CommandEvent::Stderr(bytes) => {
                 last_activity_ms.store(
@@ -876,13 +960,7 @@ async fn run_command_streaming_once(
                 );
                 let line = String::from_utf8_lossy(&bytes).into_owned();
                 append_bounded_line(&mut stderr, &line);
-                let _ = app.emit(
-                    progress_event,
-                    SidecarProgressPayload {
-                        task_id: task_id.to_string(),
-                        line,
-                    },
-                );
+                progress_throttle.handle_immediate(line, Instant::now(), emit_progress);
             }
             CommandEvent::Terminated(payload) => {
                 terminated_code = Some(payload.code.unwrap_or(1));
@@ -895,6 +973,7 @@ async fn run_command_streaming_once(
         }
     }
 
+    progress_throttle.flush(emit_progress);
     done.store(true, Ordering::Release);
 
     if cancelled_flag.load(Ordering::Acquire) {

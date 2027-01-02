@@ -4,7 +4,7 @@ use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 use tauri::{Emitter, Manager};
 
@@ -84,9 +84,24 @@ struct InnerState {
     in_pause_window: bool,
 }
 
+#[derive(Debug, Default)]
+struct SchedulerWakeState {
+    enabled: bool,
+    generation: u64,
+    shutdown: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SchedulerWakeEvent {
+    Tick,
+    ConfigChanged,
+    Shutdown,
+}
+
 #[derive(Clone, Default)]
 pub struct BandwidthSchedulerState {
     inner: Arc<Mutex<InnerState>>,
+    wake: Arc<(Mutex<SchedulerWakeState>, Condvar)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -726,25 +741,25 @@ pub fn start_background_loop(
     }
     std::thread::spawn(move || {
         // Initial evaluation on startup once daemon is ready.
-        for _ in 0..2 {
-            if lifecycle.is_shutdown() {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(500));
+        if !state.wait_for_startup(Duration::from_secs(1), || lifecycle.is_shutdown()) {
+            return;
         }
         apply_schedule_now(&app, port, &secret, &state, true);
 
+        let mut observed_gen = state.current_wake_generation();
+        let tick_interval = Duration::from_secs(TICK_INTERVAL_SECS);
         loop {
-            for _ in 0..TICK_INTERVAL_SECS {
-                if lifecycle.is_shutdown() {
-                    return;
+            match state
+                .wait_for_next_wake(&mut observed_gen, tick_interval, || lifecycle.is_shutdown())
+            {
+                SchedulerWakeEvent::Shutdown => return,
+                // Config updates already call apply_schedule_now(..., true) synchronously;
+                // loop immediately to park when disabled or restart the tick window when enabled.
+                SchedulerWakeEvent::ConfigChanged => continue,
+                SchedulerWakeEvent::Tick => {
+                    apply_schedule_now(&app, port, &secret, &state, false);
                 }
-                std::thread::sleep(Duration::from_secs(1));
             }
-            if lifecycle.is_shutdown() {
-                return;
-            }
-            apply_schedule_now(&app, port, &secret, &state, false);
         }
     });
 }
@@ -760,14 +775,7 @@ pub async fn update_bandwidth_schedule(
     let port = aria2_cfg.port;
     let secret = aria2_cfg.secret.clone();
     let state_clone = state.inner().clone();
-    {
-        let mut inner = state_clone
-            .inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        inner.config = config;
-        inner.manual_override = None;
-    }
+    state_clone.set_config_and_notify(config, true);
     tauri::async_runtime::spawn_blocking(move || {
         apply_schedule_now(&app, port, &secret, &state_clone, true)
     })
@@ -919,8 +927,108 @@ pub async fn clear_scheduler_override(
 
 impl BandwidthSchedulerState {
     pub fn set_initial_config(&self, config: BandwidthScheduleConfig) {
-        if let Ok(mut inner) = self.inner.lock() {
-            inner.config = config;
+        self.set_config_and_notify(config, false);
+    }
+
+    /// Updates `inner.config` and `wake` atomically with respect to other config writers
+    /// under consistent `inner -> wake` lock ordering so `wake.enabled` cannot diverge from
+    /// `inner.config.enabled`.
+    fn set_config_and_notify(&self, config: BandwidthScheduleConfig, clear_manual_override: bool) {
+        let enabled = config.enabled;
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        inner.config = config;
+        if clear_manual_override {
+            inner.manual_override = None;
+        }
+        let (lock, cvar) = &*self.wake;
+        let mut wake = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        wake.enabled = enabled;
+        wake.generation = wake.generation.wrapping_add(1);
+        cvar.notify_all();
+    }
+
+    pub fn notify_shutdown(&self) {
+        let (lock, cvar) = &*self.wake;
+        let mut wake = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        wake.shutdown = true;
+        cvar.notify_all();
+    }
+
+    fn current_wake_generation(&self) -> u64 {
+        let (lock, _) = &*self.wake;
+        lock.lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .generation
+    }
+
+    fn wait_for_startup(&self, delay: Duration, is_shutdown: impl Fn() -> bool) -> bool {
+        let (lock, cvar) = &*self.wake;
+        let deadline = std::time::Instant::now() + delay;
+        let mut wake = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        loop {
+            if wake.shutdown || is_shutdown() {
+                return false;
+            }
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                return true;
+            }
+            let (next, res) = cvar
+                .wait_timeout(wake, deadline - now)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            wake = next;
+            if res.timed_out() {
+                return !(wake.shutdown || is_shutdown());
+            }
+        }
+    }
+
+    fn wait_for_next_wake(
+        &self,
+        observed_gen: &mut u64,
+        tick_interval: Duration,
+        is_shutdown: impl Fn() -> bool,
+    ) -> SchedulerWakeEvent {
+        let (lock, cvar) = &*self.wake;
+        let mut wake = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut deadline: Option<std::time::Instant> = None;
+        loop {
+            if wake.shutdown || is_shutdown() {
+                return SchedulerWakeEvent::Shutdown;
+            }
+            if wake.generation != *observed_gen {
+                *observed_gen = wake.generation;
+                return SchedulerWakeEvent::ConfigChanged;
+            }
+            if !wake.enabled {
+                deadline = None;
+                wake = cvar
+                    .wait(wake)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                continue;
+            }
+            let target = *deadline.get_or_insert_with(|| std::time::Instant::now() + tick_interval);
+            let now = std::time::Instant::now();
+            if now >= target {
+                return SchedulerWakeEvent::Tick;
+            }
+            let (next, res) = cvar
+                .wait_timeout(wake, target - now)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            wake = next;
+            if wake.shutdown || is_shutdown() {
+                return SchedulerWakeEvent::Shutdown;
+            }
+            if wake.generation != *observed_gen {
+                *observed_gen = wake.generation;
+                return SchedulerWakeEvent::ConfigChanged;
+            }
+            if res.timed_out() {
+                return SchedulerWakeEvent::Tick;
+            }
         }
     }
 }
@@ -1286,5 +1394,91 @@ mod tests {
             snapshot_paused_gids(&state).len(),
             MAX_SCHEDULER_PAUSED_GIDS
         );
+    }
+
+    #[test]
+    fn test_scheduler_condvar_wake_on_config_change_and_shutdown() {
+        let state = BandwidthSchedulerState::default();
+        let mut gen = state.current_wake_generation();
+
+        // Disabled scheduler wakes immediately on config change
+        let state_cfg = state.clone();
+        let handle = std::thread::spawn(move || {
+            state_cfg.wait_for_next_wake(&mut gen, Duration::from_secs(60), || false)
+        });
+        std::thread::sleep(Duration::from_millis(20));
+        let start = std::time::Instant::now();
+        state.set_config_and_notify(
+            BandwidthScheduleConfig {
+                enabled: true,
+                ..Default::default()
+            },
+            true,
+        );
+        let event = handle.join().expect("scheduler wake thread panicked");
+        assert_eq!(event, SchedulerWakeEvent::ConfigChanged);
+        assert!(start.elapsed() < Duration::from_millis(500));
+
+        // Enabled scheduler wakes on tick timeout
+        let mut gen_tick = state.current_wake_generation();
+        let tick_start = std::time::Instant::now();
+        let tick_event =
+            state.wait_for_next_wake(&mut gen_tick, Duration::from_millis(40), || false);
+        assert_eq!(tick_event, SchedulerWakeEvent::Tick);
+        assert!(tick_start.elapsed() < Duration::from_millis(500));
+
+        // Disabled scheduler wakes immediately on shutdown
+        state.set_config_and_notify(
+            BandwidthScheduleConfig {
+                enabled: false,
+                ..Default::default()
+            },
+            true,
+        );
+        let mut gen_shut = state.current_wake_generation();
+        let state_shut = state.clone();
+        let shut_handle = std::thread::spawn(move || {
+            state_shut.wait_for_next_wake(&mut gen_shut, Duration::from_secs(60), || false)
+        });
+        std::thread::sleep(Duration::from_millis(20));
+        let shut_start = std::time::Instant::now();
+        state.notify_shutdown();
+        let shut_event = shut_handle
+            .join()
+            .expect("scheduler shutdown thread panicked");
+        assert_eq!(shut_event, SchedulerWakeEvent::Shutdown);
+        assert!(shut_start.elapsed() < Duration::from_millis(500));
+
+        // Startup wait also unblocks immediately after shutdown
+        let startup_start = std::time::Instant::now();
+        assert!(!state.wait_for_startup(Duration::from_secs(10), || false));
+        assert!(startup_start.elapsed() < Duration::from_millis(200));
+    }
+
+    #[test]
+    fn test_scheduler_wake_enabled_matches_inner_config_under_concurrent_updates() {
+        let state = BandwidthSchedulerState::default();
+        let mut handles = Vec::new();
+        for t in 0..4 {
+            let s = state.clone();
+            handles.push(std::thread::spawn(move || {
+                for i in 0..100 {
+                    let enabled = (t + i) % 2 == 0;
+                    s.set_config_and_notify(
+                        BandwidthScheduleConfig {
+                            enabled,
+                            ..Default::default()
+                        },
+                        true,
+                    );
+                }
+            }));
+        }
+        for h in handles {
+            h.join().expect("writer thread panicked");
+        }
+        let inner = state.inner.lock().unwrap();
+        let wake = state.wake.0.lock().unwrap();
+        assert_eq!(wake.enabled, inner.config.enabled);
     }
 }

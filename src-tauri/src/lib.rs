@@ -51,6 +51,9 @@ pub fn run() {
     let aria2_lifecycle = aria2::Aria2Lifecycle::default();
     let aria2_lifecycle_for_setup = aria2_lifecycle.clone();
     let aria2_lifecycle_for_exit = aria2_lifecycle.clone();
+    let scheduler_state = scheduler::BandwidthSchedulerState::default();
+    let scheduler_state_for_setup = scheduler_state.clone();
+    let scheduler_state_for_exit = scheduler_state.clone();
     let sidecar_registry = sidecars::SidecarProcessRegistry::default();
     let sidecar_registry_for_exit = sidecar_registry.clone();
     let sidecar_registry_for_cleanup = sidecar_registry.clone();
@@ -218,14 +221,13 @@ pub fn run() {
             app.manage(range_proxy_state);
             app.manage(sidecar_registry.clone());
 
-            let scheduler_state = scheduler::BandwidthSchedulerState::default();
             let initial_schedule = app
                 .store("settings.json")
                 .ok()
                 .and_then(|store| store.get("bandwidthSchedule"));
-            scheduler_state
+            scheduler_state_for_setup
                 .set_initial_config(scheduler::load_config_from_json(initial_schedule.as_ref()));
-            app.manage(scheduler_state.clone());
+            app.manage(scheduler_state_for_setup.clone());
 
             let aria2_port = aria2::start_aria2_daemon(
                 app.handle(),
@@ -233,7 +235,7 @@ pub fn run() {
                 &secret_token,
                 &aria2_conf_for_setup,
                 &aria2_lifecycle_for_setup,
-                &scheduler_state,
+                &scheduler_state_for_setup,
                 &proxy_router_for_setup,
             )?;
             app.manage(aria2::Aria2Config {
@@ -245,7 +247,7 @@ pub fn run() {
                 aria2_port,
                 secret_token,
                 aria2_lifecycle_for_setup.clone(),
-                scheduler_state,
+                scheduler_state_for_setup,
             );
 
             Ok(())
@@ -301,6 +303,7 @@ pub fn run() {
             if let tauri::RunEvent::Exit = event {
                 sidecar_registry_for_exit.kill_all();
                 proxy_router_for_exit.shutdown_all_forwarders();
+                scheduler_state_for_exit.notify_shutdown();
                 aria2_lifecycle_for_exit.shutdown_and_kill();
                 if let Ok(mut conf_opt) = aria2_conf_for_exit.lock() {
                     if let Some(conf_path) = conf_opt.take() {
@@ -317,6 +320,7 @@ pub fn run() {
         });
     sidecar_registry_for_cleanup.kill_all();
     proxy_router_for_cleanup.shutdown_all_forwarders();
+    scheduler_state.notify_shutdown();
     aria2_lifecycle.shutdown_and_kill();
     if let Ok(mut conf_opt) = aria2_conf_cleanup.lock() {
         if let Some(conf_path) = conf_opt.take() {

@@ -42,7 +42,8 @@ use ytdlp::MAX_EXTRACT_HEADER_VALUE_BYTES;
 #[cfg(test)]
 use ytdlp::{
     append_bounded_line, select_ytdlp_outcome, should_fallback_to_system_ytdlp,
-    MAX_SIDECAR_OUTPUT_BYTES, YTDLP_PROGRESS_TEMPLATE,
+    ProgressEmitThrottle, MAX_SIDECAR_OUTPUT_BYTES, PROGRESS_EMIT_MIN_INTERVAL,
+    YTDLP_PROGRESS_TEMPLATE,
 };
 #[cfg(test)]
 pub(crate) use ytdlp::{

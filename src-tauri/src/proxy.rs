@@ -1410,9 +1410,6 @@ fn spawn_forwarder_with_deps(
 ) -> Result<ForwarderInstance, String> {
     let listener = TcpListener::bind("127.0.0.1:0")
         .map_err(|e| format!("Failed to bind loopback proxy forwarder: {}", e))?;
-    listener
-        .set_nonblocking(true)
-        .map_err(|e| format!("Failed to configure non-blocking forwarder listener: {}", e))?;
     let port = listener
         .local_addr()
         .map_err(|e| format!("Failed to read forwarder port: {}", e))?
@@ -1433,8 +1430,7 @@ fn spawn_forwarder_with_deps(
             }
             let stream = match listener.accept() {
                 Ok((s, _)) => s,
-                Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    thread::sleep(Duration::from_millis(20));
+                Err(ref e) if e.kind() == io::ErrorKind::Interrupted => {
                     continue;
                 }
                 Err(_) => {
@@ -1447,9 +1443,6 @@ fn spawn_forwarder_with_deps(
             };
             if shutdown_for_thread.load(Ordering::Acquire) {
                 break;
-            }
-            if stream.set_nonblocking(false).is_err() {
-                continue;
             }
             if active_conns.load(Ordering::Acquire) >= MAX_CONCURRENT_FORWARDER_CONNS {
                 continue;
@@ -2794,7 +2787,21 @@ mod tests {
         let start = std::time::Instant::now();
         instance.shutdown();
         assert!(instance.handle.is_none());
-        assert!(start.elapsed() < Duration::from_secs(1));
+        assert!(
+            start.elapsed() < Duration::from_millis(500),
+            "upstream forwarder shutdown took {:?}",
+            start.elapsed()
+        );
+
+        let mut egress = spawn_direct_egress(1).expect("spawn direct egress");
+        let start = std::time::Instant::now();
+        egress.shutdown();
+        assert!(egress.handle.is_none());
+        assert!(
+            start.elapsed() < Duration::from_millis(500),
+            "direct egress forwarder shutdown took {:?}",
+            start.elapsed()
+        );
     }
 
     fn send_raw_proxy_request(port: u16, req: &str) -> String {

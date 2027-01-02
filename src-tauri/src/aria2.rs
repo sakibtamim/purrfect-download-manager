@@ -816,6 +816,58 @@ fn sanitize_headers_on_cross_origin_redirect(
     out
 }
 
+fn shared_aria2_rpc_client() -> Result<tauri_plugin_http::reqwest::Client, String> {
+    static CLIENT: std::sync::OnceLock<tauri_plugin_http::reqwest::Client> =
+        std::sync::OnceLock::new();
+    if let Some(client) = CLIENT.get() {
+        return Ok(client.clone());
+    }
+    let client = tauri_plugin_http::reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .map_err(|e| format!("Failed to build local aria2 RPC client: {}", e))?;
+    let _ = CLIENT.set(client.clone());
+    Ok(client)
+}
+
+fn shared_direct_redirect_client() -> Result<tauri_plugin_http::reqwest::Client, String> {
+    static CLIENT: std::sync::OnceLock<tauri_plugin_http::reqwest::Client> =
+        std::sync::OnceLock::new();
+    if let Some(client) = CLIENT.get() {
+        return Ok(client.clone());
+    }
+    let client =
+        crate::net_security::build_reqwest_client_with_proxy(Duration::from_secs(8), 0, None)?;
+    let _ = CLIENT.set(client.clone());
+    Ok(client)
+}
+
+#[derive(PartialEq, Eq)]
+struct RedirectProxyKey {
+    id: String,
+    protocol: crate::proxy::ProxyProtocol,
+    host: String,
+    port: u16,
+    username: Option<String>,
+    password: Option<String>,
+    allow_local_proxy: bool,
+}
+
+impl RedirectProxyKey {
+    fn from_proxy(proxy: &crate::proxy::ResolvedProxy) -> Self {
+        Self {
+            id: proxy.id.clone(),
+            protocol: proxy.protocol,
+            host: proxy.host.clone(),
+            port: proxy.port,
+            username: proxy.username.clone(),
+            password: proxy.password.clone(),
+            allow_local_proxy: proxy.allow_local_proxy,
+        }
+    }
+}
+
 async fn preresolve_guarded_redirects(
     initial_url: tauri_plugin_http::reqwest::Url,
     initial_headers: Vec<(String, String)>,
@@ -826,6 +878,7 @@ async fn preresolve_guarded_redirects(
     let mut current_url = initial_url;
     let mut current_headers = initial_headers;
     let mut previous_urls: Vec<reqwest::Url> = Vec::new();
+    let mut cached_proxy_client: Option<(RedirectProxyKey, reqwest::Client)> = None;
     let mut resolved = false;
 
     for _ in 0..MAX_GUARDED_REDIRECTS {
@@ -838,11 +891,33 @@ async fn preresolve_guarded_redirects(
             .await
             .map_err(|e| format!("DNS validation task failed: {}", e))??;
         }
-        let client = crate::net_security::build_reqwest_client_with_proxy(
-            Duration::from_secs(8),
-            0,
-            proxy.as_ref(),
-        )?;
+        let client = match proxy.as_ref() {
+            None => shared_direct_redirect_client()?,
+            Some(resolved_proxy) => {
+                let key = RedirectProxyKey::from_proxy(resolved_proxy);
+                if let Some((ref existing_key, ref existing_client)) = cached_proxy_client {
+                    if *existing_key == key {
+                        existing_client.clone()
+                    } else {
+                        let built = crate::net_security::build_reqwest_client_with_proxy(
+                            Duration::from_secs(8),
+                            0,
+                            Some(resolved_proxy),
+                        )?;
+                        cached_proxy_client = Some((key, built.clone()));
+                        built
+                    }
+                } else {
+                    let built = crate::net_security::build_reqwest_client_with_proxy(
+                        Duration::from_secs(8),
+                        0,
+                        Some(resolved_proxy),
+                    )?;
+                    cached_proxy_client = Some((key, built.clone()));
+                    built
+                }
+            }
+        };
         let mut req = client.head(current_url.clone());
         for (name, val) in &current_headers {
             if let (Ok(hn), Ok(hv)) = (
@@ -1024,11 +1099,7 @@ pub async fn add_download_guarded(
     let rpc_url = format!("http://127.0.0.1:{}/jsonrpc", aria2_state.port);
     let req_body = serde_json::to_vec(&payload)
         .map_err(|e| format!("Failed to serialize aria2 RPC request: {}", e))?;
-    let client = tauri_plugin_http::reqwest::Client::builder()
-        .no_proxy()
-        .timeout(Duration::from_secs(10))
-        .build()
-        .map_err(|e| format!("Failed to build local aria2 RPC client: {}", e))?;
+    let client = shared_aria2_rpc_client()?;
     let resp = client
         .post(&rpc_url)
         .header(
@@ -1153,7 +1224,7 @@ fn build_aria2_args(
         // Avoid Btrfs COW/zstd extent flush bugs (aria2 errorCode 17 / SIGABRT on Pause)
         // by delegating allocation and write caching to the OS kernel page cache.
         "--file-allocation=none".to_string(),
-        "--save-session-interval=10".to_string(),
+        "--save-session-interval=30".to_string(),
         "--continue=true".to_string(),
         "--split=32".to_string(),
         "--max-connection-per-server=16".to_string(),
@@ -1845,6 +1916,7 @@ mod tests {
         assert!(args.iter().any(|a| a == "--follow-metalink=false"));
         assert!(args.iter().any(|a| a == "--no-proxy="));
         assert!(args.iter().any(|a| a == "--check-certificate=true"));
+        assert!(args.iter().any(|a| a == "--save-session-interval=30"));
         assert!(args.iter().any(|a| a == "--rpc-listen-all=false"));
         assert!(args.iter().any(|a| a == "--dir=/tmp/downloads"));
     }
