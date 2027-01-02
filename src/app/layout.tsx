@@ -9,6 +9,10 @@ const inter = Inter({ subsets: ["latin"] });
 export const metadata: Metadata = {
   title: "Purrfect Download Manager",
   description: "A modern, cross-platform desktop download manager.",
+  icons: {
+    icon: "/pdm.png",
+    apple: "/pdm.png",
+  },
 };
 
 export default function RootLayout({
