@@ -200,4 +200,58 @@ describe('metaRehydration key-sweep caching', () => {
     expect(keysSpy).toHaveBeenCalledTimes(2);
     expect(store.getState().completed.some((d) => d.gid === 'hist-3')).toBe(false);
   });
+
+  it('does not commit a stale metaStore.keys() snapshot when concurrent set/delete occurs in flight', async () => {
+    const metaStore = await seedMeta({
+      'old-1': {
+        status: 'complete',
+        totalLength: '1000',
+        completedLength: '1000',
+        title: 'old-1.bin',
+        path: '/downloads/old-1.bin',
+        dir: '/downloads',
+        addedAt: 1700000000000,
+      },
+    });
+    vi.spyOn(aria2Client, 'fetchStatusSnapshot').mockResolvedValue({
+      active: [],
+      waiting: [],
+      stopped: [],
+      stats: { downloadSpeed: '0', numActive: '0', numWaiting: '0', numStopped: '0' },
+    });
+
+    let resolveKeys!: (keys: string[]) => void;
+    const keysSpy = vi.spyOn(metaStore, 'keys').mockImplementationOnce(
+      () =>
+        new Promise<string[]>((resolve) => {
+          resolveKeys = resolve;
+        })
+    );
+
+    const store = createDownloadTestStore();
+    const firstFetch = store.getState().fetchDownloads();
+    await vi.waitFor(() => expect(keysSpy).toHaveBeenCalledTimes(1));
+
+    // Concurrent set & delete while metaStore.keys() is pending
+    await metaStore.set('concurrent-new', {
+      status: 'complete',
+      totalLength: '2000',
+      completedLength: '2000',
+      title: 'concurrent-new.bin',
+      path: '/downloads/concurrent-new.bin',
+      dir: '/downloads',
+      addedAt: 1700000001000,
+    });
+    await metaStore.delete('old-1');
+
+    // Now resolve the stale snapshot containing only 'old-1'
+    resolveKeys(['old-1']);
+    await firstFetch;
+
+    // Next poll must NOT rely on the stale snapshot; it must see 'concurrent-new' and not 'old-1'
+    await store.getState().fetchDownloads();
+    expect(keysSpy).toHaveBeenCalledTimes(2);
+    expect(store.getState().completed.some((d) => d.gid === 'concurrent-new')).toBe(true);
+    expect(store.getState().completed.some((d) => d.gid === 'old-1')).toBe(false);
+  });
 });

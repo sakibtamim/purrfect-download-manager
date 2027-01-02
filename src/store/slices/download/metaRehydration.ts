@@ -9,6 +9,7 @@ import { getCachedFileExists, parseSafeInt, recordFileExists } from '../download
 import {
   BINARY_MEDIA_EXTENSIONS,
   getCachedMetaKeys,
+  getMetaKeysGeneration,
   isYtdlpGid,
   setCachedMetaKeys,
   type DownloadSliceContext,
@@ -51,9 +52,15 @@ export async function rehydrateMissingDownloads(params: {
   }
 
   let allStoreKeys = getCachedMetaKeys();
-  const keysWereUncached = allStoreKeys === null;
   if (allStoreKeys === null) {
+    const keysGenAtRead = getMetaKeysGeneration();
     allStoreKeys = await metaStore.keys();
+    if (myGen !== getFetchGeneration()) {
+      return false;
+    }
+    if (getMetaKeysGeneration() === keysGenAtRead) {
+      setCachedMetaKeys(allStoreKeys);
+    }
   }
   const liveGids = new Set(allDownloads.map((d) => d.gid));
   const livePendingMuxes = get().pendingMuxes || [];
@@ -316,10 +323,6 @@ export async function rehydrateMissingDownloads(params: {
         }
       }
     }
-  }
-
-  if (keysWereUncached && myGen === getFetchGeneration()) {
-    setCachedMetaKeys(allStoreKeys);
   }
 
   if (storeMutated && myGen === getFetchGeneration()) {

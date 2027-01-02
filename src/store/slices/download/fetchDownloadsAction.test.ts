@@ -75,9 +75,12 @@ describe('createMuxProgressThrottler', () => {
     push(35); // within 250ms -> skipped
     now += 240;
     push(35); // 250ms elapsed -> flushed
+    now += 10;
+    push(99); // terminal 99% bypasses throttle window immediately
+    push(99); // duplicate 99% skipped
 
     expect(MUX_PROGRESS_FLUSH_INTERVAL_MS).toBe(250);
-    expect(flushed).toEqual([10, 20, 35]);
-    expect(onFlush).toHaveBeenCalledTimes(3);
+    expect(flushed).toEqual([10, 20, 35, 99]);
+    expect(onFlush).toHaveBeenCalledTimes(4);
   });
 });

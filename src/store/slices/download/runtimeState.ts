@@ -102,9 +102,14 @@ export function getYtdlpRunTokenCount(): number {
 export const MAX_META_CACHE_ENTRIES = 2000;
 let metaStoreCache: Store | null = null;
 let cachedMetaKeys: string[] | null = null;
+let metaKeysGeneration = 0;
 const cachedMetaKeySet = new Set<string>();
 const metaCacheEntries = new Map<string, CachedMeta | null>();
 let isInitialFetch = true;
+
+export function getMetaKeysGeneration(): number {
+  return metaKeysGeneration;
+}
 
 export function getCachedMetaKeys(): string[] | null {
   return cachedMetaKeys;
@@ -161,6 +166,7 @@ export function setCachedMetaEntry(gid: string, value: CachedMeta | null): void 
 
 export function deleteCachedMetaEntry(gid: string): void {
   if (!gid) return;
+  metaKeysGeneration += 1;
   metaCacheEntries.delete(gid);
   if (cachedMetaKeys !== null && cachedMetaKeySet.has(gid)) {
     cachedMetaKeySet.delete(gid);
@@ -169,6 +175,7 @@ export function deleteCachedMetaEntry(gid: string): void {
 }
 
 export function invalidateMetaCache(): void {
+  metaKeysGeneration += 1;
   cachedMetaKeys = null;
   cachedMetaKeySet.clear();
   metaCacheEntries.clear();
@@ -182,6 +189,7 @@ function wrapMetaStoreWithCache(rawStore: Store): Store {
 
   rawStore.set = async (key: string, value: unknown) => {
     await origSet(key, value);
+    metaKeysGeneration += 1;
     setCachedMetaEntry(key, value && typeof value === 'object' ? (value as CachedMeta) : null);
   };
   rawStore.delete = async (key: string) => {

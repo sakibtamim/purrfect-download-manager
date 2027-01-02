@@ -43,7 +43,6 @@ export function DownloadListView({
   const engineStatus = useAppStore((state) => state.engineStatus);
   const engineError = useAppStore((state) => state.engineError);
   const setAddDownloadOpen = useAppStore((state) => state.setAddDownloadOpen);
-  const selectedDownloadId = useAppStore((state) => state.selectedDownloadId);
   const setSelectedDownload = useAppStore((state) => state.setSelectedDownload);
   const pauseDownload = useAppStore((state) => state.pauseDownload);
   const resumeDownload = useAppStore((state) => state.resumeDownload);
@@ -81,6 +80,11 @@ export function DownloadListView({
     if (!contextMenu) return null;
     return filteredDownloads.find((d) => d.gid === contextMenu.gid) ?? null;
   }, [contextMenu, filteredDownloads]);
+
+  const deleteTargetDownload = useMemo(() => {
+    if (!deleteTargetGid) return null;
+    return filteredDownloads.find((d) => d.gid === deleteTargetGid) ?? null;
+  }, [deleteTargetGid, filteredDownloads]);
 
   const refreshTargetDownload = useMemo(() => {
     if (!refreshTargetGid) return null;
@@ -145,7 +149,7 @@ export function DownloadListView({
     if (!deleteTargetGid) return;
     const targetGid = deleteTargetGid;
     await deleteDownload(targetGid, shouldDeleteLocal);
-    if (selectedDownloadId === targetGid) {
+    if (useAppStore.getState().selectedDownloadId === targetGid) {
       setSelectedDownload(null);
     }
     setDeleteTargetGid(null);
@@ -299,14 +303,15 @@ export function DownloadListView({
           </div>
 
           <DeleteDownloadDialog
-            open={!!deleteTargetGid}
+            key={deleteTargetDownload?.gid ?? "none"}
+            open={!!deleteTargetDownload}
             onOpenChange={(openState) => {
               if (!openState) {
                 setDeleteTargetGid(null);
               }
             }}
             onConfirm={handleDelete}
-            checkboxId="delete-local-cards"
+            checkboxId={`delete-local-card-${deleteTargetDownload?.gid ?? "none"}`}
           />
 
           <RefreshAddressDialog

@@ -433,6 +433,7 @@ export async function launchWaitingMuxes(params: {
 
             launchedMux = true;
             const flushMuxProgress = createMuxProgressThrottler((pct) => {
+              mux.progress = pct;
               set((state) => {
                 const muxChanged = state.pendingMuxes.some(
                   (m) => m.videoGid === mux.videoGid && m.progress !== pct
@@ -480,10 +481,7 @@ export async function launchWaitingMuxes(params: {
               ...(muxSourceUrl ? { sourceUrl: muxSourceUrl } : {}),
               ...(muxReferrerUrl ? { referrerUrl: muxReferrerUrl } : {}),
               totalBytesToMux,
-              onProgress: (pct) => {
-                mux.progress = pct;
-                flushMuxProgress(pct);
-              },
+              onProgress: flushMuxProgress,
             })
               .then(async (output) => {
                 if (output.code === 0) {

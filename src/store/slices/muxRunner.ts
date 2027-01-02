@@ -285,7 +285,8 @@ export function createMuxProgressThrottler(
   return (pct: number) => {
     if (pct === lastReportedPct) return;
     const now = nowFn();
-    if (lastFlushMs !== 0 && now - lastFlushMs < intervalMs) {
+    const isTerminalPct = pct >= 99;
+    if (!isTerminalPct && lastFlushMs !== 0 && now - lastFlushMs < intervalMs) {
       return;
     }
     lastReportedPct = pct;
@@ -333,10 +334,6 @@ export async function runFfmpegMux(params: {
     };
   });
 
-  const emitProgress = params.onProgress
-    ? createMuxProgressThrottler(params.onProgress)
-    : undefined;
-
   let unlisten: (() => void) | undefined;
   try {
     unlisten = await listen<FfmpegProgressEvent>('ffmpeg-progress', (event) => {
@@ -348,7 +345,7 @@ export async function runFfmpegMux(params: {
         const currentBytes = parseInt(match[1], 10);
         if (!isNaN(currentBytes) && currentBytes > 0 && params.totalBytesToMux > 0) {
           const pct = Math.min(99, Math.max(0, Math.round((currentBytes / params.totalBytesToMux) * 100)));
-          emitProgress?.(pct);
+          params.onProgress?.(pct);
         }
       }
     });
