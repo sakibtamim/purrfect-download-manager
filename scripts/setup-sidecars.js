@@ -503,7 +503,7 @@ function mirrorSidecar(srcPath, destPath, fsOps = fs) {
         throw linkErr;
       }
       try {
-        fsOps.symlinkSync(srcPath, tmpDestPath);
+        fsOps.symlinkSync(path.resolve(srcPath), tmpDestPath);
         mode = 'symlink';
       } catch (symlinkErr) {
         unlinkIfPresent(tmpDestPath, fsOps);

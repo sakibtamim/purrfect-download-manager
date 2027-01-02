@@ -177,9 +177,10 @@ describe('setup-sidecars', () => {
           throw err;
         },
       };
-      expect(mirrorSidecar(src, destSym, exdevFs)).toBe('symlink');
+      const relSrc = path.relative(process.cwd(), src);
+      expect(mirrorSidecar(relSrc, destSym, exdevFs)).toBe('symlink');
       expect(fs.lstatSync(destSym).isSymbolicLink()).toBe(true);
-      expect(fs.readlinkSync(destSym)).toBe(src);
+      expect(fs.readlinkSync(destSym)).toBe(path.resolve(src));
       expect(fs.readFileSync(destSym, 'utf8')).toBe('payload');
 
       const copyOnlyFs = {
