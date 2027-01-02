@@ -73,6 +73,8 @@ export default function SettingsPage() {
     setCloseToTray,
     minimizeToTray,
     setMinimizeToTray,
+    freeMemoryInTray,
+    setFreeMemoryInTray,
     startMinimized,
     setStartMinimized,
     showTaskbarProgress,
@@ -99,6 +101,8 @@ export default function SettingsPage() {
       setCloseToTray: state.setCloseToTray,
       minimizeToTray: state.minimizeToTray,
       setMinimizeToTray: state.setMinimizeToTray,
+      freeMemoryInTray: state.freeMemoryInTray,
+      setFreeMemoryInTray: state.setFreeMemoryInTray,
       startMinimized: state.startMinimized,
       setStartMinimized: state.setStartMinimized,
       showTaskbarProgress: state.showTaskbarProgress,
@@ -412,6 +416,27 @@ export default function SettingsPage() {
                     <p className="text-[11px] text-muted-foreground">Hide application from the OS taskbar when minimized.</p>
                   </div>
                   <Switch id="minimize-to-tray" checked={minimizeToTray} onCheckedChange={setMinimizeToTray} aria-label="Toggle minimize to system tray" />
+                </div>
+
+                <div className="flex items-center justify-between py-2">
+                  <div className="space-y-0.5">
+                    <Label
+                      htmlFor="free-memory-in-tray"
+                      className={`text-xs font-medium ${closeToTray ? "text-foreground cursor-pointer" : "text-muted-foreground cursor-not-allowed"}`}
+                    >
+                      Free memory when minimized to tray
+                    </Label>
+                    <p className="text-[11px] text-muted-foreground">
+                      Unloads the UI window when idle to save ~150–200 MB of RAM. Active aria2 downloads keep running; reopening takes ~1s. Notifications and post-queue actions pause while unloaded.
+                    </p>
+                  </div>
+                  <Switch
+                    id="free-memory-in-tray"
+                    checked={freeMemoryInTray}
+                    disabled={!closeToTray}
+                    onCheckedChange={(checked) => void setFreeMemoryInTray(checked)}
+                    aria-label="Toggle free memory when minimized to tray"
+                  />
                 </div>
 
                 <div className="flex items-center justify-between py-2">

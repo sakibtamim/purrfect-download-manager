@@ -1,4 +1,5 @@
 use std::fs;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use tauri::{Manager, WindowEvent};
 use tauri_plugin_store::StoreExt;
@@ -61,6 +62,10 @@ pub fn run() {
     let proxy_router_for_setup = Arc::clone(&proxy_router_state);
     let proxy_router_for_exit = Arc::clone(&proxy_router_state);
     let proxy_router_for_cleanup = Arc::clone(&proxy_router_state);
+    let tray_lifecycle = Arc::new(desktop::TrayLifecycleState::default());
+    let tray_lifecycle_for_events = Arc::clone(&tray_lifecycle);
+    let tray_lifecycle_for_setup = Arc::clone(&tray_lifecycle);
+    let tray_lifecycle_for_exit = Arc::clone(&tray_lifecycle);
 
     tauri::Builder::default()
         .plugin(tauri_plugin_autostart::Builder::new().build())
@@ -69,7 +74,7 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_shell::init())
-        .on_window_event(|window, event| match event {
+        .on_window_event(move |window, event| match event {
             WindowEvent::Focused(true) => {
                 #[cfg(target_os = "linux")]
                 {
@@ -82,20 +87,61 @@ pub fn run() {
                     return;
                 }
                 let app = window.app_handle();
-                let close_to_tray = app
-                    .store("settings.json")
-                    .ok()
-                    .and_then(|store| store.get("closeToTray"))
+                let store = app.store("settings.json").ok();
+                let close_to_tray = store
+                    .as_ref()
+                    .and_then(|s| s.get("closeToTray"))
                     .and_then(|v| v.as_bool())
                     .unwrap_or(true);
+                let free_memory_in_tray = store
+                    .as_ref()
+                    .and_then(|s| s.get("freeMemoryInTray"))
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or_else(|| {
+                        tray_lifecycle_for_events
+                            .free_memory_in_tray
+                            .load(Ordering::Acquire)
+                    });
+                tray_lifecycle_for_events
+                    .close_to_tray
+                    .store(close_to_tray, Ordering::Release);
+                tray_lifecycle_for_events
+                    .free_memory_in_tray
+                    .store(free_memory_in_tray, Ordering::Release);
 
                 if close_to_tray {
-                    if let Err(err) = window.hide() {
-                        log::warn!("Failed to hide window on close: {}", err);
+                    let frontend_busy = tray_lifecycle_for_events
+                        .frontend_busy
+                        .load(Ordering::Acquire);
+                    let is_exiting = tray_lifecycle_for_events.is_exiting.load(Ordering::Acquire);
+
+                    if desktop::should_destroy_webview_in_tray(
+                        close_to_tray,
+                        free_memory_in_tray,
+                        frontend_busy,
+                        is_exiting,
+                    ) {
+                        // Mark WebView as not ready before teardown so incoming extension
+                        // events and CLI actions buffer safely until the window is recreated.
+                        if let Some(ext_state) =
+                            app.try_state::<Arc<single_instance::PendingExtensionEventsState>>()
+                        {
+                            ext_state.mark_not_ready();
+                        }
+                        if let Some(startup_state) =
+                            app.try_state::<single_instance::StartupActionState>()
+                        {
+                            startup_state.mark_not_ready();
+                        }
+                        tray_lifecycle_for_events.mark_unloading_for_tray();
+                    } else {
+                        if let Err(err) = window.hide() {
+                            log::warn!("Failed to hide window on close: {}", err);
+                        }
+                        api.prevent_close();
                     }
-                    api.prevent_close();
                 } else {
-                    app.exit(0);
+                    desktop::request_app_exit(app);
                 }
             }
             WindowEvent::Resized(_) if window.is_minimized().unwrap_or(false) => {
@@ -144,6 +190,19 @@ pub fn run() {
             app.manage(Arc::new(
                 single_instance::PendingExtensionEventsState::default(),
             ));
+            if let Ok(store) = app.store("settings.json") {
+                if let Some(val) = store.get("closeToTray").and_then(|v| v.as_bool()) {
+                    tray_lifecycle_for_setup
+                        .close_to_tray
+                        .store(val, Ordering::Release);
+                }
+                if let Some(val) = store.get("freeMemoryInTray").and_then(|v| v.as_bool()) {
+                    tray_lifecycle_for_setup
+                        .free_memory_in_tray
+                        .store(val, Ordering::Release);
+                }
+            }
+            app.manage(tray_lifecycle_for_setup);
 
             #[cfg(unix)]
             if let Some(msg_rx) = single_instance_rx {
@@ -270,6 +329,8 @@ pub fn run() {
             desktop::update_tray_tooltip,
             desktop::set_taskbar_progress,
             desktop::sync_tray_autostart,
+            desktop::set_free_memory_in_tray,
+            desktop::set_tray_unload_busy,
             aria2::get_aria2_secret,
             aria2::get_aria2_config,
             aria2::get_aria2_error,
@@ -299,8 +360,20 @@ pub fn run() {
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
-        .run(move |_app_handle, event| {
-            if let tauri::RunEvent::Exit = event {
+        .run(move |_app_handle, event| match event {
+            tauri::RunEvent::ExitRequested { api, code, .. } => {
+                if code.is_none()
+                    && desktop::should_prevent_exit_for_tray(
+                        tray_lifecycle_for_exit.is_exiting.load(Ordering::Acquire),
+                        tray_lifecycle_for_exit
+                            .keeping_alive_in_tray
+                            .load(Ordering::Acquire),
+                    )
+                {
+                    api.prevent_exit();
+                }
+            }
+            tauri::RunEvent::Exit => {
                 sidecar_registry_for_exit.kill_all();
                 proxy_router_for_exit.shutdown_all_forwarders();
                 scheduler_state_for_exit.notify_shutdown();
@@ -317,6 +390,7 @@ pub fn run() {
                     }
                 }
             }
+            _ => {}
         });
     sidecar_registry_for_cleanup.kill_all();
     proxy_router_for_cleanup.shutdown_all_forwarders();

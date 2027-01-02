@@ -65,6 +65,7 @@ describe('settingsSlice defaults', () => {
     expect(useTestStore.getState().dynamicConnections).toBe(true);
     expect(useTestStore.getState().closeToTray).toBe(true);
     expect(useTestStore.getState().minimizeToTray).toBe(false);
+    expect(useTestStore.getState().freeMemoryInTray).toBe(false);
     expect(useTestStore.getState().startMinimized).toBe(false);
     expect(useTestStore.getState().showTaskbarProgress).toBe(true);
   });

@@ -56,6 +56,12 @@ impl PendingExtensionEventsState {
         guard.ready = true;
         Ok(guard.queue.drain(..).collect())
     }
+
+    pub(crate) fn mark_not_ready(&self) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.ready = false;
+        }
+    }
 }
 
 #[tauri::command]
@@ -95,6 +101,12 @@ impl StartupActionState {
                 pending,
                 frontend_ready: false,
             }),
+        }
+    }
+
+    pub(crate) fn mark_not_ready(&self) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.frontend_ready = false;
         }
     }
 }

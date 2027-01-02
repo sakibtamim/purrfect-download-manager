@@ -60,6 +60,7 @@ vi.mock('@/components/add-download-modal', () => ({
 
 import {
   attachAria2LifecycleListeners,
+  computeTrayUnloadBusy,
   formatMediaGrabErrorMessage,
   getAppPollIntervalMs,
   handleBrowserGrabMediaPayload,
@@ -668,6 +669,58 @@ describe('app-initializer attachAria2LifecycleListeners', () => {
         'Purrfect Download Manager — Ready',
         'Purrfect Download Manager: 1 active (1.0 MB/s)'
       )
+    ).toBe(true);
+  });
+
+  it('computes tray unload busy state strictly for frontend-driven workflows', () => {
+    const idleBase = {
+      active: [{ gid: '0123456789abcdef' }],
+      pendingMuxes: [],
+      pendingPostQueueAction: null,
+      postQueueAction: 'none',
+      stagedDownload: null,
+      stagedBatch: null,
+      stagedPlaylist: null,
+      extractingMediaCount: 0,
+      pendingUntrustedGrab: null,
+    };
+
+    // Pure aria2 downloads and errored mux banners do not block tray unload
+    expect(computeTrayUnloadBusy(idleBase)).toBe(false);
+    expect(
+      computeTrayUnloadBusy({ ...idleBase, pendingMuxes: [{ status: 'error' }] })
+    ).toBe(false);
+
+    // Active frontend workflows block tray unload
+    expect(
+      computeTrayUnloadBusy({ ...idleBase, active: [{ gid: 'ytdlp:abc123' }] })
+    ).toBe(true);
+    expect(
+      computeTrayUnloadBusy({ ...idleBase, pendingMuxes: [{ status: 'waiting' }] })
+    ).toBe(true);
+    expect(
+      computeTrayUnloadBusy({ ...idleBase, pendingMuxes: [{ status: 'muxing' }] })
+    ).toBe(true);
+    expect(
+      computeTrayUnloadBusy({ ...idleBase, pendingPostQueueAction: 'shutdown' })
+    ).toBe(true);
+    expect(
+      computeTrayUnloadBusy({ ...idleBase, postQueueAction: 'notify' })
+    ).toBe(true);
+    expect(
+      computeTrayUnloadBusy({ ...idleBase, stagedDownload: { url: 'https://example.com/a' } })
+    ).toBe(true);
+    expect(
+      computeTrayUnloadBusy({ ...idleBase, stagedBatch: { urls: [] } })
+    ).toBe(true);
+    expect(
+      computeTrayUnloadBusy({ ...idleBase, stagedPlaylist: { entries: [] } })
+    ).toBe(true);
+    expect(
+      computeTrayUnloadBusy({ ...idleBase, extractingMediaCount: 1 })
+    ).toBe(true);
+    expect(
+      computeTrayUnloadBusy({ ...idleBase, pendingUntrustedGrab: { targetUrl: 'https://x.test' } })
     ).toBe(true);
   });
 });
