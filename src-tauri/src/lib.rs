@@ -135,6 +135,18 @@ pub fn run() {
                         }
                         tray_lifecycle_for_events.mark_unloading_for_tray();
                         if let Some(ww) = app.get_webview_window("main") {
+                            #[cfg(target_os = "linux")]
+                            {
+                                use webkit2gtk::WebViewExt;
+                                if let Err(err) = ww.with_webview(|platform_wv| {
+                                    platform_wv.inner().terminate_web_process();
+                                }) {
+                                    log::warn!(
+                                        "Failed to terminate WebKit web process on tray unload: {}",
+                                        err
+                                    );
+                                }
+                            }
                             let wv: &tauri::Webview = ww.as_ref();
                             if let Err(err) = wv.close() {
                                 log::warn!("Failed to close main webview on tray unload: {}", err);

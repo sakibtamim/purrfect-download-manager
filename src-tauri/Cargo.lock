@@ -3173,6 +3173,7 @@ dependencies = [
  "tauri-plugin-shell",
  "tauri-plugin-store",
  "tiny_http",
+ "webkit2gtk",
 ]
 
 [[package]]
