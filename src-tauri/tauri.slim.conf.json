@@ -3,9 +3,18 @@
     "externalBin": [],
     "linux": {
       "deb": {
-        "recommends": [
+        "depends": [
           "aria2",
           "yt-dlp",
+          "ffmpeg"
+        ]
+      },
+      "rpm": {
+        "depends": [
+          "aria2",
+          "yt-dlp"
+        ],
+        "recommends": [
           "ffmpeg"
         ]
       }
