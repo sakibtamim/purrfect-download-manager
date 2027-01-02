@@ -91,32 +91,44 @@
 
           <article class="card">
             <div class="card-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg></div>
-            <h3>Single-Instance Advisory Locking</h3>
-            <p>Desktop processes acquire an advisory <code>flock</code> on a private per-user Unix domain socket under <code>$XDG_RUNTIME_DIR</code> to prevent local IPC hijacking or socket race conditions.</p>
+            <h3>Single-Instance Locking &amp; Owner-Only Storage</h3>
+            <p>Desktop processes acquire an advisory <code>flock</code> on a private per-user Unix domain socket under <code>$XDG_RUNTIME_DIR</code>. App data directories stay owner-only (<code>0700</code>) and <code>session.txt</code> is enforced at <code>0600</code> via <code>O_NOFOLLOW | O_NONBLOCK</code> and fd-based <code>fchmod</code>, with auth and proxy headers scrubbed on startup.</p>
           </article>
 
           <article class="card">
             <div class="card-icon card-icon--violet"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4"/></svg></div>
-            <h3>Dynamic Aria2 Ports &amp; Ephemeral Tokens</h3>
-            <p><code>aria2c</code> JSON-RPC probes and binds free local loopback ports (<code>127.0.0.1:6800&ndash;6820</code>) behind a high-entropy, per-session <code>--rpc-secret</code> with zero wildcard CORS. Webview traffic routes through native Rust sockets via <code>@tauri-apps/plugin-http</code>.</p>
+            <h3>Dynamic Aria2 Ports &amp; Guarded Gateway</h3>
+            <p><code>aria2c</code> JSON-RPC binds free loopback ports (<code>127.0.0.1:6800&ndash;6820</code>) behind an ephemeral per-session <code>--rpc-secret</code> with zero wildcard CORS. Desktop <code>aria2</code> transfers pass through the guarded <code>aria2.addUri</code> gateway for URL/DNS/redirect validation, cross-origin auth header stripping, and mandatory sanitized filenames.</p>
           </article>
 
           <article class="card">
             <div class="card-icon card-icon--warn"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="4.93" y1="4.93" x2="19.07" y2="19.07"/></svg></div>
-            <h3>DNS-Resolving SSRF Defense</h3>
-            <p>Outbound proxy and fetch paths resolve target hostnames via DNS and reject loopback, private, and link-local IPv4/IPv6 ranges before opening connections.</p>
+            <h3>Authenticated DNS-Pinned Egress Proxy</h3>
+            <p>An authenticated loopback forwarder enforces single-resolution DNS pinning for <code>aria2c</code> and <code>yt-dlp</code> across direct and <code>http://</code> proxy paths, rejecting loopback, private, link-local, mixed, and obfuscated IPs before dialing the pinned address. For <code>https://</code> upstream proxies, <code>yt-dlp</code> uses a <code>0600</code> config file directly with upstream DNS validation and cleared host proxy env.</p>
           </article>
 
           <article class="card">
             <div class="card-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg></div>
-            <h3>Path Traversal &amp; Scoped Deletion</h3>
-            <p>Filename sanitization decodes multi-pass percent encodings, strips directory traversal sequences (<code>../</code>, <code>..\</code>), and removes trailing slashes. Deletion requests are strictly validated against configured download roots.</p>
+            <h3>Canonical Filename Sanitizer &amp; Scoped Deletion</h3>
+            <p>Shared Rust/TypeScript sanitization decodes percent encodings, strips traversal sequences (<code>../</code>, <code>..\</code>), removes BiDi and C0/C1 control characters, neutralizes Windows reserved names, and enforces a 200-character cap. Deletions are strictly bounded to configured download roots.</p>
           </article>
 
           <article class="card">
             <div class="card-icon card-icon--ok"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg></div>
-            <h3>Strict Sidecar Argument Handling &amp; CSP</h3>
-            <p>Sidecars (<code>aria2c</code>, <code>yt-dlp</code>, <code>ffmpeg</code>) are invoked with hermetic argument arrays and verified SHA-256 digests during CI setup. Tauri enforces a strict CSP (<code>object-src 'none'; base-uri 'none'; frame-ancestors 'none'</code>).</p>
+            <h3>Strict Sidecar Flags &amp; Tauri CSP</h3>
+            <p>Sidecars run with hermetic argument arrays: <code>aria2c</code> disables automatic ingestion (<code>--follow-torrent=false</code>, <code>--follow-metalink=false</code>), and <code>yt-dlp</code> runs with <code>--ignore-config</code> and <code>--no-exec</code> (plus <code>--windows-filenames</code> and <code>--no-overwrites</code> on download). Tauri enforces a strict CSP (<code>object-src 'none'; base-uri 'none'; frame-ancestors 'none'</code>).</p>
+          </article>
+
+          <article class="card">
+            <div class="card-icon card-icon--warn"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg></div>
+            <h3>OS Quarantine &amp; Safe File Opening</h3>
+            <p>Completed transfers receive OS Mark-of-the-Web / Quarantine tags (<code>Zone.Identifier</code>, <code>com.apple.quarantine</code>, <code>user.xdg.origin.url</code>) with secret-redacted URLs. Modals warn on risky, double-extension, and punycode (<code>xn--</code>) downloads, and <code>open_file</code> sniffs magic bytes (<code>\x7fELF</code>, <code>#!</code>, <code>MZ</code>, <code>[Desktop Entry]</code>) before launching.</p>
+          </article>
+
+          <article class="card">
+            <div class="card-icon card-icon--ok"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M2 12h20"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg></div>
+            <h3>Browser Safety &amp; Cookie Scoping</h3>
+            <p>The MV3 extension respects browser Safe Browsing verdicts by leaving flagged <code>downloadItem.danger</code> items in the browser, enforces strict cookie and incognito scoping (<code>SameSite</code> allowlist and HTTPS&rarr;HTTP downgrade guards), and applies a least-privilege CSP (<code>script-src 'self'; object-src 'none'; base-uri 'self'</code>).</p>
           </article>
         </div>
       </div>
