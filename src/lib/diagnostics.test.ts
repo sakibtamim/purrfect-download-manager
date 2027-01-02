@@ -3,6 +3,7 @@ import {
   formatBinarySourceLabel,
   formatDiagnosticsBundle,
   formatInvokeError,
+  getMissingBinaryHint,
   getYtdlpDiagnostic,
   isSafePdmReleaseUrl,
   type DiagnosticsReport,
@@ -81,5 +82,28 @@ describe("diagnostics helpers", () => {
     expect(formatInvokeError(new Error("   "), "fallback")).toBe("fallback");
     expect(formatInvokeError(null, "fallback")).toBe("fallback");
     expect(formatInvokeError({ code: 500 }, "fallback")).toBe("fallback");
+  });
+
+  it("returns concise Linux install hints for known missing companion binaries", () => {
+    expect(getMissingBinaryHint("aria2c", "linux")).toBe(
+      "Install aria2 via apt, dnf, or pacman."
+    );
+    expect(getMissingBinaryHint("aria2", "Linux")).toBe(
+      "Install aria2 via apt, dnf, or pacman."
+    );
+    expect(getMissingBinaryHint("yt-dlp", "linux")).toBe(
+      "Install yt-dlp via apt, dnf, or pacman."
+    );
+    expect(getMissingBinaryHint("ffmpeg", "linux")).toBe(
+      "Install ffmpeg via apt, dnf, or pacman."
+    );
+    expect(getMissingBinaryHint("node", "linux")).toBe(
+      "Install nodejs via apt, dnf, or pacman."
+    );
+    expect(getMissingBinaryHint("deno", "linux")).toBeNull();
+    expect(getMissingBinaryHint("unknown-tool", "linux")).toBeNull();
+    expect(getMissingBinaryHint("aria2c", "windows")).toBeNull();
+    expect(getMissingBinaryHint("ffmpeg", "macos")).toBeNull();
+    expect(getMissingBinaryHint("yt-dlp")).toBeNull();
   });
 });

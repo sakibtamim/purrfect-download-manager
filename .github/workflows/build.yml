@@ -135,7 +135,7 @@ jobs:
       - name: build tauri app
         uses: tauri-apps/tauri-action@84b9d35b5fc46c1e45415bdb6144030364f7ebc5 # action-v0.6.2
         with:
-          args: "--bundles appimage,deb --config src-tauri/tauri.slim.conf.json"
+          args: "--bundles appimage,deb,rpm --config src-tauri/tauri.slim.conf.json"
 
       - name: build arch package (pacman)
         run: |
@@ -225,11 +225,12 @@ jobs:
 
           APPIMAGE_ASSETS=(src-tauri/target/release/bundle/appimage/*.AppImage)
           DEB_ASSETS=(src-tauri/target/release/bundle/deb/*.deb)
+          RPM_ASSETS=(src-tauri/target/release/bundle/rpm/*.rpm)
           PACMAN_ASSETS=(src-tauri/target/release/bundle/pacman/*.pkg.tar.*)
           CHROME_EXT_ASSETS=(dist/pdm-extension-chrome-v*.zip)
           FIREFOX_EXT_ASSETS=(dist/pdm-extension-firefox-v*.zip)
 
-          for group_name in APPIMAGE_ASSETS DEB_ASSETS PACMAN_ASSETS CHROME_EXT_ASSETS FIREFOX_EXT_ASSETS; do
+          for group_name in APPIMAGE_ASSETS DEB_ASSETS RPM_ASSETS PACMAN_ASSETS CHROME_EXT_ASSETS FIREFOX_EXT_ASSETS; do
             declare -n group_ref="${group_name}"
             if [ "${#group_ref[@]}" -eq 0 ]; then
               echo "Missing expected release asset group: ${group_name}" >&2
@@ -240,6 +241,7 @@ jobs:
           ASSETS=(
             "${APPIMAGE_ASSETS[@]}"
             "${DEB_ASSETS[@]}"
+            "${RPM_ASSETS[@]}"
             "${PACMAN_ASSETS[@]}"
             "${CHROME_EXT_ASSETS[@]}"
             "${FIREFOX_EXT_ASSETS[@]}"
