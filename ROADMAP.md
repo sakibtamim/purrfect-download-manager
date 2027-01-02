@@ -115,6 +115,39 @@ Zero-new-dependency hardening across extension, sidecars, desktop bridge, and eg
 
 ---
 
+## Milestone 3.7: Size, Resource Efficiency & Slim Linux Packaging (Completed ✅ — PRs #48–#51)
+
+Focused optimization pass reducing bundle/package footprint, idle CPU wakeups, thread count, and frontend churn with **zero new dependencies**.
+
+### Delivered Capabilities
+- **Phase 3.7-A (`PR #48`, `b00fb47`) — Release Profile, Assets & Extension Hygiene**: `[profile.release]` (`opt-level = "s"`, `lto = "thin"`, `codegen-units = 1`, `strip = true`, `panic = "abort"`), `crate-type = ["rlib"]`, `#[cfg(debug_assertions)]` log plugin init, `bundle.category: "Utility"` + `src-tauri/linux/desktop.hbs` (`Categories=Network;FileTransfer;`, `StartupWMClass`), extension ZIP test exclusion, PNG optimization (`out/` `1,425,431 B` → `21,579 B`, `-98.5%`) + `src/app/icon.png` dedup, legacy `bridge-config.json` startup cleanup, and `setup-sidecars.js` hardlink/symlink fallback.
+- **Phase 3.7-B (`PR #49`, `a93e28a`) — Rust Wakeups, Threads & Sidecar Overhead**: `proxy.rs` blocking `accept()` (`49.8` → `0.0 VCS/s`), `scheduler.rs` `Condvar` park under `inner` lock (fixing TOCTOU race in `8d510d9`, `1.0` → `0.0 VCS/s`), `range_proxy/` reusing `tauri::async_runtime::handle()` (`32x` → `16x` Tokio workers), `single_instance.rs` `MAX_IPC_WORKERS` `4` → `1`, `OnceLock` loopback/direct `reqwest::Client` reuse + `--save-session-interval=30`, `yt-dlp --no-cache-dir` + `10 Hz` `ProgressEmitThrottle`, and `MAX_PROGRESS_WINDOWS` `16` → `4`.
+- **Phase 3.7-C (`PR #50`, `5a1d041`) — Frontend & Extension CPU Optimization**: Visibility-aware polling (`1s`/`3s` visible → `5s`/`15s` hidden) + diffed taskbar/tray IPCs, structural-sharing `reconcileDownloadItem`, `useShallow` in Settings, zero-alloc details selector, single-owner `250ms` mux throttle with `pct >= 99` bypass (`021090c`), bounded `download-meta` cache (`MAX_META_CACHE_ENTRIES = 2000`) with generation guard, lifted/memoized `DownloadCard` dialogs with stale-target hardening, lighter `.glass` `blur(4px)`, extension rAF-throttled `pointerover`, deduped `hydrateTabBuckets()`, and `100,000`-char `TreeWalker` hash scan.
+- **Phase 3.7-D (`PR #51`, `d5e7b3b`) — Sidecar Resolution & Slim Linux Packaging**: `Aria2BinaryChoice::Missing`, system `yt-dlp` preference when `>=` managed copy (`YYYY.MM.DD[.N]`), absent-sidecar handling across `aria2`/`yt-dlp`/`ffmpeg`/Diagnostics, `src-tauri/tauri.slim.conf.json` (`externalBin: []`, `deb.recommends: ["aria2","yt-dlp","ffmpeg"]`), `.github/workflows/build.yml` slim Linux build + pinned `fpm 1.18.0` (`--url`, `--license Apache-2.0`, `--category`, `-d aria2 -d yt-dlp -d ffmpeg`, `LICENSE`), cleaned `packaging/archlinux/purrfect-download-manager.desktop` + `PKGBUILD` SHA-256, and minimal `README.md` cache/slim-package note.
+
+### Empirical Before → After (`v0.1.2-rc4` → Milestone 3.7 Slim `.deb`)
+| Metric | Before (`v0.1.2-rc4`) | After (M3.7 slim `.deb`) | Delta |
+| --- | --- | --- | --- |
+| `.deb` download size | `81.11 MiB` (`85,051,416 B`) | `5.61 MiB` (`5,882,996 B`) | `-93.1%` |
+| Installed package size | `151.90 MiB` | `12.49 MiB` (`Installed-Size: 12785`) | `-91.8%` |
+| Extension ZIPs (Chrome / Firefox) | `108,466` / `108,195 B` | `91,836` / `91,565 B` (`0` test files; `91,477` / `91,206 B` post-3.7-A) | `-15.3%` / `-15.4%` |
+| `out/` PNG assets | `1,425,431 B` | `21,579 B` | `-98.5%` |
+| Idle threads (Main PID / App tree) | `75` (`32x` Tokio, `4x` IPC) / `125` | `61` (`16x` Tokio, `1x` IPC) / `117` | `-14` / `-8` |
+| `pdm-proxy-fwd-e` / scheduler wakeups | `49.8` / `1.0 VCS/s` | `0.0` / `0.0 VCS/s` | `-100%` |
+| Total Main PID idle wakeups | `94.4 VCS/s` | `20.1 VCS/s` | `-78.7%` |
+| Idle RAM (PSS / RSS / Private) | `322.17` / `548.56` / `276.54 MiB` | `303.06` / `543.64` / `258.48 MiB` | Rust `97.77` → `90.19 MiB PSS`; `aria2c` `8.75`; WebKit2GTK `197.32` (`65%`) |
+| Idle CPU / Disk R/W | `0.30%` (1-core) / `0/0 B/s` | `0.30%` (1-core, `0.02%` total) / `0/0 B/s` | unchanged |
+
+- **Slim ELF Hardening (`readelf`)**: PIE (`DYN`), Full RELRO (`GNU_RELRO` + `BIND_NOW`), NX stack (`RW`), stack canary (`__stack_chk_fail`), zero `.symtab`/`.strtab`/`.debug_*`.
+- **Verification Baseline**: `569` Vitest tests (`60` files) and `201` Rust tests (`198` through 3.7-B + `3` added in 3.7-D; `0` ignored).
+
+### Remaining / Optional Follow-Ups
+- Opt-in *"Release WebView memory when minimized to tray"* (only lever to cut idle tray PSS below `~40 MiB` since WebKit2GTK accounts for `~197 MiB PSS`).
+- Pre-existing parallel race in `range_proxy::tests::test_coalesced_initial_retry_serializes_concurrent_connections` (`0.07s` standalone, passed CI).
+- Pre-existing `cargo::unused_dependencies` warning on `tauri-plugin-log` in `src-tauri/Cargo.toml`.
+
+---
+
 ## Milestone 4: Multi-Device Sync & Cross-Platform Mobile Companions (Vision 🔭 — Low Resolution)
 
 Long-range vision exploring distributed queue management and mobile companion integration.
