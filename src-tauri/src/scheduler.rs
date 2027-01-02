@@ -775,16 +775,7 @@ pub async fn update_bandwidth_schedule(
     let port = aria2_cfg.port;
     let secret = aria2_cfg.secret.clone();
     let state_clone = state.inner().clone();
-    let enabled = config.enabled;
-    {
-        let mut inner = state_clone
-            .inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        inner.config = config;
-        inner.manual_override = None;
-    }
-    state_clone.notify_config_changed(enabled);
+    state_clone.set_config_and_notify(config, true);
     tauri::async_runtime::spawn_blocking(move || {
         apply_schedule_now(&app, port, &secret, &state_clone, true)
     })
@@ -936,20 +927,22 @@ pub async fn clear_scheduler_override(
 
 impl BandwidthSchedulerState {
     pub fn set_initial_config(&self, config: BandwidthScheduleConfig) {
-        let enabled = config.enabled;
-        if let Ok(mut inner) = self.inner.lock() {
-            inner.config = config;
-        }
-        let (lock, cvar) = &*self.wake;
-        let mut wake = lock
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        wake.enabled = enabled;
-        wake.generation = wake.generation.wrapping_add(1);
-        cvar.notify_all();
+        self.set_config_and_notify(config, false);
     }
 
-    pub fn notify_config_changed(&self, enabled: bool) {
+    /// Updates `inner.config` and `wake` atomically with respect to other config writers
+    /// under consistent `inner -> wake` lock ordering so `wake.enabled` cannot diverge from
+    /// `inner.config.enabled`.
+    fn set_config_and_notify(&self, config: BandwidthScheduleConfig, clear_manual_override: bool) {
+        let enabled = config.enabled;
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        inner.config = config;
+        if clear_manual_override {
+            inner.manual_override = None;
+        }
         let (lock, cvar) = &*self.wake;
         let mut wake = lock
             .lock()
@@ -1423,7 +1416,13 @@ mod tests {
         });
         std::thread::sleep(Duration::from_millis(20));
         let start = std::time::Instant::now();
-        state.notify_config_changed(true);
+        state.set_config_and_notify(
+            BandwidthScheduleConfig {
+                enabled: true,
+                ..Default::default()
+            },
+            true,
+        );
         let event = handle.join().expect("scheduler wake thread panicked");
         assert_eq!(event, SchedulerWakeEvent::ConfigChanged);
         assert!(start.elapsed() < Duration::from_millis(500));
@@ -1437,7 +1436,13 @@ mod tests {
         assert!(tick_start.elapsed() < Duration::from_millis(500));
 
         // Disabled scheduler wakes immediately on shutdown
-        state.notify_config_changed(false);
+        state.set_config_and_notify(
+            BandwidthScheduleConfig {
+                enabled: false,
+                ..Default::default()
+            },
+            true,
+        );
         let mut gen_shut = state.current_wake_generation();
         let state_shut = state.clone();
         let shut_handle = std::thread::spawn(move || {
@@ -1454,5 +1459,32 @@ mod tests {
         let startup_start = std::time::Instant::now();
         assert!(!state.wait_for_startup(Duration::from_secs(10), || false));
         assert!(startup_start.elapsed() < Duration::from_millis(200));
+    }
+
+    #[test]
+    fn test_scheduler_wake_enabled_matches_inner_config_under_concurrent_updates() {
+        let state = BandwidthSchedulerState::default();
+        let mut handles = Vec::new();
+        for t in 0..4 {
+            let s = state.clone();
+            handles.push(std::thread::spawn(move || {
+                for i in 0..100 {
+                    let enabled = (t + i) % 2 == 0;
+                    s.set_config_and_notify(
+                        BandwidthScheduleConfig {
+                            enabled,
+                            ..Default::default()
+                        },
+                        true,
+                    );
+                }
+            }));
+        }
+        for h in handles {
+            h.join().expect("writer thread panicked");
+        }
+        let inner = state.inner.lock().unwrap();
+        let wake = state.wake.0.lock().unwrap();
+        assert_eq!(wake.enabled, inner.config.enabled);
     }
 }
