@@ -1173,6 +1173,55 @@ fn build_aria2_args(
     aria2_args
 }
 
+fn ensure_dir_mode_0700(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mut open_opts = fs::OpenOptions::new();
+        open_opts
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY);
+        let dir = match open_opts.open(path) {
+            Ok(d) => d,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
+            Err(err) if err.raw_os_error() == Some(libc::ELOOP) => {
+                log::warn!(
+                    "Refusing to enforce 0700 permissions on symlink directory '{}'",
+                    path.display()
+                );
+                return;
+            }
+            Err(err) => {
+                log::warn!(
+                    "Failed to open directory '{}' to enforce 0700 permissions: {}",
+                    path.display(),
+                    err
+                );
+                return;
+            }
+        };
+        let Ok(fd_meta) = dir.metadata() else {
+            return;
+        };
+        if !fd_meta.is_dir() {
+            log::warn!(
+                "Refusing to enforce 0700 permissions on non-directory '{}'",
+                path.display()
+            );
+            return;
+        }
+        if let Err(err) = dir.set_permissions(fs::Permissions::from_mode(0o700)) {
+            log::warn!(
+                "Failed to enforce 0700 permissions on directory '{}': {}",
+                path.display(),
+                err
+            );
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+}
+
 pub(crate) fn start_aria2_daemon(
     app: &tauri::AppHandle,
     error_state: &Aria2ErrorState,
@@ -1208,7 +1257,14 @@ pub(crate) fn start_aria2_daemon(
         std::io::Error::other(err.to_string())
     })?;
     if !app_local_data_dir.exists() {
-        fs::create_dir_all(&app_local_data_dir).map_err(|err| {
+        let mut builder = fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(&app_local_data_dir).map_err(|err| {
             log::error!(
                 "Failed to create app_local_data_dir '{}': {}",
                 app_local_data_dir.display(),
@@ -1217,6 +1273,9 @@ pub(crate) fn start_aria2_daemon(
             err
         })?;
     }
+    // Keep app_local_data_dir owner-only so session.txt remains protected at runtime even if
+    // aria2c --save-session rewrites it at 0644 under the default umask (without affecting ~/Downloads).
+    ensure_dir_mode_0700(&app_local_data_dir);
 
     let session_file = app_local_data_dir.join("session.txt");
     if !session_file.exists() {
@@ -1230,7 +1289,6 @@ pub(crate) fn start_aria2_daemon(
         })?;
     } else {
         scrub_session_auth_headers(&session_file);
-        ensure_file_mode_0600(&session_file);
     }
     lifecycle.set_session_path(session_file.clone());
 
@@ -2009,6 +2067,59 @@ mod tests {
         lifecycle.shutdown_and_kill();
         let after_shutdown_mode = fs::metadata(&clean_path).unwrap().permissions().mode() & 0o777;
         assert_eq!(after_shutdown_mode, 0o600);
+
+        let _ = fs::remove_dir_all(temp_dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_ensure_dir_mode_0700_and_file_mode_0600_refuse_symlinks() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp_dir =
+            std::env::temp_dir().join(format!("pdm_test_mode_helpers_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp_dir);
+        fs::create_dir_all(&temp_dir).unwrap();
+
+        let data_dir = temp_dir.join("app-data");
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::set_permissions(&data_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        ensure_dir_mode_0700(&data_dir);
+        assert_eq!(
+            fs::metadata(&data_dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+
+        let target_dir = temp_dir.join("target-dir");
+        fs::create_dir_all(&target_dir).unwrap();
+        fs::set_permissions(&target_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        let dir_link = temp_dir.join("link-dir");
+        std::os::unix::fs::symlink(&target_dir, &dir_link).unwrap();
+        ensure_dir_mode_0700(&dir_link);
+        assert_eq!(
+            fs::metadata(&target_dir).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+
+        let regular_file = temp_dir.join("session.txt");
+        fs::write(&regular_file, b"ok\n").unwrap();
+        fs::set_permissions(&regular_file, fs::Permissions::from_mode(0o644)).unwrap();
+        ensure_file_mode_0600(&regular_file);
+        assert_eq!(
+            fs::metadata(&regular_file).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        let target_file = temp_dir.join("target.txt");
+        fs::write(&target_file, b"keep\n").unwrap();
+        fs::set_permissions(&target_file, fs::Permissions::from_mode(0o644)).unwrap();
+        let file_link = temp_dir.join("link-file");
+        std::os::unix::fs::symlink(&target_file, &file_link).unwrap();
+        ensure_file_mode_0600(&file_link);
+        assert_eq!(
+            fs::metadata(&target_file).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
 
         let _ = fs::remove_dir_all(temp_dir);
     }

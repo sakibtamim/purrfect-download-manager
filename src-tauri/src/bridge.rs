@@ -343,18 +343,41 @@ pub(crate) fn write_secure_file_0600(
 pub(crate) fn ensure_file_mode_0600(path: &std::path::Path) {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let Ok(link_meta) = fs::symlink_metadata(path) else {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mut open_opts = fs::OpenOptions::new();
+        open_opts
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        let file = match open_opts.open(path) {
+            Ok(f) => f,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
+            Err(err) if err.raw_os_error() == Some(libc::ELOOP) => {
+                log::warn!(
+                    "Refusing to enforce 0600 permissions on symlink '{}'",
+                    path.display()
+                );
+                return;
+            }
+            Err(err) => {
+                log::warn!(
+                    "Failed to open '{}' to enforce 0600 permissions: {}",
+                    path.display(),
+                    err
+                );
+                return;
+            }
+        };
+        let Ok(fd_meta) = file.metadata() else {
             return;
         };
-        if link_meta.file_type().is_symlink() || !link_meta.is_file() {
+        if !fd_meta.is_file() {
             log::warn!(
-                "Refusing to enforce 0600 permissions on non-regular file or symlink '{}'",
+                "Refusing to enforce 0600 permissions on non-regular file '{}'",
                 path.display()
             );
             return;
         }
-        if let Err(err) = fs::set_permissions(path, fs::Permissions::from_mode(0o600)) {
+        if let Err(err) = file.set_permissions(fs::Permissions::from_mode(0o600)) {
             log::warn!(
                 "Failed to enforce 0600 permissions on '{}': {}",
                 path.display(),
