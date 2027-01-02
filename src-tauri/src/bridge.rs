@@ -389,6 +389,41 @@ pub(crate) fn ensure_file_mode_0600(path: &std::path::Path) {
     let _ = path;
 }
 
+pub(crate) const LEGACY_BRIDGE_CONFIG_FILE: &str = "bridge-config.json";
+
+/// Removes the deprecated plaintext `bridge-config.json` file if it exists as a regular file.
+/// Symlinks, directories, and missing files are left untouched so the config directory stays intact.
+pub(crate) fn remove_legacy_bridge_config_in_dir(config_dir: &std::path::Path) -> bool {
+    let legacy_path = config_dir.join(LEGACY_BRIDGE_CONFIG_FILE);
+    match fs::symlink_metadata(&legacy_path) {
+        Ok(meta) if meta.file_type().is_file() => match fs::remove_file(&legacy_path) {
+            Ok(()) => {
+                log::info!(
+                    "Removed stale legacy bridge config at {}",
+                    legacy_path.display()
+                );
+                true
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+            Err(err) => {
+                log::warn!(
+                    "Failed to remove stale legacy bridge config at {}: {}",
+                    legacy_path.display(),
+                    err
+                );
+                false
+            }
+        },
+        Ok(_) | Err(_) => false,
+    }
+}
+
+pub(crate) fn remove_legacy_bridge_config(app: &tauri::AppHandle) {
+    if let Ok(config_dir) = resolve_rust_config_dir(app) {
+        let _ = remove_legacy_bridge_config_in_dir(&config_dir);
+    }
+}
+
 pub(crate) fn resolve_rust_config_dir(
     app: &tauri::AppHandle,
 ) -> Result<std::path::PathBuf, String> {
@@ -879,5 +914,66 @@ mod tests {
             item.get("riskReasons"),
             Some(&serde_json::json!(["double-extension", "executable"]))
         );
+    }
+
+    struct TestTempDir(std::path::PathBuf);
+
+    impl TestTempDir {
+        fn new(prefix: &str) -> Self {
+            let unique = format!(
+                "{}_{}_{}",
+                prefix,
+                std::process::id(),
+                generate_hex_token::<8>("test-dir").unwrap()
+            );
+            let path = std::env::temp_dir().join(unique);
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TestTempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn test_remove_legacy_bridge_config_removes_only_regular_file() {
+        let temp = TestTempDir::new("pdm_legacy_bridge_cfg");
+        let dir = &temp.0;
+        let legacy = dir.join(LEGACY_BRIDGE_CONFIG_FILE);
+        let keep_file = dir.join("nmh-config.json");
+
+        // Missing file is a no-op.
+        assert!(!remove_legacy_bridge_config_in_dir(dir));
+
+        // Regular file is removed while sibling files and directory remain intact.
+        fs::write(&legacy, br#"{"token":"stale"}"#).unwrap();
+        fs::write(&keep_file, br#"{"ok":true}"#).unwrap();
+        assert!(remove_legacy_bridge_config_in_dir(dir));
+        assert!(!legacy.exists());
+        assert!(keep_file.exists());
+        assert!(dir.is_dir());
+
+        // Directory named bridge-config.json is left untouched.
+        fs::create_dir(&legacy).unwrap();
+        assert!(!remove_legacy_bridge_config_in_dir(dir));
+        assert!(legacy.is_dir());
+        fs::remove_dir(&legacy).unwrap();
+
+        // Symlink named bridge-config.json is left untouched (and target preserved).
+        #[cfg(unix)]
+        {
+            let target = dir.join("outside-target.json");
+            fs::write(&target, br#"{"keep":true}"#).unwrap();
+            std::os::unix::fs::symlink(&target, &legacy).unwrap();
+            assert!(!remove_legacy_bridge_config_in_dir(dir));
+            assert!(fs::symlink_metadata(&legacy)
+                .unwrap()
+                .file_type()
+                .is_symlink());
+            assert!(target.exists());
+        }
     }
 }

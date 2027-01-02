@@ -125,6 +125,7 @@ pub fn run() {
                 desktop::ensure_linux_desktop_window_rules(enable_kwin_focus_rule);
             }
 
+            bridge::remove_legacy_bridge_config(app.handle());
             sidecars::prune_orphaned_cookie_files(app.handle());
             sidecars::prune_orphaned_proxy_config_files(app.handle());
 
