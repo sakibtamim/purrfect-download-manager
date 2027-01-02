@@ -1400,7 +1400,10 @@ fn test_progress_emit_throttle_caps_rate_and_flushes_transitions() {
         |l| emitted.push(l),
     );
     throttle.flush(|l| emitted.push(l));
-    assert_eq!(emitted.last().map(String::as_str), Some("PDM_PROGRESS:90|100|100|10|90%"));
+    assert_eq!(
+        emitted.last().map(String::as_str),
+        Some("PDM_PROGRESS:90|100|100|10|90%")
+    );
 
     // Final progress lines bypass throttle immediately
     throttle.handle_line(
@@ -1408,5 +1411,8 @@ fn test_progress_emit_throttle_caps_rate_and_flushes_transitions() {
         t0 + Duration::from_millis(145),
         |l| emitted.push(l),
     );
-    assert_eq!(emitted.last().map(String::as_str), Some("PDM_PROGRESS:100|100|100|10|100%"));
+    assert_eq!(
+        emitted.last().map(String::as_str),
+        Some("PDM_PROGRESS:100|100|100|10|100%")
+    );
 }

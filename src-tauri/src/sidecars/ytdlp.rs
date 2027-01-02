@@ -152,12 +152,7 @@ impl ProgressEmitThrottle {
         }
     }
 
-    pub(super) fn handle_line(
-        &mut self,
-        line: String,
-        now: Instant,
-        mut emit: impl FnMut(String),
-    ) {
+    pub(super) fn handle_line(&mut self, line: String, now: Instant, mut emit: impl FnMut(String)) {
         if is_final_progress_line(&line) || !is_throttlable_progress_line(&line) {
             if let Some(pending) = self.pending_line.take() {
                 emit(pending);

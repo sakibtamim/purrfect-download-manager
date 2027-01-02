@@ -749,9 +749,9 @@ pub fn start_background_loop(
         let mut observed_gen = state.current_wake_generation();
         let tick_interval = Duration::from_secs(TICK_INTERVAL_SECS);
         loop {
-            match state.wait_for_next_wake(&mut observed_gen, tick_interval, || {
-                lifecycle.is_shutdown()
-            }) {
+            match state
+                .wait_for_next_wake(&mut observed_gen, tick_interval, || lifecycle.is_shutdown())
+            {
                 SchedulerWakeEvent::Shutdown => return,
                 // Config updates already call apply_schedule_now(..., true) synchronously;
                 // loop immediately to park when disabled or restart the tick window when enabled.
@@ -944,9 +944,7 @@ impl BandwidthSchedulerState {
             inner.manual_override = None;
         }
         let (lock, cvar) = &*self.wake;
-        let mut wake = lock
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut wake = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         wake.enabled = enabled;
         wake.generation = wake.generation.wrapping_add(1);
         cvar.notify_all();
@@ -954,9 +952,7 @@ impl BandwidthSchedulerState {
 
     pub fn notify_shutdown(&self) {
         let (lock, cvar) = &*self.wake;
-        let mut wake = lock
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut wake = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         wake.shutdown = true;
         cvar.notify_all();
     }
@@ -971,9 +967,7 @@ impl BandwidthSchedulerState {
     fn wait_for_startup(&self, delay: Duration, is_shutdown: impl Fn() -> bool) -> bool {
         let (lock, cvar) = &*self.wake;
         let deadline = std::time::Instant::now() + delay;
-        let mut wake = lock
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut wake = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         loop {
             if wake.shutdown || is_shutdown() {
                 return false;
@@ -999,9 +993,7 @@ impl BandwidthSchedulerState {
         is_shutdown: impl Fn() -> bool,
     ) -> SchedulerWakeEvent {
         let (lock, cvar) = &*self.wake;
-        let mut wake = lock
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut wake = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut deadline: Option<std::time::Instant> = None;
         loop {
             if wake.shutdown || is_shutdown() {
@@ -1451,7 +1443,9 @@ mod tests {
         std::thread::sleep(Duration::from_millis(20));
         let shut_start = std::time::Instant::now();
         state.notify_shutdown();
-        let shut_event = shut_handle.join().expect("scheduler shutdown thread panicked");
+        let shut_event = shut_handle
+            .join()
+            .expect("scheduler shutdown thread panicked");
         assert_eq!(shut_event, SchedulerWakeEvent::Shutdown);
         assert!(shut_start.elapsed() < Duration::from_millis(500));
 
