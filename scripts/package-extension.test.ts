@@ -2,7 +2,28 @@ import { describe, it, expect, afterEach } from 'vitest';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
-import { buildTargetManifest, packageExtension } from './package-extension.js';
+import {
+  buildTargetManifest,
+  collectExtensionFiles,
+  packageExtension,
+  shouldExcludeExtensionFile,
+} from './package-extension.js';
+
+function listZipEntries(zipBuffer: Buffer): string[] {
+  const names: string[] = [];
+  let offset = 0;
+  while (offset + 30 <= zipBuffer.length) {
+    const sig = zipBuffer.readUInt32LE(offset);
+    if (sig !== 0x04034b50) break;
+    const compressedSize = zipBuffer.readUInt32LE(offset + 18);
+    const nameLen = zipBuffer.readUInt16LE(offset + 26);
+    const extraLen = zipBuffer.readUInt16LE(offset + 28);
+    const nameStart = offset + 30;
+    names.push(zipBuffer.subarray(nameStart, nameStart + nameLen).toString('utf8'));
+    offset = nameStart + nameLen + extraLen + compressedSize;
+  }
+  return names;
+}
 
 describe('packageExtension', () => {
   const tempDirs: string[] = [];
@@ -121,5 +142,55 @@ describe('packageExtension', () => {
 
     expect(fs.readFileSync(outA[0]).equals(fs.readFileSync(outB[0]))).toBe(true);
     expect(fs.readFileSync(outA[1]).equals(fs.readFileSync(outB[1]))).toBe(true);
+  });
+
+  it('excludes test, spec, __tests__, and OS junk files from collected files and built zips', () => {
+    expect(shouldExcludeExtensionFile('foo.test.ts')).toBe(true);
+    expect(shouldExcludeExtensionFile('foo.test.js')).toBe(true);
+    expect(shouldExcludeExtensionFile('foo.spec.ts')).toBe(true);
+    expect(shouldExcludeExtensionFile('foo.spec.js')).toBe(true);
+    expect(shouldExcludeExtensionFile('foo.test.mjs')).toBe(true);
+    expect(shouldExcludeExtensionFile('background.js')).toBe(false);
+    expect(shouldExcludeExtensionFile('testing-utils.js')).toBe(false);
+
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'pdm-ext-filter-'));
+    tempDirs.push(tmpRoot);
+    const extDir = path.join(tmpRoot, 'extension');
+    const distDir = path.join(tmpRoot, 'dist');
+    fs.mkdirSync(path.join(extDir, '__tests__'), { recursive: true });
+    fs.mkdirSync(path.join(extDir, 'sub'), { recursive: true });
+    fs.writeFileSync(path.join(extDir, 'manifest.json'), JSON.stringify(sampleManifest, null, 2));
+    fs.writeFileSync(path.join(extDir, 'background.js'), 'console.log("ok");\n');
+    fs.writeFileSync(path.join(extDir, 'extension-safety.test.ts'), 'test\n');
+    fs.writeFileSync(path.join(extDir, 'helper.test.js'), 'test\n');
+    fs.writeFileSync(path.join(extDir, 'helper.spec.ts'), 'spec\n');
+    fs.writeFileSync(path.join(extDir, 'sub/nested.spec.js'), 'spec\n');
+    fs.writeFileSync(path.join(extDir, '__tests__/only.js'), 'test\n');
+    fs.writeFileSync(path.join(extDir, 'Thumbs.db'), 'junk');
+
+    const collected = collectExtensionFiles(extDir).map((entry: { name: string }) => entry.name);
+    expect(collected).toEqual(['background.js']);
+
+    const outputs = packageExtension(extDir, distDir);
+    for (const file of outputs) {
+      const entries = listZipEntries(fs.readFileSync(file));
+      expect(entries).toEqual(['manifest.json', 'background.js']);
+    }
+  });
+
+  it('produces zero test or spec entries when packaging the repository extension directory', () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'pdm-ext-real-'));
+    tempDirs.push(tmpRoot);
+    const repoExtDir = path.resolve(__dirname, '../extension');
+    const outputs = packageExtension(repoExtDir, tmpRoot);
+    expect(outputs).toHaveLength(2);
+
+    for (const file of outputs) {
+      const entries = listZipEntries(fs.readFileSync(file));
+      expect(entries).toContain('manifest.json');
+      expect(entries).toContain('background.js');
+      const leaked = entries.filter((name) => /\.(?:test|spec)\.[cm]?[jt]sx?$/i.test(name) || name.includes('__tests__/'));
+      expect(leaked).toEqual([]);
+    }
   });
 });
