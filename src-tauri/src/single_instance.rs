@@ -743,7 +743,9 @@ fn verify_peer_uid(_stream: &std::os::unix::net::UnixStream) -> bool {
 }
 
 #[cfg(unix)]
-const MAX_IPC_WORKERS: usize = 4;
+const MAX_IPC_WORKERS: usize = 1;
+#[cfg(unix)]
+const IPC_QUEUE_CAPACITY: usize = 16;
 #[cfg(unix)]
 const IPC_IO_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
 #[cfg(unix)]
@@ -869,7 +871,7 @@ pub(crate) fn spawn_single_instance_ipc_server<F>(
     F: Fn(SingleInstanceIpcMessage) + Send + Sync + 'static,
 {
     let (job_tx, job_rx) =
-        std::sync::mpsc::sync_channel::<std::os::unix::net::UnixStream>(MAX_IPC_WORKERS * 4);
+        std::sync::mpsc::sync_channel::<std::os::unix::net::UnixStream>(IPC_QUEUE_CAPACITY);
     let shared_rx = std::sync::Arc::new(std::sync::Mutex::new(job_rx));
     let on_message = std::sync::Arc::new(on_message);
     let limiter = std::sync::Arc::new(std::sync::Mutex::new(TokenBucketLimiter::new(
