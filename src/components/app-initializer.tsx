@@ -400,7 +400,6 @@ export function AppInitializer() {
   const lastTaskbarRef = useRef<TaskbarProgressState | null>(null);
   const lastTrayTooltipRef = useRef<string | null>(null);
   const lastTrayBusyRef = useRef<boolean | null>(null);
-  const lastFreeMemoryInTrayRef = useRef<boolean | null>(null);
   const [pendingUntrustedGrab, setPendingUntrustedGrab] = useState<{
     payload: Record<string, unknown>;
     targetUrl: string;
@@ -414,23 +413,12 @@ export function AppInitializer() {
   const globalSpeed = useAppStore((state) => state.globalSpeed);
   const speedUnit = useAppStore((state) => state.speedUnit);
   const showTaskbarProgress = useAppStore((state) => state.showTaskbarProgress);
-  const freeMemoryInTray = useAppStore((state) => state.freeMemoryInTray);
   const pendingMuxes = useAppStore((state) => state.pendingMuxes);
   const pendingPostQueueAction = useAppStore((state) => state.pendingPostQueueAction);
   const postQueueAction = useAppStore((state) => state.postQueueAction);
   const stagedDownload = useAppStore((state) => state.stagedDownload);
   const stagedBatch = useAppStore((state) => state.stagedBatch);
   const stagedPlaylist = useAppStore((state) => state.stagedPlaylist);
-
-  useEffect(() => {
-    if (!isTauri()) {
-      return;
-    }
-    if (lastFreeMemoryInTrayRef.current !== freeMemoryInTray) {
-      lastFreeMemoryInTrayRef.current = freeMemoryInTray;
-      invoke("set_free_memory_in_tray", { enabled: freeMemoryInTray }).catch(console.warn);
-    }
-  }, [freeMemoryInTray]);
 
   useEffect(() => {
     if (!isTauri()) {

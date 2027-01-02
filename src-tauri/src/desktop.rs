@@ -376,11 +376,9 @@ pub(crate) fn handle_single_instance_command(app: &tauri::AppHandle, cmd: Single
         }
         SingleInstanceCommand::New => {
             let mut should_emit = true;
-            let main_missing = app.get_webview_window("main").is_none();
             if let Some(state) = app.try_state::<StartupActionState>() {
                 if let Ok(mut guard) = state.inner.lock() {
-                    if main_missing || !guard.frontend_ready {
-                        guard.frontend_ready = false;
+                    if !guard.frontend_ready {
                         guard.pending = Some(SingleInstanceCommand::New);
                         should_emit = false;
                     }
@@ -403,18 +401,12 @@ pub(crate) fn handle_single_instance_command(app: &tauri::AppHandle, cmd: Single
 
 #[cfg(unix)]
 fn emit_or_queue_extension_event(app: &tauri::AppHandle, event: &str, payload: serde_json::Value) {
-    let main_missing = app.get_webview_window("main").is_none();
     if let Some(state) = app.try_state::<std::sync::Arc<PendingExtensionEventsState>>() {
-        if main_missing {
-            state.mark_not_ready();
-        }
         if !state.enqueue_if_not_ready(event, payload.clone()) {
-            if main_missing {
-                let app_clone = app.clone();
-                let _ = app.run_on_main_thread(move || {
-                    show_or_activate_main_window(&app_clone);
-                });
-            }
+            let app_clone = app.clone();
+            let _ = app.run_on_main_thread(move || {
+                show_or_activate_main_window(&app_clone);
+            });
             return;
         }
     }
@@ -563,7 +555,7 @@ pub async fn execute_post_queue_action(
     action: PostQueueAction,
 ) -> Result<(), String> {
     if action == PostQueueAction::Quit {
-        app.exit(0);
+        request_app_exit(&app);
         return Ok(());
     }
 
@@ -1062,23 +1054,45 @@ pub(crate) fn setup_tray(app: &mut tauri::App) -> tauri::Result<tauri::tray::Tra
                 "quit" => request_app_exit(app),
                 "show" => show_or_activate_main_window(app),
                 "new-download" => {
-                    if app.get_webview_window("main").is_none() {
-                        if let Some(state) = app.try_state::<StartupActionState>() {
-                            if let Ok(mut guard) = state.inner.lock() {
-                                guard.frontend_ready = false;
+                    let mut should_emit = true;
+                    if let Some(state) = app.try_state::<StartupActionState>() {
+                        if let Ok(mut guard) = state.inner.lock() {
+                            if !guard.frontend_ready {
                                 guard.pending = Some(SingleInstanceCommand::New);
+                                should_emit = false;
                             }
                         }
-                    } else {
+                    }
+                    if should_emit {
                         let _ = app.emit("tray-new-download", ());
                     }
                     show_or_activate_main_window(app);
                 }
                 "pause-all" => {
-                    let _ = app.emit("tray-pause-all", ());
+                    if app.get_webview_window("main").is_none() {
+                        if let Some(cfg) = app.try_state::<crate::aria2::Aria2Config>() {
+                            crate::aria2::send_global_control_rpc(
+                                cfg.port,
+                                cfg.secret.clone(),
+                                "aria2.pauseAll",
+                            );
+                        }
+                    } else {
+                        let _ = app.emit("tray-pause-all", ());
+                    }
                 }
                 "resume-all" => {
-                    let _ = app.emit("tray-resume-all", ());
+                    if app.get_webview_window("main").is_none() {
+                        if let Some(cfg) = app.try_state::<crate::aria2::Aria2Config>() {
+                            crate::aria2::send_global_control_rpc(
+                                cfg.port,
+                                cfg.secret.clone(),
+                                "aria2.unpauseAll",
+                            );
+                        }
+                    } else {
+                        let _ = app.emit("tray-resume-all", ());
+                    }
                 }
                 "open-downloads" => open_downloads_folder(app),
                 "start-on-boot" => {

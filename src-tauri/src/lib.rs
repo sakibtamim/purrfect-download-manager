@@ -134,6 +134,12 @@ pub fn run() {
                             startup_state.mark_not_ready();
                         }
                         tray_lifecycle_for_events.mark_unloading_for_tray();
+                        if let Some(ww) = app.get_webview_window("main") {
+                            let wv: &tauri::Webview = ww.as_ref();
+                            if let Err(err) = wv.close() {
+                                log::warn!("Failed to close main webview on tray unload: {}", err);
+                            }
+                        }
                     } else {
                         if let Err(err) = window.hide() {
                             log::warn!("Failed to hide window on close: {}", err);

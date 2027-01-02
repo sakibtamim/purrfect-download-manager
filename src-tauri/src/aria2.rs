@@ -833,7 +833,7 @@ fn sanitize_headers_on_cross_origin_redirect(
     out
 }
 
-fn shared_aria2_rpc_client() -> Result<tauri_plugin_http::reqwest::Client, String> {
+pub(crate) fn shared_aria2_rpc_client() -> Result<tauri_plugin_http::reqwest::Client, String> {
     static CLIENT: std::sync::OnceLock<tauri_plugin_http::reqwest::Client> =
         std::sync::OnceLock::new();
     if let Some(client) = CLIENT.get() {
@@ -846,6 +846,33 @@ fn shared_aria2_rpc_client() -> Result<tauri_plugin_http::reqwest::Client, Strin
         .map_err(|e| format!("Failed to build local aria2 RPC client: {}", e))?;
     let _ = CLIENT.set(client.clone());
     Ok(client)
+}
+
+pub(crate) fn send_global_control_rpc(port: u16, secret: String, method: &'static str) {
+    tauri::async_runtime::spawn(async move {
+        let Ok(client) = shared_aria2_rpc_client() else {
+            return;
+        };
+        let url = format!("http://127.0.0.1:{}/jsonrpc", port);
+        let body = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": "pdm-tray",
+            "method": method,
+            "params": [format!("token:{}", secret)]
+        });
+        if let Err(err) = client
+            .post(url)
+            .header(
+                tauri_plugin_http::reqwest::header::CONTENT_TYPE,
+                "application/json",
+            )
+            .body(body.to_string())
+            .send()
+            .await
+        {
+            log::warn!("Tray aria2 RPC {} failed: {}", method, err);
+        }
+    });
 }
 
 fn shared_direct_redirect_client() -> Result<tauri_plugin_http::reqwest::Client, String> {

@@ -198,6 +198,7 @@ export const createSettingsSlice: StateCreator<DownloadState, [], [], SettingsSl
       if (shouldSyncAutostart) {
         import('@tauri-apps/api/core').then(({ invoke }) => {
           invoke('sync_tray_autostart', { enabled: autoStartEnabled }).catch(console.warn);
+          invoke('set_free_memory_in_tray', { enabled: freeMemoryInTray }).catch(console.warn);
           invoke('update_bandwidth_schedule', { config: bandwidthSchedule }).catch(console.warn);
           invoke<ProxyConfigStatus>('get_proxy_config_status')
             .then((status) => {
