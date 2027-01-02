@@ -6,7 +6,7 @@
   <meta name="color-scheme" content="dark light">
   <script>try{const t=localStorage.getItem("pdm-site-theme");if(t==="light"||t==="dark"){document.documentElement.dataset.theme=t;document.querySelector('meta[name="color-scheme"]').content=t;}}catch{}</script>
   <title>Roadmap — Purrfect Download Manager (PDM)</title>
-  <meta name="description" content="Strategic milestones for Purrfect Download Manager from core sidecar architecture through Native Messaging, bandwidth scheduling, BitTorrent, and multi-device sync.">
+  <meta name="description" content="Strategic milestones for Purrfect Download Manager from core sidecar architecture through queue recovery, bandwidth scheduling, S1-S4 security hardening, and multi-device sync.">
   <link rel="icon" type="image/png" sizes="32x32" href="../assets/brand/favicon-32.png">
   <link rel="apple-touch-icon" sizes="128x128" href="../assets/brand/apple-touch-icon.png">
   <link rel="stylesheet" href="../assets/styles.css">
@@ -67,7 +67,7 @@
       <div class="container page-hero-inner">
         <span class="eyebrow"><span class="dot" aria-hidden="true"></span> Delivery Horizons</span>
         <h1 class="page-title">Where PDM has shipped &mdash; and where it&rsquo;s heading.</h1>
-        <p class="lead">Mirrored from <code>ROADMAP.md</code> and recent integration milestones on <code>develop</code>, from core sidecar foundations through scheduling, BitTorrent, and remote mesh control.</p>
+        <p class="lead">Mirrored from <code>ROADMAP.md</code> and recent integration milestones on <code>develop</code>, from core sidecar foundations through scheduling, security hardening, and remote mesh control.</p>
       </div>
     </section>
 
@@ -112,17 +112,36 @@
         <article class="milestone-card reveal">
           <div class="milestone-meta">
             <span class="milestone-index">MILESTONE 3</span>
-            <span class="badge badge--warn">Planned</span>
-            <span class="mockup-caption">Medium resolution</span>
+            <span class="badge badge--ok">Completed</span>
           </div>
           <div class="milestone-body">
-            <h2>Bandwidth Scheduling, Proxy Pools &amp; BitTorrent Expansion</h2>
-            <p>Enterprise-grade network controls, protocol expansions, and granular queue scheduling boundaries.</p>
+            <h2>Queue Recovery, Media Engine v2, Scheduler &amp; Proxy Routing</h2>
+            <p>Delivered across 32 atomic, reviewed commits with zero new dependencies across Phases 3A&ndash;3D.</p>
             <ul class="card-list">
-              <li><strong>Granular Bandwidth Scheduler:</strong> Time-of-day throttle rules (peak vs. off-peak) and priority queues with dynamic connection allocation.</li>
-              <li><strong>Proxy Pools &amp; Dynamic Routing:</strong> SOCKS5 / HTTP(S) configuration, per-domain routing, automatic failover, and keychain credentials.</li>
-              <li><strong>BitTorrent Protocol Expansion:</strong> Torrent &amp; magnet link ingestion via <code>aria2</code>, sequential piece previewing, seed ratios, peer blocklists, and tracker dashboard.</li>
-              <li><strong>Batch Metadata Extraction:</strong> Multi-URL clipboard parser with filetype categorization and granular <code>yt-dlp</code> codec/subtitle selector modal.</li>
+              <li><strong>Queue &amp; Recovery (3A):</strong> Refresh Download Address, per-download speed limits &amp; priority reordering, multi-URL paste with hardened <code>.txt</code>/<code>.json</code> import/export, and post-queue actions (notify, quit, sleep, shutdown).</li>
+              <li><strong>Media Engine v2 (3B):</strong> Native HLS/DASH handling with stall watchdog, manual-over-auto subtitles &amp; metadata embedding, and opt-in playlist/channel queue picker.</li>
+              <li><strong>Scheduler &amp; Proxy Core (3C):</strong> Local wall-clock time-of-day bandwidth scheduler, HTTP/HTTPS proxy routing with domain rules, and <code>0600</code> credential storage.</li>
+              <li><strong>Automation &amp; Diagnostics (3D):</strong> Per-category auto-routing, filename templates, duplicate warnings, Diagnostics &amp; SHA-256 managed <code>yt-dlp</code> updater, and customizable Command Palette shortcuts.</li>
+              <li><strong>Deferred / Gated Scope:</strong> BitTorrent &amp; magnet link ingestion remain disabled for safety and deferred to a future milestone; clipboard monitor (<code>G1</code>), OS keychain (<code>G2</code>), SOCKS5 failover (<code>G3</code>), and binary self-updater (<code>G5</code>) remain dependency-gated.</li>
+            </ul>
+          </div>
+        </article>
+
+        <article class="milestone-card reveal">
+          <div class="milestone-meta">
+            <span class="milestone-index">MILESTONE 3.5 &amp; S1&ndash;S4</span>
+            <span class="badge badge--ok">Completed</span>
+          </div>
+          <div class="milestone-body">
+            <h2>Stabilization &amp; Security Hardening (S1&ndash;S4, PR #44)</h2>
+            <p>Runtime stabilization, modularization, UX polish, and zero-new-dependency hardening across the extension, sidecars, desktop bridge, and egress proxy.</p>
+            <ul class="card-list">
+              <li><strong>Stabilization &amp; Modularization (3.5):</strong> Sidecar watchdog/shutdown fixes, dead-code removal, UX/copy polish, modularized Rust/TypeScript helpers, and PR #38/#39 runtime hardening.</li>
+              <li><strong>Extension &amp; Sidecar Safety (S1&ndash;S2):</strong> Safe Browsing <code>danger</code> refusal, strict cookie/incognito scoping, MV3 CSP, <code>--follow-torrent=false</code> / <code>--follow-metalink=false</code> / <code>--ignore-config</code> / <code>--no-exec</code>, and OS Mark-of-the-Web / Quarantine tagging.</li>
+              <li><strong>Gateway &amp; Egress Hardening (S3&ndash;S4):</strong> Guarded <code>aria2.addUri</code> gateway, canonical BiDi/Windows-name filename sanitizer, risky/double-extension/punycode warnings, <code>open_file</code> magic-byte sniffing, IPC rate limiting, and authenticated DNS-pinned loopback egress proxy (direct &amp; <code>http://</code> paths; <code>yt-dlp</code> uses a <code>0600</code> config directly for <code>https://</code> upstreams).</li>
+              <li><strong>PR #44 Polish &amp; Session Perms:</strong> Auto-raise &amp; notify on <code>stageBatch</code>, improved <code>BatchDownloadModal</code> layout/focus, and owner-only <code>0700</code> app data dir / fd-based <code>0600</code> <code>session.txt</code> enforcement.</li>
+              <li><strong>Deferred Phase S5:</strong> Cloud Safe Browsing and VirusTotal URL/hash reputation APIs are explicitly deferred to keep PDM local-first and offline-friendly.</li>
+              <li><strong>Verified Baseline:</strong> 557 Vitest unit tests (59 files), 193 Rust backend tests, and 100/100 architectural fitness.</li>
             </ul>
           </div>
         </article>
