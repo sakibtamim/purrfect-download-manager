@@ -506,6 +506,60 @@ pub(crate) const YTDLP_MANAGED_BIN_NAME: &str = "yt-dlp.exe";
 #[cfg(not(windows))]
 pub(crate) const YTDLP_MANAGED_BIN_NAME: &str = "yt-dlp";
 
+#[cfg(unix)]
+const TRUSTED_SYSTEM_YTDLP_PATHS: &[&str] = &["/usr/bin/yt-dlp", "/usr/local/bin/yt-dlp"];
+const YTDLP_VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+
+#[cfg(unix)]
+pub(crate) fn resolve_trusted_system_ytdlp_path() -> Option<PathBuf> {
+    TRUSTED_SYSTEM_YTDLP_PATHS
+        .iter()
+        .find_map(|candidate| crate::aria2::validate_trusted_system_binary(Path::new(candidate)))
+}
+
+#[cfg(not(unix))]
+pub(crate) fn resolve_trusted_system_ytdlp_path() -> Option<PathBuf> {
+    None
+}
+
+/// Parses a strictly numeric dot-separated `yt-dlp --version` string (e.g. `2025.01.26`
+/// or `2025.01.26.232954`). Returns `None` on malformed or suffixed pre-release tokens so
+/// version comparisons fail closed.
+pub(crate) fn parse_ytdlp_version(stdout: &str) -> Option<Vec<u32>> {
+    let line = stdout.lines().map(str::trim).find(|l| !l.is_empty())?;
+    let token = line.split_whitespace().next()?;
+    let mut parts = Vec::new();
+    for seg in token.split('.') {
+        if seg.is_empty() || !seg.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        parts.push(seg.parse::<u32>().ok()?);
+    }
+    if parts.len() >= 3 {
+        Some(parts)
+    } else {
+        None
+    }
+}
+
+/// Returns `true` when both versions parse cleanly and `system_version >= managed_version`.
+/// Fails closed to `false` (keep managed copy) when either version is unknown.
+pub(crate) fn should_prefer_system_ytdlp(
+    managed_version: Option<&[u32]>,
+    system_version: Option<&[u32]>,
+) -> bool {
+    matches!((managed_version, system_version), (Some(managed), Some(sys)) if sys >= managed)
+}
+
+fn probe_ytdlp_version_segments(program: &Path) -> Option<Vec<u32>> {
+    let out = crate::diagnostics::run_probe_with_timeout(
+        program,
+        &["--version"],
+        YTDLP_VERSION_PROBE_TIMEOUT,
+    )?;
+    parse_ytdlp_version(&out)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum YtdlpBinarySource {
     Managed(PathBuf),
@@ -597,22 +651,42 @@ pub(crate) fn managed_ytdlp_path(app: &tauri::AppHandle) -> Option<PathBuf> {
         .map(|d| d.join("bin").join(YTDLP_MANAGED_BIN_NAME))
 }
 
+/// Resolution order for `yt-dlp`:
+/// (1) trusted system `yt-dlp` when its version is `>=` the managed copy (no stale shadowing),
+/// (2) managed override, (3) bundled `pdm-yt-dlp`, (4) system `yt-dlp`.
+pub(crate) fn resolve_ytdlp_binary_order_with_versions(
+    managed: Option<&Path>,
+    bundled: Option<&Path>,
+    system: Option<&Path>,
+    managed_version: Option<&[u32]>,
+    system_version: Option<&[u32]>,
+) -> YtdlpBinarySource {
+    let valid_managed = managed.filter(|p| is_valid_managed_binary(p));
+    let valid_system = system.filter(|p| is_usable_sidecar_binary(p));
+    if let Some(m) = valid_managed {
+        if let Some(s) = valid_system {
+            if should_prefer_system_ytdlp(managed_version, system_version) {
+                return YtdlpBinarySource::System(s.to_path_buf());
+            }
+        }
+        return YtdlpBinarySource::Managed(m.to_path_buf());
+    }
+    if let Some(b) = bundled.filter(|p| is_usable_sidecar_binary(p)) {
+        return YtdlpBinarySource::Bundled(b.to_path_buf());
+    }
+    if let Some(s) = valid_system {
+        return YtdlpBinarySource::System(s.to_path_buf());
+    }
+    YtdlpBinarySource::Missing
+}
+
 /// Resolution order for `yt-dlp`: (1) managed override -> (2) bundled `pdm-yt-dlp` -> (3) system `yt-dlp`.
 pub(crate) fn resolve_ytdlp_binary_order(
     managed: Option<&Path>,
     bundled: Option<&Path>,
     system: Option<&Path>,
 ) -> YtdlpBinarySource {
-    if let Some(m) = managed.filter(|p| is_valid_managed_binary(p)) {
-        return YtdlpBinarySource::Managed(m.to_path_buf());
-    }
-    if let Some(b) = bundled.filter(|p| is_usable_sidecar_binary(p)) {
-        return YtdlpBinarySource::Bundled(b.to_path_buf());
-    }
-    if let Some(s) = system.filter(|p| is_usable_sidecar_binary(p)) {
-        return YtdlpBinarySource::System(s.to_path_buf());
-    }
-    YtdlpBinarySource::Missing
+    resolve_ytdlp_binary_order_with_versions(managed, bundled, system, None, None)
 }
 
 pub(crate) fn has_usable_sidecar(sidecar_name: &str) -> bool {
@@ -1196,8 +1270,59 @@ pub(super) async fn run_ytdlp_with_fallback(
     proxy_env: &[(String, String)],
     streaming_progress: Option<(&str, &str, Option<&SidecarProcessRegistry>)>,
 ) -> Result<SidecarExecOutput, String> {
-    // 1. User-managed yt-dlp override (never mutates system binaries)
-    if let Some(managed_path) = managed_ytdlp_path(app).filter(|p| is_valid_managed_binary(p)) {
+    let managed_opt = managed_ytdlp_path(app).filter(|p| is_valid_managed_binary(p));
+    let trusted_system_opt = resolve_trusted_system_ytdlp_path();
+
+    // 1. User-managed yt-dlp override unless trusted system yt-dlp is >= managed version
+    if let Some(managed_path) = managed_opt {
+        let (prefer_system, managed_ver, system_ver) =
+            if let Some(ref sys_path) = trusted_system_opt {
+                let m_path = managed_path.clone();
+                let s_path = sys_path.clone();
+                tauri::async_runtime::spawn_blocking(move || {
+                    let m_ver = probe_ytdlp_version_segments(&m_path);
+                    let s_ver = probe_ytdlp_version_segments(&s_path);
+                    let prefer = should_prefer_system_ytdlp(m_ver.as_deref(), s_ver.as_deref());
+                    (prefer, m_ver, s_ver)
+                })
+                .await
+                .unwrap_or((false, None, None))
+            } else {
+                (false, None, None)
+            };
+
+        if prefer_system {
+            if let Some(ref sys_path) = trusted_system_opt {
+                log::info!(
+                    "Using trusted system yt-dlp ({:?}) at '{}' over managed copy ({:?})",
+                    system_ver,
+                    sys_path.display(),
+                    managed_ver
+                );
+                let sys_cmd = Ok(app
+                    .shell()
+                    .command(sys_path.as_os_str())
+                    .args(args)
+                    .envs(proxy_env.iter().map(|(k, v)| (k.as_str(), v.as_str()))));
+                let sys_res = match streaming_progress {
+                    Some((task_id, progress_event, registry)) => {
+                        run_command_streaming_once(
+                            app,
+                            sys_cmd,
+                            "yt-dlp",
+                            task_id,
+                            progress_event,
+                            registry,
+                            SIDECAR_IDLE_STALL_TIMEOUT,
+                        )
+                        .await
+                    }
+                    None => run_command_buffered_once(sys_cmd, "yt-dlp").await,
+                };
+                return select_ytdlp_outcome(None, Some(sys_res));
+            }
+        }
+
         let managed_cmd = Ok(app
             .shell()
             .command(managed_path.as_os_str())
@@ -1267,13 +1392,17 @@ pub(super) async fn run_ytdlp_with_fallback(
         }
         Some(res)
     } else {
-        log::info!("Bundled sidecar is empty/missing; using system yt-dlp");
+        log::info!("Bundled pdm-yt-dlp sidecar is absent; using system yt-dlp");
         None
     };
 
+    let system_program = trusted_system_opt
+        .as_deref()
+        .map(|p| p.as_os_str())
+        .unwrap_or_else(|| std::ffi::OsStr::new("yt-dlp"));
     let system_cmd = Ok(app
         .shell()
-        .command("yt-dlp")
+        .command(system_program)
         .args(args)
         .envs(proxy_env.iter().map(|(k, v)| (k.as_str(), v.as_str()))));
     let system_res = match streaming_progress {

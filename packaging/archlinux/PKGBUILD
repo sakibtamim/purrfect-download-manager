@@ -39,7 +39,7 @@ source=(
 # Tarball sha256sum remains 'SKIP' until tag v0.1.2 is cut; run 'updpkgsums' after tagging.
 sha256sums=(
   'SKIP'
-  '976896761b07c5f336a4a2af929f4766533bf572b4022378a3491b6885df0250'
+  '99b3e737432e620c3e946bead75df1489b3545ea7b9e75f1f167769eb3429d8a'
 )
 
 prepare() {

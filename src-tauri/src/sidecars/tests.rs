@@ -1158,6 +1158,142 @@ fn test_resolve_ytdlp_binary_order_managed_bundled_system() {
 }
 
 #[test]
+fn test_parse_ytdlp_version_and_prefer_system_when_gte_managed() {
+    assert_eq!(parse_ytdlp_version("2025.01.26\n"), Some(vec![2025, 1, 26]));
+    assert_eq!(
+        parse_ytdlp_version("2025.01.26.232954"),
+        Some(vec![2025, 1, 26, 232954])
+    );
+    // Reject incomplete or non-numeric suffixed tokens (fail closed)
+    assert_eq!(parse_ytdlp_version("2025.01"), None);
+    assert_eq!(parse_ytdlp_version("2025.01.26.dev0"), None);
+    assert_eq!(parse_ytdlp_version("2025.01.26rc1"), None);
+    assert_eq!(parse_ytdlp_version(""), None);
+
+    // System >= managed -> prefer system
+    assert!(should_prefer_system_ytdlp(
+        Some(&[2025, 1, 26]),
+        Some(&[2025, 2, 1])
+    ));
+    assert!(should_prefer_system_ytdlp(
+        Some(&[2025, 1, 26]),
+        Some(&[2025, 1, 26])
+    ));
+    assert!(should_prefer_system_ytdlp(
+        Some(&[2025, 1, 26]),
+        Some(&[2025, 1, 26, 232954])
+    ));
+    // Older system -> keep managed
+    assert!(!should_prefer_system_ytdlp(
+        Some(&[2025, 2, 1]),
+        Some(&[2025, 1, 26])
+    ));
+    assert!(!should_prefer_system_ytdlp(
+        Some(&[2025, 1, 26, 232954]),
+        Some(&[2025, 1, 26])
+    ));
+    // Unparsed version on either side -> fail closed to managed
+    assert!(!should_prefer_system_ytdlp(Some(&[2025, 1, 26]), None));
+    assert!(!should_prefer_system_ytdlp(None, Some(&[2025, 2, 1])));
+    assert!(!should_prefer_system_ytdlp(None, None));
+}
+
+#[test]
+fn test_resolve_ytdlp_binary_order_with_versions_and_absent_bundled() {
+    let unique = format!(
+        "pdm-ytdlp-ver-order-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let dir = std::env::temp_dir().join(unique);
+    fs::create_dir_all(&dir).unwrap();
+
+    let make_exec = |name: &str| {
+        let p = dir.join(name);
+        fs::write(&p, b"#!/bin/sh\necho 2025.01.01\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        p
+    };
+
+    let managed = make_exec("managed-yt-dlp");
+    let system = make_exec("system-yt-dlp");
+    let absent_bundled = dir.join("missing-pdm-yt-dlp");
+
+    // System newer than managed with absent bundled -> System
+    assert_eq!(
+        resolve_ytdlp_binary_order_with_versions(
+            Some(&managed),
+            Some(&absent_bundled),
+            Some(&system),
+            Some(&[2025, 1, 26]),
+            Some(&[2025, 2, 1]),
+        ),
+        YtdlpBinarySource::System(system.clone())
+    );
+
+    // System equal to managed with absent bundled -> System (no stale shadowing)
+    assert_eq!(
+        resolve_ytdlp_binary_order_with_versions(
+            Some(&managed),
+            Some(&absent_bundled),
+            Some(&system),
+            Some(&[2025, 1, 26]),
+            Some(&[2025, 1, 26]),
+        ),
+        YtdlpBinarySource::System(system.clone())
+    );
+
+    // Managed newer than system -> Managed
+    assert_eq!(
+        resolve_ytdlp_binary_order_with_versions(
+            Some(&managed),
+            Some(&absent_bundled),
+            Some(&system),
+            Some(&[2025, 2, 1]),
+            Some(&[2025, 1, 26]),
+        ),
+        YtdlpBinarySource::Managed(managed.clone())
+    );
+
+    // Absent bundled + absent managed + present system -> System
+    assert_eq!(
+        resolve_ytdlp_binary_order_with_versions(
+            None,
+            Some(&absent_bundled),
+            Some(&system),
+            None,
+            None,
+        ),
+        YtdlpBinarySource::System(system.clone())
+    );
+
+    // Absent bundled + absent managed + absent system -> Missing
+    assert_eq!(
+        resolve_ytdlp_binary_order_with_versions(None, Some(&absent_bundled), None, None, None),
+        YtdlpBinarySource::Missing
+    );
+
+    // Absent bundled ffmpeg never forces --ffmpeg-location
+    assert!(!should_use_bundled_ffmpeg_location(
+        &dir.join("missing-pdm-ffmpeg"),
+        true
+    ));
+    assert!(!should_use_bundled_ffmpeg_location(
+        &dir.join("missing-pdm-ffmpeg"),
+        false
+    ));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn test_wait_for_signal_or_deadline() {
     use std::sync::{Condvar, Mutex};
 

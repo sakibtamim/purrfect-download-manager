@@ -1,0 +1,14 @@
+{
+  "bundle": {
+    "externalBin": [],
+    "linux": {
+      "deb": {
+        "recommends": [
+          "aria2",
+          "yt-dlp",
+          "ffmpeg"
+        ]
+      }
+    }
+  }
+}

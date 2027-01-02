@@ -102,7 +102,7 @@ Purrfect Download Manager is a cross-platform desktop application designed for h
    ```bash
    pnpm run setup
    ```
-   *Note: PDM prefers bundled sidecars from `pnpm run setup`, and on Linux (e.g., Arch/EndeavourOS) automatically falls back to system `aria2c`, `yt-dlp`, and `ffmpeg` packages if bundled sidecars are absent.*
+   *Note: Official Linux release packages (`.AppImage`, `.deb`, `.pkg.tar.zst`) are built slim via `src-tauri/tauri.slim.conf.json` and default to system `aria2`, `yt-dlp`, and `ffmpeg` packages for smaller downloads and timely security patches (with `yt-dlp` preferring a trusted system copy when its version is `>=` any user-local managed copy). Run `pnpm run setup` only if you want opt-in bundled sidecars via `scripts/setup-sidecars.js`. On Linux, WebKitGTK stores cache files under `~/.local/share/com.purrfectsoftwareltd.pdm/WebKitCache` (safe to clear while PDM is closed to reclaim disk space).*
 
 3. **Start the development application**:
    ```bash

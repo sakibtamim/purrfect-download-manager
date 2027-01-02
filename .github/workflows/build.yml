@@ -129,22 +129,19 @@ jobs:
       - name: install app dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: setup sidecars
-        # Fails closed unless verified SHA-256 digests are configured in scripts/setup-sidecars.js
-        # or supplied via PDM_SHA256_* env vars.
-        run: pnpm run setup
-
+      # Linux release packages are built slim (no EOL bundled static sidecars) and rely on
+      # system aria2, yt-dlp, and ffmpeg. For opt-in bundled builds, run scripts/setup-sidecars.js
+      # with verified SHA-256 digests configured or supplied via PDM_SHA256_* env vars.
       - name: build tauri app
         uses: tauri-apps/tauri-action@84b9d35b5fc46c1e45415bdb6144030364f7ebc5 # action-v0.6.2
         with:
-          args: "--bundles appimage,deb"
+          args: "--bundles appimage,deb --config src-tauri/tauri.slim.conf.json"
 
       - name: build arch package (pacman)
         run: |
           set -euo pipefail
           sudo apt-get install -y ruby ruby-dev rubygems build-essential libarchive-tools
-          # TODO(pin-version): verify and pin fpm gem version (e.g. -v <version>)
-          sudo gem install --no-document fpm
+          sudo gem install --no-document fpm -v 1.18.0
           APP_VERSION=$(node -p "require('./package.json').version")
           WORK_DIR=$(mktemp -d)
           trap 'rm -rf "${WORK_DIR}"' EXIT
@@ -157,11 +154,18 @@ jobs:
           cp "${DEB_FILES[0]}" "${WORK_DIR}/app.deb"
           dpkg-deb -R "${WORK_DIR}/app.deb" "${WORK_DIR}/extracted"
           rm -rf "${WORK_DIR}/extracted/DEBIAN" "${WORK_DIR}/app.deb"
+          if [ -f "LICENSE" ]; then
+            install -Dm644 LICENSE "${WORK_DIR}/extracted/usr/share/licenses/purrfect-download-manager/LICENSE"
+          fi
           mkdir -p src-tauri/target/release/bundle/pacman
           (
             cd src-tauri/target/release/bundle/pacman
             fpm -s dir -t pacman -n purrfect-download-manager -v "${APP_VERSION}" -a x86_64 \
               -d "webkit2gtk-4.1" -d "gtk3" -d "libayatana-appindicator" \
+              -d "aria2" -d "yt-dlp" -d "ffmpeg" \
+              --url "https://github.com/sakibtamim/purrfect-download-manager" \
+              --license "Apache-2.0" \
+              --category "Network;FileTransfer" \
               --description "Purrfect Download Manager" \
               -m "Purrfect Software Limited" \
               -C "${WORK_DIR}/extracted" .
