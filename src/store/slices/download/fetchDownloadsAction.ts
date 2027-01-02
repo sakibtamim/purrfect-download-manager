@@ -103,7 +103,6 @@ export function reconcileDownloadItem(
     prev.downloadSpeed === next.downloadSpeed &&
     prev.dir === next.dir &&
     prev.errorMessage === next.errorMessage &&
-    prev.errorCode === next.errorCode &&
     prev.bitfield === next.bitfield &&
     prev.numPieces === next.numPieces &&
     prev.connections === next.connections &&
