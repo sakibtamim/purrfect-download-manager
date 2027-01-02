@@ -367,6 +367,31 @@ export function shouldSendTrayTooltip(prev: string | null, next: string): boolea
   return prev !== next;
 }
 
+export interface TrayUnloadBusyInput {
+  active: ReadonlyArray<{ gid: string }>;
+  pendingMuxes: ReadonlyArray<{ status?: string }>;
+  pendingPostQueueAction: string | null;
+  postQueueAction?: string;
+  stagedDownload: unknown;
+  stagedBatch: unknown;
+  stagedPlaylist: unknown;
+  extractingMediaCount: number;
+  pendingUntrustedGrab: unknown;
+}
+
+export function computeTrayUnloadBusy(input: TrayUnloadBusyInput): boolean {
+  if (input.active.some((d) => d.gid.startsWith("ytdlp:"))) return true;
+  if (input.pendingMuxes.some((m) => m.status !== "error")) return true;
+  if (input.pendingPostQueueAction !== null) return true;
+  if (input.postQueueAction && input.postQueueAction !== "none") return true;
+  if (input.stagedDownload !== null) return true;
+  if (input.stagedBatch !== null) return true;
+  if (input.stagedPlaylist !== null) return true;
+  if (input.extractingMediaCount > 0) return true;
+  if (input.pendingUntrustedGrab !== null) return true;
+  return false;
+}
+
 export function AppInitializer() {
   const pathname = usePathname();
   const setSelectedDownload = useAppStore((state) => state.setSelectedDownload);
@@ -374,6 +399,7 @@ export function AppInitializer() {
   const inFlightMediaExtractionsRef = useRef(new Set<string>());
   const lastTaskbarRef = useRef<TaskbarProgressState | null>(null);
   const lastTrayTooltipRef = useRef<string | null>(null);
+  const lastTrayBusyRef = useRef<boolean | null>(null);
   const [pendingUntrustedGrab, setPendingUntrustedGrab] = useState<{
     payload: Record<string, unknown>;
     targetUrl: string;
@@ -387,6 +413,43 @@ export function AppInitializer() {
   const globalSpeed = useAppStore((state) => state.globalSpeed);
   const speedUnit = useAppStore((state) => state.speedUnit);
   const showTaskbarProgress = useAppStore((state) => state.showTaskbarProgress);
+  const pendingMuxes = useAppStore((state) => state.pendingMuxes);
+  const pendingPostQueueAction = useAppStore((state) => state.pendingPostQueueAction);
+  const postQueueAction = useAppStore((state) => state.postQueueAction);
+  const stagedDownload = useAppStore((state) => state.stagedDownload);
+  const stagedBatch = useAppStore((state) => state.stagedBatch);
+  const stagedPlaylist = useAppStore((state) => state.stagedPlaylist);
+
+  useEffect(() => {
+    if (!isTauri()) {
+      return;
+    }
+    const busy = computeTrayUnloadBusy({
+      active,
+      pendingMuxes,
+      pendingPostQueueAction,
+      postQueueAction,
+      stagedDownload,
+      stagedBatch,
+      stagedPlaylist,
+      extractingMediaCount,
+      pendingUntrustedGrab,
+    });
+    if (lastTrayBusyRef.current !== busy) {
+      lastTrayBusyRef.current = busy;
+      invoke("set_tray_unload_busy", { busy }).catch(console.warn);
+    }
+  }, [
+    active,
+    pendingMuxes,
+    pendingPostQueueAction,
+    postQueueAction,
+    stagedDownload,
+    stagedBatch,
+    stagedPlaylist,
+    extractingMediaCount,
+    pendingUntrustedGrab,
+  ]);
 
   useEffect(() => {
     if (!isTauri()) {

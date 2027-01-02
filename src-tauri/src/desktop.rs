@@ -1,4 +1,6 @@
 use std::fs;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use tauri::{
     menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem},
     tray::TrayIconBuilder,
@@ -14,6 +16,111 @@ use crate::single_instance::{
     PendingExtensionEventsState, SingleInstanceCommand, SingleInstanceIpcMessage,
     StartupActionState,
 };
+
+pub(crate) struct TrayLifecycleState {
+    pub(crate) close_to_tray: AtomicBool,
+    pub(crate) free_memory_in_tray: AtomicBool,
+    pub(crate) frontend_busy: AtomicBool,
+    pub(crate) is_exiting: AtomicBool,
+    pub(crate) keeping_alive_in_tray: AtomicBool,
+}
+
+impl Default for TrayLifecycleState {
+    fn default() -> Self {
+        Self {
+            close_to_tray: AtomicBool::new(true),
+            free_memory_in_tray: AtomicBool::new(false),
+            frontend_busy: AtomicBool::new(false),
+            is_exiting: AtomicBool::new(false),
+            keeping_alive_in_tray: AtomicBool::new(false),
+        }
+    }
+}
+
+impl TrayLifecycleState {
+    pub(crate) fn request_exit(&self) {
+        self.is_exiting.store(true, Ordering::Release);
+        self.keeping_alive_in_tray.store(false, Ordering::Release);
+    }
+
+    pub(crate) fn mark_unloading_for_tray(&self) {
+        self.keeping_alive_in_tray.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn mark_main_window_active(&self) {
+        self.keeping_alive_in_tray.store(false, Ordering::Release);
+    }
+}
+
+pub(crate) fn should_destroy_webview_in_tray(
+    close_to_tray: bool,
+    free_memory_in_tray: bool,
+    frontend_busy: bool,
+    is_exiting: bool,
+) -> bool {
+    close_to_tray && free_memory_in_tray && !frontend_busy && !is_exiting
+}
+
+pub(crate) fn should_prevent_exit_for_tray(is_exiting: bool, keeping_alive_in_tray: bool) -> bool {
+    !is_exiting && keeping_alive_in_tray
+}
+
+pub(crate) fn request_app_exit(app: &tauri::AppHandle) {
+    if let Some(tray_state) = app.try_state::<Arc<TrayLifecycleState>>() {
+        tray_state.request_exit();
+    }
+    app.exit(0);
+}
+
+#[tauri::command]
+pub fn set_free_memory_in_tray(app: tauri::AppHandle, enabled: bool) -> Result<(), String> {
+    if let Some(tray_state) = app.try_state::<Arc<TrayLifecycleState>>() {
+        tray_state
+            .free_memory_in_tray
+            .store(enabled, Ordering::Release);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn set_tray_unload_busy(app: tauri::AppHandle, busy: bool) -> Result<(), String> {
+    if let Some(tray_state) = app.try_state::<Arc<TrayLifecycleState>>() {
+        tray_state.frontend_busy.store(busy, Ordering::Release);
+    }
+    Ok(())
+}
+
+pub(crate) fn ensure_main_window(app: &tauri::AppHandle) -> Option<tauri::WebviewWindow> {
+    if let Some(window) = app.get_webview_window("main") {
+        if let Some(tray_state) = app.try_state::<Arc<TrayLifecycleState>>() {
+            tray_state.mark_main_window_active();
+        }
+        return Some(window);
+    }
+
+    let config = app
+        .config()
+        .app
+        .windows
+        .iter()
+        .find(|w| w.label == "main")
+        .or_else(|| app.config().app.windows.first())?
+        .clone();
+
+    match tauri::WebviewWindowBuilder::from_config(app, &config).and_then(|builder| builder.build())
+    {
+        Ok(window) => {
+            if let Some(tray_state) = app.try_state::<Arc<TrayLifecycleState>>() {
+                tray_state.mark_main_window_active();
+            }
+            Some(window)
+        }
+        Err(err) => {
+            log::error!("Failed to recreate main window: {}", err);
+            None
+        }
+    }
+}
 
 #[tauri::command]
 pub fn set_taskbar_progress(
@@ -64,7 +171,7 @@ pub fn update_tray_tooltip(app: tauri::AppHandle, tooltip: String) -> Result<(),
 
 #[cfg(target_os = "linux")]
 fn activate_linux_window(app_handle: &tauri::AppHandle) {
-    if let Some(window) = app_handle.get_webview_window("main") {
+    if let Some(window) = ensure_main_window(app_handle) {
         let _ = window.unminimize();
         let _ = window.show();
         let _ = window.set_always_on_top(false);
@@ -169,16 +276,7 @@ for (var i = 0; i < workspace.windowList().length; i++) {
 }
 
 pub(crate) fn activate_app_window(app_handle: &tauri::AppHandle) {
-    #[cfg(target_os = "linux")]
-    activate_linux_window(app_handle);
-
-    #[cfg(not(target_os = "linux"))]
-    if let Some(window) = app_handle.get_webview_window("main") {
-        let _ = window.unminimize();
-        let _ = window.show();
-        let _ = window.set_always_on_top(false);
-        let _ = window.set_focus();
-    }
+    show_or_activate_main_window(app_handle);
 }
 
 fn is_safe_downloads_folder_candidate(
@@ -271,7 +369,10 @@ pub(crate) fn open_downloads_folder(app: &tauri::AppHandle) {
 pub(crate) fn handle_single_instance_command(app: &tauri::AppHandle, cmd: SingleInstanceCommand) {
     match cmd {
         SingleInstanceCommand::Show => {
-            activate_app_window(app);
+            let app_clone = app.clone();
+            let _ = app.run_on_main_thread(move || {
+                show_or_activate_main_window(&app_clone);
+            });
         }
         SingleInstanceCommand::New => {
             let mut should_emit = true;
@@ -286,7 +387,10 @@ pub(crate) fn handle_single_instance_command(app: &tauri::AppHandle, cmd: Single
             if should_emit {
                 let _ = app.emit("tray-new-download", ());
             }
-            activate_app_window(app);
+            let app_clone = app.clone();
+            let _ = app.run_on_main_thread(move || {
+                show_or_activate_main_window(&app_clone);
+            });
         }
         SingleInstanceCommand::OpenFolder => {
             open_downloads_folder(app);
@@ -299,6 +403,10 @@ pub(crate) fn handle_single_instance_command(app: &tauri::AppHandle, cmd: Single
 fn emit_or_queue_extension_event(app: &tauri::AppHandle, event: &str, payload: serde_json::Value) {
     if let Some(state) = app.try_state::<std::sync::Arc<PendingExtensionEventsState>>() {
         if !state.enqueue_if_not_ready(event, payload.clone()) {
+            let app_clone = app.clone();
+            let _ = app.run_on_main_thread(move || {
+                show_or_activate_main_window(&app_clone);
+            });
             return;
         }
     }
@@ -447,7 +555,7 @@ pub async fn execute_post_queue_action(
     action: PostQueueAction,
 ) -> Result<(), String> {
     if action == PostQueueAction::Quit {
-        app.exit(0);
+        request_app_exit(&app);
         return Ok(());
     }
 
@@ -867,9 +975,10 @@ pub(crate) fn show_or_activate_main_window(app: &tauri::AppHandle) {
     activate_linux_window(app);
 
     #[cfg(not(target_os = "linux"))]
-    if let Some(window) = app.get_webview_window("main") {
+    if let Some(window) = ensure_main_window(app) {
         let _ = window.unminimize();
         let _ = window.show();
+        let _ = window.set_always_on_top(false);
         let _ = window.set_focus();
     }
 }
@@ -942,17 +1051,48 @@ pub(crate) fn setup_tray(app: &mut tauri::App) -> tauri::Result<tauri::tray::Tra
         .on_menu_event({
             let start_on_boot_i = start_on_boot_i.clone();
             move |app, event| match event.id.as_ref() {
-                "quit" => app.exit(0),
+                "quit" => request_app_exit(app),
                 "show" => show_or_activate_main_window(app),
                 "new-download" => {
-                    let _ = app.emit("tray-new-download", ());
+                    let mut should_emit = true;
+                    if let Some(state) = app.try_state::<StartupActionState>() {
+                        if let Ok(mut guard) = state.inner.lock() {
+                            if !guard.frontend_ready {
+                                guard.pending = Some(SingleInstanceCommand::New);
+                                should_emit = false;
+                            }
+                        }
+                    }
+                    if should_emit {
+                        let _ = app.emit("tray-new-download", ());
+                    }
                     show_or_activate_main_window(app);
                 }
                 "pause-all" => {
-                    let _ = app.emit("tray-pause-all", ());
+                    if app.get_webview_window("main").is_none() {
+                        if let Some(cfg) = app.try_state::<crate::aria2::Aria2Config>() {
+                            crate::aria2::send_global_control_rpc(
+                                cfg.port,
+                                cfg.secret.clone(),
+                                "aria2.pauseAll",
+                            );
+                        }
+                    } else {
+                        let _ = app.emit("tray-pause-all", ());
+                    }
                 }
                 "resume-all" => {
-                    let _ = app.emit("tray-resume-all", ());
+                    if app.get_webview_window("main").is_none() {
+                        if let Some(cfg) = app.try_state::<crate::aria2::Aria2Config>() {
+                            crate::aria2::send_global_control_rpc(
+                                cfg.port,
+                                cfg.secret.clone(),
+                                "aria2.unpauseAll",
+                            );
+                        }
+                    } else {
+                        let _ = app.emit("tray-resume-all", ());
+                    }
                 }
                 "open-downloads" => open_downloads_folder(app),
                 "start-on-boot" => {
@@ -985,6 +1125,8 @@ pub(crate) fn setup_tray(app: &mut tauri::App) -> tauri::Result<tauri::tray::Tra
                     } else {
                         show_or_activate_main_window(tray.app_handle());
                     }
+                } else {
+                    show_or_activate_main_window(tray.app_handle());
                 }
             }
         })
@@ -1279,5 +1421,47 @@ mod tests {
         assert!(should_allow_raise_window(
             base + RAISE_WINDOW_DEBOUNCE + std::time::Duration::from_millis(1)
         ));
+    }
+
+    #[test]
+    fn test_should_destroy_webview_in_tray() {
+        assert!(should_destroy_webview_in_tray(true, true, false, false));
+        assert!(!should_destroy_webview_in_tray(false, true, false, false));
+        assert!(!should_destroy_webview_in_tray(true, false, false, false));
+        assert!(!should_destroy_webview_in_tray(true, true, true, false));
+        assert!(!should_destroy_webview_in_tray(true, true, false, true));
+        assert!(!should_destroy_webview_in_tray(false, false, false, false));
+    }
+
+    #[test]
+    fn test_should_prevent_exit_for_tray() {
+        assert!(should_prevent_exit_for_tray(false, true));
+        assert!(!should_prevent_exit_for_tray(false, false));
+        assert!(!should_prevent_exit_for_tray(true, true));
+        assert!(!should_prevent_exit_for_tray(true, false));
+    }
+
+    #[test]
+    fn test_tray_lifecycle_state_defaults_and_transitions() {
+        let state = TrayLifecycleState::default();
+        assert!(state.close_to_tray.load(Ordering::Acquire));
+        assert!(!state.free_memory_in_tray.load(Ordering::Acquire));
+        assert!(!state.frontend_busy.load(Ordering::Acquire));
+        assert!(!state.is_exiting.load(Ordering::Acquire));
+        assert!(!state.keeping_alive_in_tray.load(Ordering::Acquire));
+
+        state.mark_unloading_for_tray();
+        assert!(should_prevent_exit_for_tray(
+            state.is_exiting.load(Ordering::Acquire),
+            state.keeping_alive_in_tray.load(Ordering::Acquire),
+        ));
+
+        state.mark_main_window_active();
+        assert!(!state.keeping_alive_in_tray.load(Ordering::Acquire));
+
+        state.mark_unloading_for_tray();
+        state.request_exit();
+        assert!(state.is_exiting.load(Ordering::Acquire));
+        assert!(!state.keeping_alive_in_tray.load(Ordering::Acquire));
     }
 }

@@ -53,6 +53,7 @@ export interface SettingsSlice {
   autoStart: boolean;
   closeToTray: boolean;
   minimizeToTray: boolean;
+  freeMemoryInTray: boolean;
   startMinimized: boolean;
   showTaskbarProgress: boolean;
   autoOpenProgressWindow: boolean;
@@ -74,6 +75,7 @@ export interface SettingsSlice {
   setAutoStart: (enabled: boolean) => Promise<void>;
   setCloseToTray: (enabled: boolean) => Promise<void>;
   setMinimizeToTray: (enabled: boolean) => Promise<void>;
+  setFreeMemoryInTray: (enabled: boolean) => Promise<void>;
   setStartMinimized: (enabled: boolean) => Promise<void>;
   setShowTaskbarProgress: (enabled: boolean) => Promise<void>;
   setAutoOpenProgressWindow: (enabled: boolean) => Promise<void>;
@@ -98,6 +100,7 @@ export const createSettingsSlice: StateCreator<DownloadState, [], [], SettingsSl
   autoStart: false,
   closeToTray: true,
   minimizeToTray: false,
+  freeMemoryInTray: false,
   startMinimized: false,
   showTaskbarProgress: true,
   autoOpenProgressWindow: true,
@@ -131,6 +134,8 @@ export const createSettingsSlice: StateCreator<DownloadState, [], [], SettingsSl
       const closeToTray = storedCloseToTray !== null && storedCloseToTray !== undefined ? storedCloseToTray : true;
       const storedMinimizeToTray = await store.get<boolean>('minimizeToTray');
       const minimizeToTray = storedMinimizeToTray !== null && storedMinimizeToTray !== undefined ? storedMinimizeToTray : false;
+      const storedFreeMemoryInTray = await store.get<boolean>('freeMemoryInTray');
+      const freeMemoryInTray = storedFreeMemoryInTray === true;
       const storedStartMinimized = await store.get<boolean>('startMinimized');
       const startMinimized = storedStartMinimized !== null && storedStartMinimized !== undefined ? storedStartMinimized : false;
       const storedShowTaskbarProgress = await store.get<boolean>('showTaskbarProgress');
@@ -176,6 +181,7 @@ export const createSettingsSlice: StateCreator<DownloadState, [], [], SettingsSl
         autoStart: autoStartEnabled,
         closeToTray,
         minimizeToTray,
+        freeMemoryInTray,
         startMinimized,
         showTaskbarProgress,
         autoOpenProgressWindow,
@@ -192,6 +198,7 @@ export const createSettingsSlice: StateCreator<DownloadState, [], [], SettingsSl
       if (shouldSyncAutostart) {
         import('@tauri-apps/api/core').then(({ invoke }) => {
           invoke('sync_tray_autostart', { enabled: autoStartEnabled }).catch(console.warn);
+          invoke('set_free_memory_in_tray', { enabled: freeMemoryInTray }).catch(console.warn);
           invoke('update_bandwidth_schedule', { config: bandwidthSchedule }).catch(console.warn);
           invoke<ProxyConfigStatus>('get_proxy_config_status')
             .then((status) => {
@@ -307,6 +314,17 @@ export const createSettingsSlice: StateCreator<DownloadState, [], [], SettingsSl
     await store.set('minimizeToTray', enabled);
     await store.save();
     set({ minimizeToTray: enabled });
+  },
+
+  setFreeMemoryInTray: async (enabled: boolean) => {
+    const store = await getSettingsStore();
+    await store.set('freeMemoryInTray', enabled);
+    await store.save();
+    set({ freeMemoryInTray: enabled });
+    if (isMainTauriWindow()) {
+      const { invoke } = await import('@tauri-apps/api/core');
+      invoke('set_free_memory_in_tray', { enabled }).catch(console.warn);
+    }
   },
 
   setStartMinimized: async (enabled: boolean) => {

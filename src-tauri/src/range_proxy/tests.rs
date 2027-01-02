@@ -1336,7 +1336,16 @@ fn test_coalesced_initial_retry_serializes_concurrent_connections() {
             let u = proxy_url.clone();
             tasks.push(
                 tauri::async_runtime::TokioHandle::current().spawn(async move {
-                    let resp = c.get(&u).header("Range", "bytes=0-").send().await.unwrap();
+                    // Use Connection: close so tiny_http 0.12.0's TaskPool (MIN_THREADS=4)
+                    // does not starve burst keep-alive connections beyond 4 concurrent clients
+                    // due to its waiting_tasks lost-wakeup race in util/task_pool.rs.
+                    let resp = c
+                        .get(&u)
+                        .header("Range", "bytes=0-")
+                        .header("Connection", "close")
+                        .send()
+                        .await
+                        .unwrap();
                     let status = resp.status();
                     let bytes = resp.bytes().await.unwrap();
                     (status, bytes)
