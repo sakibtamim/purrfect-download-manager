@@ -8,7 +8,10 @@ import { LOOPBACK_RANGE_PROXY_RE } from '../rangeProxyHelpers';
 import { getCachedFileExists, parseSafeInt, recordFileExists } from '../downloadMetaCache';
 import {
   BINARY_MEDIA_EXTENSIONS,
+  getCachedMetaKeys,
+  getMetaKeysGeneration,
   isYtdlpGid,
+  setCachedMetaKeys,
   type DownloadSliceContext,
 } from './runtimeState';
 
@@ -48,7 +51,17 @@ export async function rehydrateMissingDownloads(params: {
     return true;
   }
 
-  const allStoreKeys = await metaStore.keys();
+  let allStoreKeys = getCachedMetaKeys();
+  if (allStoreKeys === null) {
+    const keysGenAtRead = getMetaKeysGeneration();
+    allStoreKeys = await metaStore.keys();
+    if (myGen !== getFetchGeneration()) {
+      return false;
+    }
+    if (getMetaKeysGeneration() === keysGenAtRead) {
+      setCachedMetaKeys(allStoreKeys);
+    }
+  }
   const liveGids = new Set(allDownloads.map((d) => d.gid));
   const livePendingMuxes = get().pendingMuxes || [];
   const pendingMuxGids = new Set(

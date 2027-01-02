@@ -1,11 +1,8 @@
 "use client";
 
-import { useState, useCallback, useRef } from "react";
+import { memo, useState, useCallback } from "react";
 import { useAppStore } from "@/store";
 import { Aria2Download } from "@/lib/aria2Client";
-import { DownloadContextMenu } from "@/components/download-context-menu";
-import { DeleteDownloadDialog } from "@/components/delete-download-dialog";
-import { RefreshAddressDialog } from "@/components/refresh-address-dialog";
 import { Card, CardContent } from "@/components/ui/card";
 import { Progress } from "@/components/ui/progress";
 import { Badge } from "@/components/ui/badge";
@@ -16,7 +13,6 @@ import { cn, formatSpeed } from "@/lib/utils";
 import { formatInvokeError } from "@/lib/diagnostics";
 import { canOpenProgressWindow, openProgressWindow } from "@/lib/platform";
 import {
-  copyTextToClipboard,
   formatAddedAt,
   formatBytes,
   formatEta,
@@ -25,11 +21,24 @@ import {
   getDownloadFilePath,
   getFileIcon,
   getStatusText,
-  openDownloadFile,
   revealDownloadInFolder,
 } from "@/lib/downloadUiHelpers";
 
-export function DownloadCard({ download }: { download: Aria2Download }) {
+export interface DownloadCardProps {
+  download: Aria2Download;
+  isRedownloading?: boolean;
+  onRequestDelete: (gid: string) => void;
+  onRequestContextMenu: (gid: string, position: { x: number; y: number }) => void;
+  onRedownload: (gid: string) => void;
+}
+
+export const DownloadCard = memo(function DownloadCard({
+  download,
+  isRedownloading = false,
+  onRequestDelete,
+  onRequestContextMenu,
+  onRedownload,
+}: DownloadCardProps) {
   const isPlayfulMode = useAppStore((state) => state.isPlayfulMode);
   const speedUnit = useAppStore((state) => state.speedUnit);
   const isSelected = useAppStore((state) => state.selectedDownloadId === download.gid);
@@ -37,24 +46,13 @@ export function DownloadCard({ download }: { download: Aria2Download }) {
   const pauseDownload = useAppStore((state) => state.pauseDownload);
   const resumeDownload = useAppStore((state) => state.resumeDownload);
   const cancelDownload = useAppStore((state) => state.cancelDownload);
-  const deleteDownload = useAppStore((state) => state.deleteDownload);
-  const redownload = useAppStore((state) => state.redownload);
   const moveDownloadPosition = useAppStore((state) => state.moveDownloadPosition);
   const maxDownloadLimit = useAppStore(
     (state) => state.downloadMetadata[download.gid]?.maxDownloadLimit
   );
 
-  const [isDeleteDialogOpen, setIsDeleteDialogOpen] = useState(false);
-  const [isRefreshAddressOpen, setIsRefreshAddressOpen] = useState(false);
-  const [isRedownloading, setIsRedownloading] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
-  const isRedownloadingRef = useRef(false);
-  const [contextMenuPos, setContextMenuPos] = useState<{ x: number; y: number } | null>(null);
   const isMuxing = download.status === "muxing";
-
-  const handleCloseContextMenu = useCallback(() => {
-    setContextMenuPos(null);
-  }, []);
 
   const handleOpenProgressWindow = useCallback(
     (gid: string) => {
@@ -72,28 +70,6 @@ export function DownloadCard({ download }: { download: Aria2Download }) {
     },
     [setSelectedDownload]
   );
-
-  const handleRedownload = useCallback(async () => {
-    if (isRedownloadingRef.current) return;
-    isRedownloadingRef.current = true;
-    setActionError(null);
-    setIsRedownloading(true);
-    try {
-      await redownload(download.gid);
-    } catch (err) {
-      setActionError(formatInvokeError(err, "Failed to restart download."));
-    } finally {
-      isRedownloadingRef.current = false;
-      setIsRedownloading(false);
-    }
-  }, [download.gid, redownload]);
-
-  const handleDelete = async (shouldDelete: boolean) => {
-    await deleteDownload(download.gid, shouldDelete);
-    if (isSelected) {
-      setSelectedDownload(null);
-    }
-  };
 
   const { totalLength, completedLength } = getDownloadByteMetrics(download);
   const limitKbps = parseAria2LimitToKbps(maxDownloadLimit);
@@ -159,7 +135,7 @@ export function DownloadCard({ download }: { download: Aria2Download }) {
       onContextMenu={(e) => {
         e.preventDefault();
         e.stopPropagation();
-        setContextMenuPos({ x: e.clientX, y: e.clientY });
+        onRequestContextMenu(download.gid, { x: e.clientX, y: e.clientY });
       }}
       className={`bg-card border hover:border-primary/50 transition-all duration-200 overflow-hidden group border-l-[3px] ${getLeftBorderColor()} cursor-pointer ${isSelected ? 'border-primary ring-1 ring-primary' : 'border-border'}`}
     >
@@ -275,7 +251,7 @@ export function DownloadCard({ download }: { download: Aria2Download }) {
                     aria-label="Redownload missing file"
                     onClick={(e) => {
                       e.stopPropagation();
-                      void handleRedownload();
+                      onRedownload(download.gid);
                     }}
                   >
                     <RefreshCw className={cn("h-3.5 w-3.5", isRedownloading && "animate-spin")} />
@@ -308,7 +284,7 @@ export function DownloadCard({ download }: { download: Aria2Download }) {
                   aria-label="Retry download"
                   onClick={(e) => {
                     e.stopPropagation();
-                    void handleRedownload();
+                    onRedownload(download.gid);
                   }}
                 >
                   <RefreshCw className={cn("h-3.5 w-3.5", isRedownloading && "animate-spin")} />
@@ -322,7 +298,7 @@ export function DownloadCard({ download }: { download: Aria2Download }) {
                 aria-label="Remove download"
                 onClick={(e) => {
                   e.stopPropagation();
-                  setIsDeleteDialogOpen(true);
+                  onRequestDelete(download.gid);
                 }}
               >
                 <Trash2 className="h-3.5 w-3.5" />
@@ -355,61 +331,6 @@ export function DownloadCard({ download }: { download: Aria2Download }) {
           )}
         </div>
       </CardContent>
-
-      <DeleteDownloadDialog
-        open={isDeleteDialogOpen}
-        onOpenChange={setIsDeleteDialogOpen}
-        onConfirm={handleDelete}
-        checkboxId={`delete-local-${download.gid}`}
-      />
-
-      <RefreshAddressDialog
-        open={isRefreshAddressOpen}
-        onOpenChange={setIsRefreshAddressOpen}
-        download={download}
-      />
-
-      <DownloadContextMenu
-        download={download}
-        position={contextMenuPos}
-        onClose={handleCloseContextMenu}
-        isRedownloading={isRedownloading}
-        onPause={(gid) => {
-          if (!isMuxing) {
-            void pauseDownload(gid).catch((err) =>
-              setActionError(formatInvokeError(err, "Failed to pause download."))
-            );
-          }
-        }}
-        onResume={(gid) => {
-          if (!isMuxing) {
-            void resumeDownload(gid).catch((err) =>
-              setActionError(formatInvokeError(err, "Failed to resume download."))
-            );
-          }
-        }}
-        onOpenFile={(path) => {
-          void openDownloadFile(path).catch((err) =>
-            setActionError(formatInvokeError(err, "Failed to open download file."))
-          );
-        }}
-        onOpenFolder={(path) => {
-          void revealDownloadInFolder(path, download.dir).catch((err) =>
-            setActionError(formatInvokeError(err, "Failed to show download in folder."))
-          );
-        }}
-        onRedownload={() => void handleRedownload()}
-        onRefreshAddress={() => setIsRefreshAddressOpen(true)}
-        onViewDetails={(gid) => setSelectedDownload(gid)}
-        onOpenProgressWindow={handleOpenProgressWindow}
-        onCopyPath={(path) => void copyTextToClipboard(path)}
-        onMovePosition={(gid, pos, how) => {
-          void moveDownloadPosition(gid, pos, how).catch((err) =>
-            setActionError(formatInvokeError(err, "Failed to reorder download."))
-          );
-        }}
-        onDelete={() => setIsDeleteDialogOpen(true)}
-      />
     </Card>
   );
-}
+});

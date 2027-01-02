@@ -272,6 +272,29 @@ export function deleteMuxArtifactPaths(paths: string[], customDir: string | unde
   }
 }
 
+export const MUX_PROGRESS_FLUSH_INTERVAL_MS = 250;
+
+export function createMuxProgressThrottler(
+  onFlush: (pct: number) => void,
+  intervalMs = MUX_PROGRESS_FLUSH_INTERVAL_MS,
+  nowFn: () => number = () => Date.now()
+): (pct: number) => void {
+  let lastReportedPct = -1;
+  let lastFlushMs = 0;
+
+  return (pct: number) => {
+    if (pct === lastReportedPct) return;
+    const now = nowFn();
+    const isTerminalPct = pct >= 99;
+    if (!isTerminalPct && lastFlushMs !== 0 && now - lastFlushMs < intervalMs) {
+      return;
+    }
+    lastReportedPct = pct;
+    lastFlushMs = now;
+    onFlush(pct);
+  };
+}
+
 function createMuxTaskId(): string {
   return createId('mux');
 }

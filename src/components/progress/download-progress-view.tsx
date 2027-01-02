@@ -45,6 +45,13 @@ export function getNextPollDelayOnError(consecutiveErrors: number): number | nul
   return Math.min(1000 * 2 ** Math.max(0, consecutiveErrors - 1), 15000);
 }
 
+export function getProgressPollIntervalMs(status: string, isHidden: boolean): number {
+  if (status === "active" || status === "waiting") {
+    return isHidden ? 5000 : 1000;
+  }
+  return isHidden ? 15000 : 3000;
+}
+
 const PROGRESS_STATUS_KEYS = [
   "gid",
   "status",
@@ -126,17 +133,26 @@ export function DownloadProgressView({ gid }: DownloadProgressViewProps) {
     };
   }, [gid]);
 
-  // Adaptive polling for tellStatus + getServers (and one-shot getOption for non-terminal GIDs)
+  // Visibility-aware adaptive polling for tellStatus + getServers (and one-shot getOption for non-terminal GIDs)
   useEffect(() => {
     if (!gid) return;
     let active = true;
     let optionLoaded = false;
     let consecutiveErrors = 0;
+    let isTerminalReached = false;
+    let isPolling = false;
+    let wasHidden = typeof document !== "undefined" ? document.hidden : false;
     let timer: ReturnType<typeof setTimeout> | undefined;
 
     const poll = async () => {
-      if (!active) return;
-      let nextDelayMs: number | null = 3000;
+      if (!active || isPolling || isTerminalReached) return;
+      isPolling = true;
+      if (timer !== undefined) {
+        clearTimeout(timer);
+        timer = undefined;
+      }
+      const isHidden = typeof document !== "undefined" && document.hidden;
+      let nextDelayMs: number | null = getProgressPollIntervalMs("paused", isHidden);
       try {
         const statusData = await aria2Client.tellStatus(gid, PROGRESS_STATUS_KEYS);
         if (!active) return;
@@ -150,6 +166,7 @@ export function DownloadProgressView({ gid }: DownloadProgressViewProps) {
           statusData.status === "error";
 
         if (isTerminal) {
+          isTerminalReached = true;
           nextDelayMs = null;
           setFileServers([]);
           if (!optionLoaded) {
@@ -178,7 +195,10 @@ export function DownloadProgressView({ gid }: DownloadProgressViewProps) {
           }
 
           if (statusData.status === "active" || statusData.status === "waiting") {
-            nextDelayMs = 1000;
+            nextDelayMs = getProgressPollIntervalMs(
+              statusData.status,
+              typeof document !== "undefined" && document.hidden
+            );
             aria2Client
               .getServers(gid)
               .then((servers) => {
@@ -188,7 +208,10 @@ export function DownloadProgressView({ gid }: DownloadProgressViewProps) {
                 if (active) setFileServers([]);
               });
           } else if (statusData.status === "paused") {
-            nextDelayMs = 3000;
+            nextDelayMs = getProgressPollIntervalMs(
+              statusData.status,
+              typeof document !== "undefined" && document.hidden
+            );
             setFileServers([]);
           }
         }
@@ -201,6 +224,8 @@ export function DownloadProgressView({ gid }: DownloadProgressViewProps) {
           setLimiterLoaded(true);
         }
         nextDelayMs = getNextPollDelayOnError(consecutiveErrors);
+      } finally {
+        isPolling = false;
       }
 
       if (active && nextDelayMs !== null) {
@@ -210,11 +235,31 @@ export function DownloadProgressView({ gid }: DownloadProgressViewProps) {
       }
     };
 
+    const handleVisibilityChange = () => {
+      if (!active || typeof document === "undefined") return;
+      const isHidden = document.hidden;
+      const becameVisible = wasHidden && !isHidden;
+      wasHidden = isHidden;
+      if (becameVisible && !isTerminalReached) {
+        if (timer !== undefined) {
+          clearTimeout(timer);
+          timer = undefined;
+        }
+        void poll();
+      }
+    };
+
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", handleVisibilityChange);
+    }
     void poll();
 
     return () => {
       active = false;
       if (timer !== undefined) clearTimeout(timer);
+      if (typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", handleVisibilityChange);
+      }
     };
   }, [gid]);
 

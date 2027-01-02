@@ -61,7 +61,10 @@ vi.mock('@/components/add-download-modal', () => ({
 import {
   attachAria2LifecycleListeners,
   formatMediaGrabErrorMessage,
+  getAppPollIntervalMs,
   handleBrowserGrabMediaPayload,
+  shouldSendTaskbarProgress,
+  shouldSendTrayTooltip,
 } from './app-initializer';
 
 describe('app-initializer handleBrowserGrabMediaPayload', () => {
@@ -628,5 +631,43 @@ describe('app-initializer attachAria2LifecycleListeners', () => {
     await Promise.resolve();
     await Promise.resolve();
     expect(console.warn).toHaveBeenCalled();
+  });
+
+  it('slows polling when hidden and suppresses unchanged taskbar/tray IPC payloads', () => {
+    expect(getAppPollIntervalMs(true, false)).toBe(1000);
+    expect(getAppPollIntervalMs(true, true)).toBe(5000);
+    expect(getAppPollIntervalMs(false, false)).toBe(3000);
+    expect(getAppPollIntervalMs(false, true)).toBe(15000);
+
+    expect(shouldSendTaskbarProgress(null, { progress: null, status: 'none' })).toBe(true);
+    expect(
+      shouldSendTaskbarProgress(
+        { progress: null, status: 'none' },
+        { progress: null, status: 'none' }
+      )
+    ).toBe(false);
+    expect(
+      shouldSendTaskbarProgress(
+        { progress: 42, status: 'normal' },
+        { progress: 42, status: 'normal' }
+      )
+    ).toBe(false);
+    expect(
+      shouldSendTaskbarProgress(
+        { progress: 42, status: 'normal' },
+        { progress: 43, status: 'normal' }
+      )
+    ).toBe(true);
+
+    expect(shouldSendTrayTooltip(null, 'Purrfect Download Manager — Ready')).toBe(true);
+    expect(
+      shouldSendTrayTooltip('Purrfect Download Manager — Ready', 'Purrfect Download Manager — Ready')
+    ).toBe(false);
+    expect(
+      shouldSendTrayTooltip(
+        'Purrfect Download Manager — Ready',
+        'Purrfect Download Manager: 1 active (1.0 MB/s)'
+      )
+    ).toBe(true);
   });
 });

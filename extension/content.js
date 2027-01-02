@@ -58,6 +58,7 @@
   let mediaHideTimer = null;
   let selectionTimer = null;
   let pointerRafPending = false;
+  let pointerRafId = null;
   let lastPointer = { x: 0, y: 0 };
   let scrollRafPending = false;
   let lastSpaUrl = typeof window !== "undefined" && window.location ? window.location.href : "";
@@ -374,19 +375,45 @@
     }
   }
 
+  function cancelPendingPointerRaf() {
+    if (pointerRafId !== null && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(pointerRafId);
+    }
+    pointerRafId = null;
+    pointerRafPending = false;
+  }
+
+  function schedulePointerEvaluation() {
+    if (pointerRafPending) return;
+    pointerRafPending = true;
+    const run = () => {
+      pointerRafId = null;
+      pointerRafPending = false;
+      if (typeof document !== "undefined" && document.hidden) return;
+      evaluatePointerAt(lastPointer.x, lastPointer.y);
+    };
+    if (typeof requestAnimationFrame === "function") {
+      pointerRafId = requestAnimationFrame(run);
+    } else {
+      run();
+    }
+  }
+
+  document.addEventListener("visibilitychange", () => {
+    if (typeof document !== "undefined" && document.hidden) {
+      cancelPendingPointerRaf();
+    }
+  });
+  if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+    window.addEventListener("pagehide", cancelPendingPointerRaf);
+  }
+
   document.addEventListener(
     "pointermove",
     (event) => {
       syncSpaUrl();
       lastPointer = { x: event.clientX || 0, y: event.clientY || 0 };
-      if (pointerRafPending) return;
-      pointerRafPending = true;
-      const run = () => {
-        pointerRafPending = false;
-        evaluatePointerAt(lastPointer.x, lastPointer.y);
-      };
-      if (typeof requestAnimationFrame === "function") requestAnimationFrame(run);
-      else run();
+      schedulePointerEvaluation();
     },
     { passive: true, capture: true }
   );
@@ -399,7 +426,7 @@
       if (event.target === mediaHost) return;
       if (typeof event.clientX === "number" && typeof event.clientY === "number") {
         lastPointer = { x: event.clientX, y: event.clientY };
-        evaluatePointerAt(event.clientX, event.clientY);
+        schedulePointerEvaluation();
       }
     },
     true

@@ -198,8 +198,8 @@
    Glassmorphism utility
    ────────────────────────────────────────────── */
 .glass {
-  backdrop-filter: blur(12px) saturate(1.6);
-  -webkit-backdrop-filter: blur(12px) saturate(1.6);
+  backdrop-filter: blur(4px);
+  -webkit-backdrop-filter: blur(4px);
 }
 
 /* ──────────────────────────────────────────────

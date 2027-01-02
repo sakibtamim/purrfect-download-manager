@@ -130,14 +130,28 @@ describe('FFmpeg muxing via Rust ffmpeg_mux IPC and progress events', () => {
 
     const taskId = capturedMuxArgs!.taskId as string;
 
-    progressRef.cb?.({ payload: { taskId: 'unrelated-task', line: 'total_size=4000' } });
-    expect(useTestStore.getState().pendingMuxes[0].progress).toBeUndefined();
+    const nowSpy = vi.spyOn(Date, 'now');
+    let fakeNow = 10_000;
+    nowSpy.mockImplementation(() => fakeNow);
+    try {
+      progressRef.cb?.({ payload: { taskId: 'unrelated-task', line: 'total_size=4000' } });
+      expect(useTestStore.getState().pendingMuxes[0].progress).toBeUndefined();
 
-    progressRef.cb?.({ payload: { taskId, line: 'total_size=4000' } });
-    expect(useTestStore.getState().pendingMuxes[0].progress).toBe(50);
+      progressRef.cb?.({ payload: { taskId, line: 'total_size=4000' } });
+      expect(useTestStore.getState().pendingMuxes[0].progress).toBe(50);
 
-    progressRef.cb?.({ payload: { taskId, line: 'total_size=6000' } });
-    expect(useTestStore.getState().pendingMuxes[0].progress).toBe(75);
+      // Throttled within 250ms window
+      fakeNow += 100;
+      progressRef.cb?.({ payload: { taskId, line: 'total_size=5000' } });
+      expect(useTestStore.getState().pendingMuxes[0].progress).toBe(50);
+
+      // Flushes once 250ms window has elapsed
+      fakeNow += 160;
+      progressRef.cb?.({ payload: { taskId, line: 'total_size=6000' } });
+      expect(useTestStore.getState().pendingMuxes[0].progress).toBe(75);
+    } finally {
+      nowSpy.mockRestore();
+    }
 
     resolveMux(0);
     await new Promise((r) => setTimeout(r, 20));

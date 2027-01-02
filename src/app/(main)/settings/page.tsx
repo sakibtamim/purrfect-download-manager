@@ -1,6 +1,7 @@
 "use client";
 
 import { useState, useEffect, useRef, type KeyboardEvent } from "react";
+import { useShallow } from "zustand/react/shallow";
 import { useDownloadStore } from "@/store/downloadStore";
 import { useThemeStore } from "@/store/themeStore";
 import { open } from "@tauri-apps/plugin-dialog";
@@ -80,7 +81,34 @@ export default function SettingsPage() {
     setAutoOpenProgressWindow,
     showCompletionDialog,
     setShowCompletionDialog,
-  } = useDownloadStore();
+  } = useDownloadStore(
+    useShallow((state) => ({
+      defaultDownloadDir: state.defaultDownloadDir,
+      setDefaultDownloadDir: state.setDefaultDownloadDir,
+      maxConcurrentDownloads: state.maxConcurrentDownloads,
+      setMaxConcurrentDownloads: state.setMaxConcurrentDownloads,
+      splitConnections: state.splitConnections,
+      setSplitConnections: state.setSplitConnections,
+      speedUnit: state.speedUnit,
+      setSpeedUnit: state.setSpeedUnit,
+      autoStart: state.autoStart,
+      setAutoStart: state.setAutoStart,
+      isPlayfulMode: state.isPlayfulMode,
+      togglePlayfulMode: state.togglePlayfulMode,
+      closeToTray: state.closeToTray,
+      setCloseToTray: state.setCloseToTray,
+      minimizeToTray: state.minimizeToTray,
+      setMinimizeToTray: state.setMinimizeToTray,
+      startMinimized: state.startMinimized,
+      setStartMinimized: state.setStartMinimized,
+      showTaskbarProgress: state.showTaskbarProgress,
+      setShowTaskbarProgress: state.setShowTaskbarProgress,
+      autoOpenProgressWindow: state.autoOpenProgressWindow,
+      setAutoOpenProgressWindow: state.setAutoOpenProgressWindow,
+      showCompletionDialog: state.showCompletionDialog,
+      setShowCompletionDialog: state.setShowCompletionDialog,
+    }))
+  );
 
   const { theme, setTheme } = useThemeStore();
 

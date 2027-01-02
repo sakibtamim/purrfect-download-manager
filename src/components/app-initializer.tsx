@@ -344,11 +344,36 @@ export async function handleBrowserGrabMediaPayload(
   });
 }
 
+export interface TaskbarProgressState {
+  progress: number | null;
+  status: string;
+}
+
+export function getAppPollIntervalMs(hasActive: boolean, isHidden: boolean): number {
+  if (hasActive) {
+    return isHidden ? 5000 : 1000;
+  }
+  return isHidden ? 15000 : 3000;
+}
+
+export function shouldSendTaskbarProgress(
+  prev: TaskbarProgressState | null,
+  next: TaskbarProgressState
+): boolean {
+  return !prev || prev.progress !== next.progress || prev.status !== next.status;
+}
+
+export function shouldSendTrayTooltip(prev: string | null, next: string): boolean {
+  return prev !== next;
+}
+
 export function AppInitializer() {
   const pathname = usePathname();
   const setSelectedDownload = useAppStore((state) => state.setSelectedDownload);
   const [extractingMediaCount, setExtractingMediaCount] = useState(0);
   const inFlightMediaExtractionsRef = useRef(new Set<string>());
+  const lastTaskbarRef = useRef<TaskbarProgressState | null>(null);
+  const lastTrayTooltipRef = useRef<string | null>(null);
   const [pendingUntrustedGrab, setPendingUntrustedGrab] = useState<{
     payload: Record<string, unknown>;
     targetUrl: string;
@@ -368,6 +393,7 @@ export function AppInitializer() {
       return;
     }
 
+    let nextTaskbar: TaskbarProgressState;
     if (showTaskbarProgress && active.length > 0) {
       let total = 0;
       let completed = 0;
@@ -376,16 +402,24 @@ export function AppInitializer() {
         completed += Number(d.completedLength) || 0;
       }
       const pct = total > 0 ? Math.min(100, Math.round((completed / total) * 100)) : 0;
-      invoke("set_taskbar_progress", { progress: pct, status: "normal" }).catch(console.warn);
+      nextTaskbar = { progress: pct, status: "normal" };
     } else {
-      invoke("set_taskbar_progress", { progress: null, status: "none" }).catch(console.warn);
+      nextTaskbar = { progress: null, status: "none" };
+    }
+
+    if (shouldSendTaskbarProgress(lastTaskbarRef.current, nextTaskbar)) {
+      lastTaskbarRef.current = nextTaskbar;
+      invoke("set_taskbar_progress", { ...nextTaskbar }).catch(console.warn);
     }
 
     const tooltip =
       active.length > 0
         ? `Purrfect Download Manager: ${active.length} active (${formatSpeed(globalSpeed, speedUnit)})`
         : "Purrfect Download Manager — Ready";
-    invoke("update_tray_tooltip", { tooltip }).catch(console.warn);
+    if (shouldSendTrayTooltip(lastTrayTooltipRef.current, tooltip)) {
+      lastTrayTooltipRef.current = tooltip;
+      invoke("update_tray_tooltip", { tooltip }).catch(console.warn);
+    }
   }, [active, globalSpeed, speedUnit, showTaskbarProgress]);
 
   const fetchDownloads = useAppStore((state) => state.fetchDownloads);
@@ -424,16 +458,56 @@ export function AppInitializer() {
   }, []);
 
   useEffect(() => {
-    // Adaptive polling: 1s when downloads are active, 3s when idle to conserve system resources
-    let timer: ReturnType<typeof setTimeout>;
+    // Visibility-aware adaptive polling:
+    // active: 1s visible / 5s hidden; idle: 3s visible / 15s hidden.
+    let timer: ReturnType<typeof setTimeout> | undefined;
     let isRunning = true;
-    const poll = async () => {
+    let isPolling = false;
+    let wasHidden = typeof document !== "undefined" ? document.hidden : false;
+
+    const scheduleNext = () => {
       if (!isRunning) return;
-      await fetchDownloads();
-      if (!isRunning) return;
+      if (timer !== undefined) clearTimeout(timer);
       const hasActive = useAppStore.getState().active.length > 0;
-      timer = setTimeout(poll, hasActive ? 1000 : 3000);
+      const isHidden = typeof document !== "undefined" && document.hidden;
+      timer = setTimeout(() => {
+        void poll();
+      }, getAppPollIntervalMs(hasActive, isHidden));
     };
+
+    const poll = async () => {
+      if (!isRunning || isPolling) return;
+      isPolling = true;
+      if (timer !== undefined) {
+        clearTimeout(timer);
+        timer = undefined;
+      }
+      try {
+        await fetchDownloads();
+      } finally {
+        isPolling = false;
+      }
+      if (!isRunning) return;
+      scheduleNext();
+    };
+
+    const handleVisibilityChange = () => {
+      if (!isRunning || typeof document === "undefined") return;
+      const isHidden = document.hidden;
+      const becameVisible = wasHidden && !isHidden;
+      wasHidden = isHidden;
+      if (becameVisible) {
+        if (timer !== undefined) {
+          clearTimeout(timer);
+          timer = undefined;
+        }
+        void poll();
+      }
+    };
+
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", handleVisibilityChange);
+    }
     void poll();
 
     // Listen for browser integration events & drain cold-launch queue
@@ -598,7 +672,10 @@ export function AppInitializer() {
 
     return () => {
       isRunning = false;
-      clearTimeout(timer);
+      if (timer !== undefined) clearTimeout(timer);
+      if (typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", handleVisibilityChange);
+      }
       browserUnlistens.forEach((f) => f());
       window.removeEventListener("dragover", handleDragOver);
       window.removeEventListener("drop", handleDrop);

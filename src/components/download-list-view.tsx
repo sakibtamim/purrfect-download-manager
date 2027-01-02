@@ -1,14 +1,24 @@
 "use client";
 
-import { useState, useMemo } from "react";
+import { useState, useMemo, useCallback, useRef } from "react";
 import { useAppStore } from "@/store";
 import { Aria2Download } from "@/lib/aria2Client";
 import { DownloadCard } from "@/components/download-card";
 import { DownloadTable } from "@/components/download-table";
+import { DownloadContextMenu } from "@/components/download-context-menu";
+import { DeleteDownloadDialog } from "@/components/delete-download-dialog";
+import { RefreshAddressDialog } from "@/components/refresh-address-dialog";
 import { Button } from "@/components/ui/button";
 import { List, LayoutGrid, Plus, Search, X, Inbox, AlertCircle } from "lucide-react";
 import { cn } from "@/lib/utils";
-import { dedupeDownloadsByGid } from "@/lib/downloadUiHelpers";
+import { formatInvokeError } from "@/lib/diagnostics";
+import { canOpenProgressWindow, openProgressWindow } from "@/lib/platform";
+import {
+  copyTextToClipboard,
+  dedupeDownloadsByGid,
+  openDownloadFile,
+  revealDownloadInFolder,
+} from "@/lib/downloadUiHelpers";
 
 interface DownloadListViewProps {
   title: string;
@@ -33,7 +43,22 @@ export function DownloadListView({
   const engineStatus = useAppStore((state) => state.engineStatus);
   const engineError = useAppStore((state) => state.engineError);
   const setAddDownloadOpen = useAppStore((state) => state.setAddDownloadOpen);
+  const setSelectedDownload = useAppStore((state) => state.setSelectedDownload);
+  const pauseDownload = useAppStore((state) => state.pauseDownload);
+  const resumeDownload = useAppStore((state) => state.resumeDownload);
+  const deleteDownload = useAppStore((state) => state.deleteDownload);
+  const redownload = useAppStore((state) => state.redownload);
+  const moveDownloadPosition = useAppStore((state) => state.moveDownloadPosition);
   const [searchQuery, setSearchQuery] = useState("");
+  const [deleteTargetGid, setDeleteTargetGid] = useState<string | null>(null);
+  const [refreshTargetGid, setRefreshTargetGid] = useState<string | null>(null);
+  const [pendingRedownloads, setPendingRedownloads] = useState<Record<string, boolean>>({});
+  const [cardActionError, setCardActionError] = useState<string | null>(null);
+  const pendingRedownloadSetRef = useRef<Set<string>>(new Set());
+  const [contextMenu, setContextMenu] = useState<{
+    gid: string;
+    position: { x: number; y: number };
+  } | null>(null);
 
   const filteredDownloads = useMemo(() => {
     const list = searchQuery.trim()
@@ -50,6 +75,85 @@ export function DownloadListView({
 
     return dedupeDownloadsByGid(list);
   }, [downloads, searchQuery]);
+
+  const contextMenuDownload = useMemo(() => {
+    if (!contextMenu) return null;
+    return filteredDownloads.find((d) => d.gid === contextMenu.gid) ?? null;
+  }, [contextMenu, filteredDownloads]);
+
+  const deleteTargetDownload = useMemo(() => {
+    if (!deleteTargetGid) return null;
+    return filteredDownloads.find((d) => d.gid === deleteTargetGid) ?? null;
+  }, [deleteTargetGid, filteredDownloads]);
+
+  const refreshTargetDownload = useMemo(() => {
+    if (!refreshTargetGid) return null;
+    return filteredDownloads.find((d) => d.gid === refreshTargetGid) ?? null;
+  }, [refreshTargetGid, filteredDownloads]);
+
+  const handleRequestDelete = useCallback((gid: string) => {
+    setDeleteTargetGid(gid);
+  }, []);
+
+  const handleRequestContextMenu = useCallback(
+    (gid: string, position: { x: number; y: number }) => {
+      setContextMenu({ gid, position });
+    },
+    []
+  );
+
+  const handleCloseContextMenu = useCallback(() => {
+    setContextMenu(null);
+  }, []);
+
+  const handleOpenProgressWindow = useCallback(
+    (gid: string) => {
+      if (!canOpenProgressWindow(gid)) {
+        setSelectedDownload(gid);
+        setCardActionError(
+          "Standalone progress window is only available for direct downloads; showing details here."
+        );
+        return;
+      }
+      setCardActionError(null);
+      void openProgressWindow(gid).catch((err) => {
+        setCardActionError(formatInvokeError(err, "Failed to open progress window."));
+      });
+    },
+    [setSelectedDownload]
+  );
+
+  const handleRedownload = useCallback(
+    (gid: string) => {
+      if (pendingRedownloadSetRef.current.has(gid)) return;
+      pendingRedownloadSetRef.current.add(gid);
+      setCardActionError(null);
+      setPendingRedownloads((prev) => ({ ...prev, [gid]: true }));
+      void redownload(gid)
+        .catch((err) => {
+          setCardActionError(formatInvokeError(err, "Failed to restart download."));
+        })
+        .finally(() => {
+          pendingRedownloadSetRef.current.delete(gid);
+          setPendingRedownloads((prev) => {
+            const next = { ...prev };
+            delete next[gid];
+            return next;
+          });
+        });
+    },
+    [redownload]
+  );
+
+  const handleDelete = async (shouldDeleteLocal: boolean) => {
+    if (!deleteTargetGid) return;
+    const targetGid = deleteTargetGid;
+    await deleteDownload(targetGid, shouldDeleteLocal);
+    if (useAppStore.getState().selectedDownloadId === targetGid) {
+      setSelectedDownload(null);
+    }
+    setDeleteTargetGid(null);
+  };
 
   return (
     <div className="space-y-3.5 max-w-full">
@@ -178,10 +282,91 @@ export function DownloadListView({
         <DownloadTable downloads={filteredDownloads} />
       ) : (
         /* Cards View */
-        <div className="grid gap-2">
-          {filteredDownloads.map((download) => (
-            <DownloadCard key={download.gid} download={download} />
-          ))}
+        <div className="space-y-2">
+          {cardActionError && (
+            <p role="alert" className="text-xs text-destructive flex items-center gap-1.5">
+              <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+              <span>{cardActionError}</span>
+            </p>
+          )}
+          <div className="grid gap-2">
+            {filteredDownloads.map((download) => (
+              <DownloadCard
+                key={download.gid}
+                download={download}
+                isRedownloading={Boolean(pendingRedownloads[download.gid])}
+                onRequestDelete={handleRequestDelete}
+                onRequestContextMenu={handleRequestContextMenu}
+                onRedownload={handleRedownload}
+              />
+            ))}
+          </div>
+
+          <DeleteDownloadDialog
+            key={deleteTargetDownload?.gid ?? "none"}
+            open={!!deleteTargetDownload}
+            onOpenChange={(openState) => {
+              if (!openState) {
+                setDeleteTargetGid(null);
+              }
+            }}
+            onConfirm={handleDelete}
+            checkboxId={`delete-local-card-${deleteTargetDownload?.gid ?? "none"}`}
+          />
+
+          <RefreshAddressDialog
+            open={!!refreshTargetDownload}
+            onOpenChange={(openState) => {
+              if (!openState) {
+                setRefreshTargetGid(null);
+              }
+            }}
+            download={refreshTargetDownload}
+          />
+
+          <DownloadContextMenu
+            download={contextMenuDownload}
+            position={contextMenu?.position ?? null}
+            onClose={handleCloseContextMenu}
+            isRedownloading={Boolean(contextMenuDownload && pendingRedownloads[contextMenuDownload.gid])}
+            onPause={(gid) => {
+              const dl = filteredDownloads.find((d) => d.gid === gid);
+              if (dl && dl.status !== "muxing") {
+                void pauseDownload(gid).catch((err) =>
+                  setCardActionError(formatInvokeError(err, "Failed to pause download."))
+                );
+              }
+            }}
+            onResume={(gid) => {
+              const dl = filteredDownloads.find((d) => d.gid === gid);
+              if (dl && dl.status !== "muxing") {
+                void resumeDownload(gid).catch((err) =>
+                  setCardActionError(formatInvokeError(err, "Failed to resume download."))
+                );
+              }
+            }}
+            onOpenFile={(path) => {
+              void openDownloadFile(path).catch((err) =>
+                setCardActionError(formatInvokeError(err, "Failed to open download file."))
+              );
+            }}
+            onOpenFolder={(path) => {
+              void revealDownloadInFolder(path, contextMenuDownload?.dir).catch((err) =>
+                setCardActionError(formatInvokeError(err, "Failed to show download in folder."))
+              );
+            }}
+            onRedownload={handleRedownload}
+            onRefreshAddress={(gid) => setRefreshTargetGid(gid)}
+            onViewDetails={(gid) => setSelectedDownload(gid)}
+            onOpenProgressWindow={handleOpenProgressWindow}
+            onCopyPath={(path) => void copyTextToClipboard(path)}
+            onMovePosition={(gid, pos, how) => {
+              void moveDownloadPosition(gid, pos, how).catch((err) =>
+                setCardActionError(formatInvokeError(err, "Failed to reorder download."))
+              );
+            }}
+            onDelete={handleRequestDelete}
+          />
         </div>
       )}
     </div>
