@@ -1,7 +1,12 @@
 import { describe, it, expect, vi, beforeEach, afterEach, afterAll } from 'vitest';
-import { StagedDownload } from '../types';
+import { create, StoreApi } from 'zustand';
+import { BatchDownloadPayload, DownloadState, StagedDownload } from '../types';
 import { invoke } from '@tauri-apps/api/core';
 import { UserAttentionType } from '@tauri-apps/api/window';
+import { sendNotification } from '@tauri-apps/plugin-notification';
+import { _resetWindowAttentionForTesting } from '@/lib/windowAttention';
+import { createUISlice, UISlice } from './uiSlice';
+import { createDownloadSlice, DownloadDataSlice } from './downloadSlice';
 import {
   createDownloadTestStore,
   createWindowFake,
@@ -40,6 +45,7 @@ describe('stageDownload and clearStagedDownload window elevation lifecycle', () 
   beforeEach(() => {
     vi.clearAllMocks();
     windowFake.reset();
+    _resetWindowAttentionForTesting();
     stubDefaultAria2();
     vi.mocked(invoke).mockImplementation(async (cmd) => {
       windowFake.ops.push(`invoke:${cmd}`);
@@ -138,5 +144,135 @@ describe('stageDownload and clearStagedDownload window elevation lifecycle', () 
     expect(windowFake.ops).toContain('show');
     expect(windowFake.ops).toContain('setAlwaysOnTop:true');
     expect(useTestStore.getState().stagedDownload).toEqual(sampleStaged);
+  });
+});
+
+function createCombinedWindowTestStore() {
+  return create<DownloadDataSlice & UISlice>()((set, get, api) => ({
+    ...createUISlice(
+      set as unknown as StoreApi<DownloadState>['setState'],
+      get as unknown as () => DownloadState,
+      api as unknown as StoreApi<DownloadState>
+    ),
+    ...createDownloadSlice(
+      set as unknown as StoreApi<DownloadState>['setState'],
+      get as unknown as () => DownloadState,
+      api as unknown as StoreApi<DownloadState>
+    ),
+  }));
+}
+
+describe('stageBatch and clearStagedBatch window elevation lifecycle', () => {
+  const originalWindow = (globalThis as unknown as { window?: unknown }).window;
+
+  const sampleBatch: BatchDownloadPayload = {
+    urls: [
+      { url: 'https://example.com/a.zip', filename: 'a.zip' },
+      { url: 'https://example.com/b.zip', filename: 'b.zip' },
+    ],
+  };
+
+  const sampleStaged: StagedDownload = {
+    url: 'https://example.com/single.zip',
+    filename: 'single.zip',
+    headers: [],
+  };
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    windowFake.reset();
+    _resetWindowAttentionForTesting();
+    stubDefaultAria2();
+    vi.mocked(invoke).mockImplementation(async (cmd) => {
+      windowFake.ops.push(`invoke:${cmd}`);
+      return undefined;
+    });
+    restoreWindow(originalWindow);
+  });
+
+  afterEach(() => {
+    restoreWindow(originalWindow);
+  });
+
+  afterAll(() => {
+    restoreWindow(originalWindow);
+  });
+
+  it('raises, focuses, elevates, and notifies on stageBatch in Tauri mode', async () => {
+    setTauriWindow();
+
+    const useTestStore = createCombinedWindowTestStore();
+    await useTestStore.getState().stageBatch(sampleBatch);
+
+    expect(useTestStore.getState().stagedBatch).toEqual(sampleBatch);
+    expect(windowFake.ops).toEqual([
+      'invoke:raise_window',
+      'unminimize',
+      'show',
+      'setAlwaysOnTop:true',
+      'setFocus',
+      `requestUserAttention:${UserAttentionType.Critical}`,
+    ]);
+    expect(sendNotification).toHaveBeenCalledWith({
+      title: 'New Batch Download Ready',
+      body: '2 link(s) require your confirmation.',
+    });
+  });
+
+  it('shares raise/notify debounce window between stageDownload and stageBatch', async () => {
+    setTauriWindow();
+
+    const useTestStore = createCombinedWindowTestStore();
+    await useTestStore.getState().stageDownload(sampleStaged);
+    windowFake.ops.length = 0;
+    vi.mocked(sendNotification).mockClear();
+
+    await useTestStore.getState().stageBatch(sampleBatch);
+
+    expect(useTestStore.getState().stagedBatch).toEqual(sampleBatch);
+    expect(windowFake.ops).toEqual([]);
+    expect(sendNotification).not.toHaveBeenCalled();
+  });
+
+  it('resets alwaysOnTop to false on clearStagedBatch only when no stagedDownload is open', async () => {
+    setTauriWindow();
+
+    const useTestStore = createCombinedWindowTestStore();
+    await useTestStore.getState().stageBatch(sampleBatch);
+    await useTestStore.getState().clearStagedBatch();
+
+    expect(useTestStore.getState().stagedBatch).toBeNull();
+    expect(windowFake.ops.at(-1)).toBe('setAlwaysOnTop:false');
+
+    _resetWindowAttentionForTesting();
+    windowFake.ops.length = 0;
+    await useTestStore.getState().stageDownload(sampleStaged);
+    await useTestStore.getState().stageBatch(sampleBatch);
+    windowFake.ops.length = 0;
+
+    await useTestStore.getState().clearStagedBatch();
+    expect(useTestStore.getState().stagedBatch).toBeNull();
+    expect(windowFake.ops).not.toContain('setAlwaysOnTop:false');
+
+    await useTestStore.getState().clearStagedDownload();
+    expect(useTestStore.getState().stagedDownload).toBeNull();
+    expect(windowFake.ops.at(-1)).toBe('setAlwaysOnTop:false');
+  });
+
+  it('keeps alwaysOnTop true on clearStagedDownload while stagedBatch is open', async () => {
+    setTauriWindow();
+
+    const useTestStore = createCombinedWindowTestStore();
+    await useTestStore.getState().stageDownload(sampleStaged);
+    await useTestStore.getState().stageBatch(sampleBatch);
+    windowFake.ops.length = 0;
+
+    await useTestStore.getState().clearStagedDownload();
+    expect(useTestStore.getState().stagedDownload).toBeNull();
+    expect(windowFake.ops).not.toContain('setAlwaysOnTop:false');
+
+    await useTestStore.getState().clearStagedBatch();
+    expect(useTestStore.getState().stagedBatch).toBeNull();
+    expect(windowFake.ops.at(-1)).toBe('setAlwaysOnTop:false');
   });
 });

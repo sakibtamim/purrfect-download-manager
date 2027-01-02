@@ -1,4 +1,5 @@
 import type { StateCreator } from 'zustand';
+import { clearWindowAlwaysOnTop, raiseAndNotifyWindow } from '@/lib/windowAttention';
 import type { YtDlpPlaylistInfo } from '@/lib/ytdlpClient';
 import type { BatchDownloadPayload, DownloadState } from '../types';
 
@@ -124,8 +125,8 @@ export interface UISlice extends PostQueueSnapshot {
   requestDeleteDownload: (gid: string) => void;
   clearDeleteRequest: () => void;
   setClearCompletedOpen: (open: boolean) => void;
-  stageBatch: (payload: BatchDownloadPayload) => void;
-  clearStagedBatch: () => void;
+  stageBatch: (payload: BatchDownloadPayload) => void | Promise<void>;
+  clearStagedBatch: () => void | Promise<void>;
   stagePlaylist: (payload: YtDlpPlaylistInfo) => void;
   clearStagedPlaylist: () => void;
   setPostQueueAction: (action: PostQueueAction) => void;
@@ -134,7 +135,7 @@ export interface UISlice extends PostQueueSnapshot {
   clearPostQueueAction: () => void;
 }
 
-export const createUISlice: StateCreator<DownloadState, [], [], UISlice> = (set) => ({
+export const createUISlice: StateCreator<DownloadState, [], [], UISlice> = (set, get) => ({
   isPlayfulMode: false,
   selectedDownloadId: null,
   viewMode: 'table',
@@ -160,8 +161,20 @@ export const createUISlice: StateCreator<DownloadState, [], [], UISlice> = (set)
   requestDeleteDownload: (gid) => set({ deleteRequestGid: gid }),
   clearDeleteRequest: () => set({ deleteRequestGid: null }),
   setClearCompletedOpen: (open) => set({ isClearCompletedOpen: open }),
-  stageBatch: (payload) => set({ stagedBatch: payload }),
-  clearStagedBatch: () => set({ stagedBatch: null }),
+  stageBatch: (payload) => {
+    set({ stagedBatch: payload });
+    return raiseAndNotifyWindow({
+      title: 'New Batch Download Ready',
+      body: `${payload.urls.length} link(s) require your confirmation.`,
+    });
+  },
+  clearStagedBatch: () => {
+    set({ stagedBatch: null });
+    if (get().stagedDownload) {
+      return;
+    }
+    return clearWindowAlwaysOnTop();
+  },
   stagePlaylist: (payload) => set({ stagedPlaylist: payload }),
   clearStagedPlaylist: () => set({ stagedPlaylist: null }),
   setPostQueueAction: (action) =>
