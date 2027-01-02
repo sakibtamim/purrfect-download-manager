@@ -94,7 +94,7 @@ pub struct RangeProxyState {
     client_cache_rev: AtomicU64,
     proxy_router: Option<Arc<crate::proxy::ProxyRouterState>>,
     enforce_public_dns: bool,
-    runtime: Arc<tauri::async_runtime::TokioRuntime>,
+    runtime: tauri::async_runtime::RuntimeHandle,
     targets: Arc<Mutex<HashMap<String, Arc<ProxyTarget>>>>,
     dedup_index: Arc<Mutex<DedupIndex>>,
     next_seq: Arc<AtomicU64>,
@@ -129,7 +129,7 @@ impl RangeProxyState {
     }
 
     fn build_reqwest_client(
-        runtime: &tauri::async_runtime::TokioRuntime,
+        runtime: &tauri::async_runtime::RuntimeHandle,
         enforce_public_dns: bool,
         proxy: Option<&crate::proxy::ResolvedProxy>,
         #[cfg(test)] test_allowed_redirect_origins: &Arc<Mutex<HashSet<String>>>,
@@ -199,8 +199,7 @@ impl RangeProxyState {
         enforce_public_dns: bool,
         proxy_router: Option<Arc<crate::proxy::ProxyRouterState>>,
     ) -> Result<Arc<Self>, String> {
-        let runtime = tauri::async_runtime::TokioRuntime::new()
-            .map_err(|e| format!("Failed to initialize Tokio runtime for range proxy: {}", e))?;
+        let runtime = tauri::async_runtime::handle();
 
         #[cfg(test)]
         let test_allowed_redirect_origins = Arc::new(Mutex::new(HashSet::<String>::new()));
@@ -235,7 +234,7 @@ impl RangeProxyState {
             client_cache_rev: AtomicU64::new(initial_rev),
             proxy_router,
             enforce_public_dns,
-            runtime: Arc::new(runtime),
+            runtime,
             targets: Arc::new(Mutex::new(HashMap::new())),
             dedup_index: Arc::new(Mutex::new(HashMap::new())),
             next_seq: Arc::new(AtomicU64::new(1)),
