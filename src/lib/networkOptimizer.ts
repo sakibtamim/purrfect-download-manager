@@ -1,7 +1,4 @@
 export interface DynamicSplitOptions {
-  fileSize?: number;
-  url: string;
-  sourceUrl?: string;
   userSetting?: number;
   dynamicEnabled?: boolean;
 }

@@ -135,7 +135,7 @@ function formatServerDisplayUri(rawUri: string, displayUpstreamUrl?: string): st
     return rawUri;
   }
   const host = formatMaskedUpstreamLabel(displayUpstreamUrl);
-  return host === 'Download server' ? 'PDM Range Proxy' : `${host} (Range Proxy)`;
+  return host === 'Download server' ? 'Accelerated' : `${host} (Accelerated)`;
 }
 
 /**
@@ -225,7 +225,7 @@ export function resolveProgressStatusLabel(
   switch (status) {
     case 'active':
       if (speedBytesPerSec > 0) return 'Receiving data...';
-      if (completedLength > 0) return 'Buffering / Flushing disk...';
+      if (completedLength > 0) return 'Writing to disk…';
       return 'Connecting...';
     case 'waiting':
       return 'Waiting...';

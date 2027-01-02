@@ -10,6 +10,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Button } from "@/components/ui/button";
+import { formatInvokeError } from "@/lib/diagnostics";
 
 export interface DeleteDownloadDialogProps {
   open: boolean;
@@ -42,7 +43,7 @@ function DeleteDownloadDialogBody({
       setDeleteLocalFile(false);
       onClose();
     } catch (err) {
-      setErrorMessage(err instanceof Error ? err.message : "Failed to remove download.");
+      setErrorMessage(formatInvokeError(err, "Failed to remove download."));
     } finally {
       setIsDeleting(false);
     }

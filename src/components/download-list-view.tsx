@@ -71,6 +71,7 @@ export function DownloadListView({
             <Search className="w-3.5 h-3.5 text-muted-foreground mr-1.5 shrink-0" />
             <input
               type="text"
+              data-pdm-search-input=""
               placeholder="Filter downloads..."
               aria-label="Filter downloads"
               value={searchQuery}
@@ -134,7 +135,7 @@ export function DownloadListView({
           <div className="flex-1 min-w-0">
             <p className="font-semibold">Engine Connection Failure</p>
             <p className="text-muted-foreground text-[11px] truncate">
-              {engineError || "Unable to reach aria2 daemon. A port collision may have occurred or daemon failed to bind."}
+              {engineError || "The download engine isn't responding. Restart the app or check Settings > Advanced."}
             </p>
           </div>
         </div>

@@ -132,6 +132,18 @@ describe("DownloadContextMenu - getDownloadContextMenuActions", () => {
     expect(actions.canPause).toBe(false);
     expect(actions.canResume).toBe(false);
     expect(actions.canRedownload).toBe(true);
+    expect(actions.canRefreshAddress).toBe(true);
+  });
+
+  it("exposes canRefreshAddress only for non-muxing paused/waiting/error/removed downloads", () => {
+    expect(getDownloadContextMenuActions({ ...baseDownload, status: "paused" }).canRefreshAddress).toBe(true);
+    expect(getDownloadContextMenuActions({ ...baseDownload, status: "waiting" }).canRefreshAddress).toBe(true);
+    expect(getDownloadContextMenuActions({ ...baseDownload, status: "error" }).canRefreshAddress).toBe(true);
+    expect(getDownloadContextMenuActions({ ...baseDownload, status: "removed" }).canRefreshAddress).toBe(true);
+
+    expect(getDownloadContextMenuActions({ ...baseDownload, status: "active" }).canRefreshAddress).toBe(false);
+    expect(getDownloadContextMenuActions({ ...baseDownload, status: "complete" }).canRefreshAddress).toBe(false);
+    expect(getDownloadContextMenuActions({ ...baseDownload, status: "muxing" }).canRefreshAddress).toBe(false);
   });
 });
 
@@ -176,7 +188,7 @@ describe("DownloadContextMenu - Component Rendering", () => {
     );
     expect(html).toContain("Pause");
     expect(html).not.toContain("Resume");
-    expect(html).toContain("Open Destination Folder");
+    expect(html).toContain("Show in Folder");
     expect(html).not.toContain("Redownload");
     expect(html).not.toContain("Copy Download Link");
     expect(html).toContain("Copy File Path");
@@ -338,5 +350,55 @@ describe("DownloadContextMenu - Keyboard Navigation", () => {
 
     expect(getNextMenuFocusIndex(0, 4, "Enter")).toBeNull();
     expect(getNextMenuFocusIndex(0, 0, "ArrowDown")).toBeNull();
+  });
+});
+
+describe("DownloadContextMenu - Queue Priority Actions", () => {
+  const baseDownload: Aria2Download = {
+    gid: "gid-queue",
+    status: "waiting",
+    totalLength: "1000",
+    completedLength: "0",
+    downloadSpeed: "0",
+    dir: "/home/user/Downloads",
+    files: [
+      {
+        path: "/home/user/Downloads/file.iso",
+        length: "1000",
+        completedLength: "0",
+        uris: [{ status: "used", uri: "https://example.com/file.iso" }],
+      },
+    ],
+  };
+
+  it("shows queue priority actions only for waiting and paused downloads", () => {
+    expect(getDownloadContextMenuActions({ ...baseDownload, status: "waiting" }).canReorderQueue).toBe(true);
+    expect(getDownloadContextMenuActions({ ...baseDownload, status: "paused" }).canReorderQueue).toBe(true);
+    expect(getDownloadContextMenuActions({ ...baseDownload, status: "active" }).canReorderQueue).toBe(false);
+    expect(getDownloadContextMenuActions({ ...baseDownload, status: "complete" }).canReorderQueue).toBe(false);
+    expect(getDownloadContextMenuActions({ ...baseDownload, status: "error" }).canReorderQueue).toBe(false);
+    expect(getDownloadContextMenuActions({ ...baseDownload, status: "muxing" }).canReorderQueue).toBe(false);
+
+    const waitingHtml = renderToStaticMarkup(
+      <DownloadContextMenu
+        download={baseDownload}
+        position={{ x: 100, y: 100 }}
+        onClose={vi.fn()}
+      />
+    );
+    expect(waitingHtml).toContain("Move to Top");
+    expect(waitingHtml).toContain("Move Up");
+    expect(waitingHtml).toContain("Move Down");
+    expect(waitingHtml).toContain("Move to Bottom");
+
+    const activeHtml = renderToStaticMarkup(
+      <DownloadContextMenu
+        download={{ ...baseDownload, status: "active" }}
+        position={{ x: 100, y: 100 }}
+        onClose={vi.fn()}
+      />
+    );
+    expect(activeHtml).not.toContain("Move to Top");
+    expect(activeHtml).not.toContain("Move to Bottom");
   });
 });

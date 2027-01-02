@@ -175,7 +175,7 @@ describe('Aria2Client', () => {
     });
     global.fetch = fetchMock;
 
-    await expect(client.tellActive()).rejects.toThrow('Aria2 RPC Error: Bad Gateway');
+    await expect(client.tellActive()).rejects.toThrow('Download engine error: Bad Gateway');
   });
 
   it('extracts JSON-RPC error.message when fetch fails with non-ok HTTP status and JSON body', async () => {
@@ -191,7 +191,7 @@ describe('Aria2Client', () => {
     });
     global.fetch = fetchMock;
 
-    await expect(client.pause('abc')).rejects.toThrow('Aria2 RPC Error: GID#abc cannot be paused now');
+    await expect(client.pause('abc')).rejects.toThrow('Download engine error: GID#abc cannot be paused now');
   });
 
   it('falls back to no token when get_aria2_config returns empty string or whitespace', async () => {
@@ -687,5 +687,43 @@ describe('Aria2Client', () => {
       { method: 'getGlobalStat', args: [] },
     ]);
     client.setUseMulticall(true);
+  });
+
+  it('sends array header values in changeOption', async () => {
+    client.setSecret('sec-opt');
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => ({ id: 'pdm-opt', jsonrpc: '2.0', result: 'OK' }),
+    });
+    global.fetch = fetchMock;
+
+    const result = await client.changeOption('gid-1', {
+      header: ['Referer: https://example.com/', 'Cookie: a=1'],
+    });
+
+    expect(result).toBe('OK');
+    const body = JSON.parse(fetchMock.mock.calls[0][1].body);
+    expect(body.method).toBe('aria2.changeOption');
+    expect(body.params).toEqual([
+      'token:sec-opt',
+      'gid-1',
+      { header: ['Referer: https://example.com/', 'Cookie: a=1'] },
+    ]);
+  });
+
+  it('calls aria2.changePosition with gid, pos, and how', async () => {
+    client.setSecret('sec-pos');
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => ({ id: 'pdm-pos', jsonrpc: '2.0', result: 2 }),
+    });
+    global.fetch = fetchMock;
+
+    const result = await client.changePosition('gid-q', -1, 'POS_CUR');
+
+    expect(result).toBe(2);
+    const body = JSON.parse(fetchMock.mock.calls[0][1].body);
+    expect(body.method).toBe('aria2.changePosition');
+    expect(body.params).toEqual(['token:sec-pos', 'gid-q', -1, 'POS_CUR']);
   });
 });

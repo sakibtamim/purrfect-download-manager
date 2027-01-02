@@ -9,9 +9,12 @@ import {
   formatDriveSpace,
   resolveSafeDriveDownloadPath,
   isSafeHttpUrl,
+  isLoopbackRangeProxyUrl,
   isPublicHttpUrl,
   isYouTubePageUrl,
+  isPlaylistLikeUrl,
   isDirectMediaUrl,
+  isManifestUrl,
   sanitizeHeaderLines,
   sanitizeHeaderRecord,
   DetectedChecksum,
@@ -251,7 +254,7 @@ describe('resolveSafeDriveDownloadPath', () => {
 describe('decodeFilename CLI/protocol hardening', () => {
   it('strips ASCII control chars and leading dashes or colons repeatedly', () => {
     expect(decodeFilename('--flag.mp4')).toBe('flag.mp4');
-    expect(decodeFilename('  -:-:concat:test.mp4')).toBe('concat:test.mp4');
+    expect(decodeFilename('  -:-:concat:test.mp4')).toBe('concattest.mp4');
     expect(decodeFilename(':leading-colon.mkv')).toBe('leading-colon.mkv');
     expect(decodeFilename('\x00\x1f--hidden\x7f.mp4')).toBe('hidden.mp4');
     expect(decodeFilename('---:::...')).toBe('Unknown');
@@ -315,11 +318,42 @@ describe('isYouTubePageUrl', () => {
   });
 });
 
+describe('isPlaylistLikeUrl', () => {
+  it('detects playlist, list param, channel, @handle, sets, and album URLs', () => {
+    expect(isPlaylistLikeUrl('https://www.youtube.com/playlist?list=PL12345')).toBe(true);
+    expect(isPlaylistLikeUrl('https://www.youtube.com/watch?v=abc12345678&list=PL12345')).toBe(true);
+    expect(isPlaylistLikeUrl('https://www.youtube.com/channel/UC123456789')).toBe(true);
+    expect(isPlaylistLikeUrl('https://www.youtube.com/@SomeCreator/videos')).toBe(true);
+    expect(isPlaylistLikeUrl('https://soundcloud.com/artist/sets/my-mix')).toBe(true);
+    expect(isPlaylistLikeUrl('https://bandcamp.example/album/cool-record')).toBe(true);
+  });
+
+  it('rejects normal videos, empty list param, and unsafe schemes', () => {
+    expect(isPlaylistLikeUrl('https://www.youtube.com/watch?v=abc12345678')).toBe(false);
+    expect(isPlaylistLikeUrl('https://www.youtube.com/watch?v=abc12345678&list=')).toBe(false);
+    expect(isPlaylistLikeUrl('https://example.com/my-playlist-notes')).toBe(false);
+    expect(isPlaylistLikeUrl('file:///playlist')).toBe(false);
+    expect(isPlaylistLikeUrl('javascript:alert(1)')).toBe(false);
+  });
+});
+
+describe('isManifestUrl', () => {
+  it('matches .m3u8 and .mpd manifest URLs case-insensitively and rejects non-HTTP(S)', () => {
+    expect(isManifestUrl('https://cdn.example.com/live/master.m3u8?token=abc')).toBe(true);
+    expect(isManifestUrl('https://cdn.example.com/stream/manifest.MPD#t=10')).toBe(true);
+    expect(isManifestUrl('http://cdn.example.com/playlist.m3u8')).toBe(true);
+    expect(isManifestUrl('https://cdn.example.com/video.mp4')).toBe(false);
+    expect(isManifestUrl('https://cdn.example.com/watch?next=master.m3u8')).toBe(false);
+    expect(isManifestUrl('file:///tmp/master.m3u8')).toBe(false);
+    expect(isManifestUrl('javascript:alert(1)/master.m3u8')).toBe(false);
+  });
+});
+
 describe('isDirectMediaUrl', () => {
-  it('matches direct video, audio, and manifest URLs and rejects webpages or unsafe schemes', () => {
+  it('matches direct video and audio URLs, excludes manifests, and rejects webpages or unsafe schemes', () => {
     expect(isDirectMediaUrl('https://index2.circleftp.net/FILE/movie.mp4')).toBe(true);
-    expect(isDirectMediaUrl('https://cdn.example.com/live/master.m3u8?token=abc')).toBe(true);
-    expect(isDirectMediaUrl('https://cdn.example.com/stream/manifest.mpd')).toBe(true);
+    expect(isDirectMediaUrl('https://cdn.example.com/live/master.m3u8?token=abc')).toBe(false);
+    expect(isDirectMediaUrl('https://cdn.example.com/stream/manifest.mpd')).toBe(false);
     expect(isDirectMediaUrl('https://cdn.example.com/audio/track.OPUS')).toBe(true);
     expect(isDirectMediaUrl('https://cdn.example.com/seg/chunk-001.m4s')).toBe(true);
     expect(isDirectMediaUrl('https://bsky.app/profile/user/post/123')).toBe(false);
@@ -366,6 +400,26 @@ describe('sanitizeHeaderLines and sanitizeHeaderRecord', () => {
       Accept: '*/*',
       BadKey: 'val',
     });
+  });
+});
+
+describe('isLoopbackRangeProxyUrl', () => {
+  it('matches http and https IPv4 and IPv6 loopback /stream/ URLs', () => {
+    expect(isLoopbackRangeProxyUrl('http://127.0.0.1:54321/stream/tok-1')).toBe(true);
+    expect(isLoopbackRangeProxyUrl('https://127.0.0.1:54321/stream/tok-2')).toBe(true);
+    expect(isLoopbackRangeProxyUrl('http://[::1]:54321/stream/tok-3')).toBe(true);
+    expect(isLoopbackRangeProxyUrl('https://[::1]:8443/stream/tok-4')).toBe(true);
+    expect(isLoopbackRangeProxyUrl('  http://127.0.0.1:8080/stream/abc  ')).toBe(true);
+  });
+
+  it('rejects non-loopback hosts, non-/stream/ paths, non-http schemes, and malformed URLs', () => {
+    expect(isLoopbackRangeProxyUrl('http://127.0.0.1:54321/other/tok-1')).toBe(false);
+    expect(isLoopbackRangeProxyUrl('http://localhost:54321/stream/tok-1')).toBe(false);
+    expect(isLoopbackRangeProxyUrl('http://127.0.0.2:54321/stream/tok-1')).toBe(false);
+    expect(isLoopbackRangeProxyUrl('https://example.com/stream/tok-1')).toBe(false);
+    expect(isLoopbackRangeProxyUrl('ftp://127.0.0.1:54321/stream/tok-1')).toBe(false);
+    expect(isLoopbackRangeProxyUrl('not-a-url')).toBe(false);
+    expect(isLoopbackRangeProxyUrl('')).toBe(false);
   });
 });
 

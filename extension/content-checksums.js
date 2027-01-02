@@ -237,6 +237,77 @@
     return text;
   }
 
+  const ALLOWED_CONTENT_TYPES = new Set(["text/plain", "application/octet-stream"]);
+  const MAX_CHECKSUM_DOM_SCANS = 20;
+  let checksumDomScanCount = 0;
+
+  function isTopFrame() {
+    try {
+      return typeof window !== "undefined" && window.top === window;
+    } catch {
+      return false;
+    }
+  }
+
+  function isLinkVisible(el) {
+    if (!el) return false;
+    if (el.hidden) return false;
+    if (typeof el.getAttribute === "function" && el.getAttribute("aria-hidden") === "true") {
+      return false;
+    }
+    if (typeof el.checkVisibility === "function") {
+      try {
+        if (!el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })) return false;
+      } catch {
+        // ignore unsupported option errors
+      }
+    }
+    if (el.style && typeof el.style === "object") {
+      if (
+        el.style.display === "none" ||
+        el.style.visibility === "hidden" ||
+        el.style.visibility === "collapse" ||
+        el.style.opacity === "0"
+      ) {
+        return false;
+      }
+    }
+    if (typeof window !== "undefined" && typeof window.getComputedStyle === "function") {
+      try {
+        const style = window.getComputedStyle(el);
+        if (style) {
+          if (
+            style.display === "none" ||
+            style.visibility === "hidden" ||
+            style.visibility === "collapse" ||
+            parseFloat(style.opacity) === 0
+          ) {
+            return false;
+          }
+        }
+      } catch {
+        // ignore
+      }
+    }
+    if (typeof el.getBoundingClientRect === "function") {
+      try {
+        const rect = el.getBoundingClientRect();
+        if (
+          rect &&
+          typeof rect.width === "number" &&
+          typeof rect.height === "number" &&
+          rect.width <= 0 &&
+          rect.height <= 0
+        ) {
+          return false;
+        }
+      } catch {
+        // ignore
+      }
+    }
+    return true;
+  }
+
   async function fetchAndParseChecksumFile(parsedUrl) {
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), CHECKSUM_FETCH_TIMEOUT_MS);
@@ -244,10 +315,15 @@
     try {
       const response = await fetch(parsedUrl.href, {
         method: "GET",
-        credentials: "same-origin",
+        credentials: "omit",
+        redirect: "error",
         signal: controller.signal,
       });
       if (!response.ok) return;
+
+      const rawContentType = response.headers?.get("content-type") || "";
+      const contentType = rawContentType.split(";")[0].trim().toLowerCase();
+      if (!ALLOWED_CONTENT_TYPES.has(contentType)) return;
 
       if (response.url) {
         const finalUrl = new URL(response.url);
@@ -313,11 +389,16 @@
   }
 
   function scanForChecksumFiles(observerRef) {
+    if (!isTopFrame()) return;
     if (!document.body) return;
-    if (checksumFetchCount >= MAX_CHECKSUM_FETCHES_PER_PAGE) {
+    if (
+      checksumFetchCount >= MAX_CHECKSUM_FETCHES_PER_PAGE ||
+      checksumDomScanCount >= MAX_CHECKSUM_DOM_SCANS
+    ) {
       if (observerRef) observerRef.disconnect();
       return;
     }
+    checksumDomScanCount += 1;
 
     const links = document.querySelectorAll("a[href]");
     for (const link of links) {
@@ -325,7 +406,7 @@
         if (observerRef) observerRef.disconnect();
         break;
       }
-      if (link.hidden || link.getAttribute("aria-hidden") === "true") continue;
+      if (!isLinkVisible(link)) continue;
 
       const parsedUrl = isSameOriginChecksumUrl(link.href);
       if (!parsedUrl) continue;
@@ -341,6 +422,7 @@
   }
 
   function scanPageForRawHashes() {
+    if (!isTopFrame()) return;
     if (!document.body) return;
     const text = document.body.textContent;
     if (!text || text.length > 100000) return;
@@ -356,10 +438,13 @@
 
   global.__pdmContent = Object.assign(global.__pdmContent || {}, {
     MAX_CHECKSUM_FETCHES_PER_PAGE,
+    MAX_CHECKSUM_DOM_SCANS,
     getChecksumFetchCount: () => checksumFetchCount,
+    getChecksumDomScanCount: () => checksumDomScanCount,
     extractFilenameFromUrl,
     resolveHttpUrl,
     isHttpUrl,
+    isElementVisible: isLinkVisible,
     findChecksumForLink,
     sendHash,
     scanForChecksumFiles,

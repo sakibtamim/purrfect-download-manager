@@ -2,7 +2,7 @@ import { invoke } from '@tauri-apps/api/core';
 import type { Store } from '@tauri-apps/plugin-store';
 import { aria2Client, type Aria2Download } from '@/lib/aria2Client';
 import { isTauri } from '@/lib/platform';
-import { sanitizeHeaderLines } from '@/lib/utils';
+import { isLoopbackRangeProxyUrl, sanitizeHeaderLines } from '@/lib/utils';
 import type { CachedMeta } from './muxRunner';
 
 export const MAX_REBOUND_PROXY_GIDS = 500;
@@ -85,6 +85,22 @@ export async function resolveAria2DownloadUrl(rawUrl: string, headers: string[])
 }
 
 /**
+ * Resolves aria2 proxy options from the Tauri backend for non-loopback target URLs.
+ * Fails closed by propagating backend errors instead of falling back to direct connections.
+ */
+export async function resolveAria2ProxyOptionsForUrl(
+  targetUrl: string
+): Promise<Record<string, string>> {
+  if (!isTauri() || isLoopbackRangeProxyUrl(targetUrl)) {
+    return {};
+  }
+  const opts = await invoke<Record<string, string> | null>('resolve_aria2_proxy_options', {
+    targetUrl,
+  });
+  return opts && typeof opts === 'object' ? opts : {};
+}
+
+/**
  * Rebinds stale loopback range-proxy URIs on paused/waiting tasks via aria2Client.changeUri.
  */
 export async function rebindStaleProxyUri(
@@ -100,7 +116,7 @@ export async function rebindStaleProxyUri(
     const metaStore = await getMetaStore();
     const cached = cachedOverride !== undefined ? cachedOverride : await metaStore.get<CachedMeta>(gid);
     const uris = dl?.files?.[0]?.uris || cached?.files?.[0]?.uris;
-    const staleUri = uris?.find((u) => LOOPBACK_RANGE_PROXY_RE.test(u.uri))?.uri;
+    const staleUri = uris?.find((u) => isLoopbackRangeProxyUrl(u.uri))?.uri;
 
     if (!staleUri) {
       if (uris && uris.length > 0) {
@@ -118,6 +134,7 @@ export async function rebindStaleProxyUri(
     if (!LOOPBACK_RANGE_PROXY_RE.test(freshUri)) {
       return false;
     }
+    await aria2Client.changeOption(gid, { 'all-proxy': '' });
     if (freshUri !== staleUri) {
       await aria2Client.changeUri(gid, 1, [staleUri], [freshUri]);
     }

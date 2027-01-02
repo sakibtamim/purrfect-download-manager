@@ -4,13 +4,15 @@
   const MAX_STREAMS_PER_TAB = 25;
   const MIN_MEDIA_BYTES = 65536;
   const PUSH_DEBOUNCE_MS = 250;
+  const SESSION_BUCKETS_KEY = "pdm_sniffer_tab_buckets";
+  const SESSION_PERSIST_DEBOUNCE_MS = 150;
 
   const CONTENT_SCRIPT_FILES = [
-    "content-checksums.js",
     "content-grabber.js",
     "content-overlay.js",
     "content.js",
   ];
+  const TOP_FRAME_SCRIPT_FILES = ["content-checksums.js"];
 
   const NOISE_CONTENT_TYPES = ["image/", "text/html", "text/plain", "application/json"];
   const NOISE_EXT_REGEX = /\.(?:vtt|srt|ass|webp|gif)$/i;
@@ -37,6 +39,164 @@
   const tabBuckets = new Map(); // tabId -> { url: string, streams: Map<string, StreamEntry> }
   const pushTimers = new Map(); // tabId -> timeoutId
   let snifferStarted = false;
+  let persistTimer = null;
+  let hydrationDone = false;
+  let hydrationPromise = null;
+  const clearedDuringHydration = new Set();
+
+  function trimMap(map, max) {
+    while (map.size > max) {
+      const oldest = map.keys().next().value;
+      if (oldest === undefined) break;
+      map.delete(oldest);
+    }
+  }
+
+  function getSessionStorage() {
+    const session = typeof chrome !== "undefined" ? chrome.storage?.session : null;
+    return session && typeof session.get === "function" && typeof session.set === "function" ? session : null;
+  }
+
+  function serializeTabBuckets() {
+    const entries = [];
+    for (const [tabId, bucket] of tabBuckets) {
+      const streams = [];
+      for (const [key, e] of bucket.streams) {
+        streams.push([key, {
+          url: e.url, basePath: e.basePath, pathname: e.pathname, filename: e.filename,
+          kind: e.kind, label: e.label, contentType: e.contentType, size: e.size,
+          isManifest: e.isManifest, frameId: typeof e.frameId === "number" ? e.frameId : 0,
+          origin: typeof e.origin === "string" ? e.origin : "", updatedAt: e.updatedAt,
+        }]);
+      }
+      entries.push([tabId, { url: bucket.url || "", streams: streams.slice(-MAX_STREAMS_PER_TAB) }]);
+    }
+    return entries.slice(-MAX_TABS);
+  }
+
+  function persistTabBuckets() {
+    if (persistTimer !== null) {
+      clearTimeout(persistTimer);
+      persistTimer = null;
+    }
+    const session = getSessionStorage();
+    if (!session) return Promise.resolve();
+    if (!hydrationDone && hydrationPromise) {
+      return hydrationPromise.then(() => persistTabBuckets());
+    }
+    try {
+      const res = session.set({ [SESSION_BUCKETS_KEY]: serializeTabBuckets() });
+      if (res && typeof res.then === "function") {
+        return res.catch(() => {});
+      }
+      return Promise.resolve();
+    } catch {
+      return Promise.resolve();
+    }
+  }
+
+  function schedulePersistBuckets() {
+    if (!getSessionStorage()) return;
+    if (persistTimer !== null) clearTimeout(persistTimer);
+    persistTimer = setTimeout(() => {
+      persistTimer = null;
+      persistTabBuckets();
+    }, SESSION_PERSIST_DEBOUNCE_MS);
+  }
+
+  function hydrateTabBuckets() {
+    if (hydrationPromise) return hydrationPromise;
+    const session = getSessionStorage();
+    if (!session) {
+      hydrationDone = true;
+      hydrationPromise = Promise.resolve();
+      return hydrationPromise;
+    }
+    hydrationPromise = (async () => {
+      try {
+        const data = await session.get(SESSION_BUCKETS_KEY);
+        if (typeof chrome !== "undefined" && chrome.runtime?.lastError) return;
+        const raw = data?.[SESSION_BUCKETS_KEY];
+        if (!Array.isArray(raw)) return;
+
+        const hydrated = new Map();
+        for (const item of raw) {
+          if (!Array.isArray(item) || item.length !== 2) continue;
+          const [rawTabId, rawBucket] = item;
+          const tabId = Number(rawTabId);
+          if (!Number.isInteger(tabId) || tabId < 0) continue;
+          if (clearedDuringHydration.has(tabId)) continue;
+          if (!rawBucket || typeof rawBucket !== "object") continue;
+
+          const streams = new Map();
+          if (Array.isArray(rawBucket.streams)) {
+            for (const pair of rawBucket.streams) {
+              if (!Array.isArray(pair) || pair.length !== 2) continue;
+              const [key, entry] = pair;
+              if (typeof key !== "string" || !key || !entry || typeof entry !== "object") continue;
+              if (typeof entry.url !== "string" || !entry.url) continue;
+              streams.set(key, {
+                url: entry.url,
+                basePath: typeof entry.basePath === "string" ? entry.basePath : entry.url,
+                pathname:
+                  typeof entry.pathname === "string" ? entry.pathname : getUrlPathname(entry.url),
+                filename: typeof entry.filename === "string" ? entry.filename : "",
+                kind: typeof entry.kind === "string" ? entry.kind : "video",
+                label: typeof entry.label === "string" ? entry.label : "VIDEO",
+                contentType: typeof entry.contentType === "string" ? entry.contentType : "",
+                size:
+                  typeof entry.size === "number" && Number.isFinite(entry.size) ? entry.size : 0,
+                isManifest: Boolean(entry.isManifest),
+                frameId: typeof entry.frameId === "number" && Number.isInteger(entry.frameId) ? entry.frameId : 0,
+                origin: typeof entry.origin === "string" ? entry.origin : "",
+                updatedAt:
+                  typeof entry.updatedAt === "number" && Number.isFinite(entry.updatedAt)
+                    ? entry.updatedAt
+                    : 0,
+              });
+            }
+          }
+          trimMap(streams, MAX_STREAMS_PER_TAB);
+          const url = typeof rawBucket.url === "string" ? stripUrlHash(rawBucket.url) : "";
+          if (streams.size === 0 && !url) continue;
+          hydrated.set(tabId, { url, streams });
+        }
+
+        // Merge live entries captured before hydration resolved so nothing new is overwritten.
+        for (const [tabId, liveBucket] of tabBuckets) {
+          const existing = hydrated.get(tabId);
+          if (!existing) {
+            hydrated.set(tabId, liveBucket);
+          } else if (existing.url && liveBucket.url && existing.url !== liveBucket.url) {
+            hydrated.delete(tabId);
+            hydrated.set(tabId, liveBucket);
+          } else {
+            const mergedStreams = new Map(existing.streams);
+            for (const [key, entry] of liveBucket.streams) {
+              mergedStreams.delete(key);
+              mergedStreams.set(key, entry);
+            }
+            trimMap(mergedStreams, MAX_STREAMS_PER_TAB);
+            hydrated.delete(tabId);
+            hydrated.set(tabId, { url: liveBucket.url || existing.url, streams: mergedStreams });
+          }
+        }
+
+        trimMap(hydrated, MAX_TABS);
+
+        tabBuckets.clear();
+        for (const [tabId, bucket] of hydrated) {
+          tabBuckets.set(tabId, bucket);
+        }
+      } catch {
+        // Degrade gracefully when session storage is unavailable or fails
+      } finally {
+        hydrationDone = true;
+        clearedDuringHydration.clear();
+      }
+    })();
+    return hydrationPromise;
+  }
 
   function getHeaderValue(headers, name) {
     if (!Array.isArray(headers)) return "";
@@ -61,10 +221,14 @@
   }
 
   function sanitizeCleanName(raw) {
+    if (typeof global.__pdmBg?.sanitizeFilename === "function") return global.__pdmBg.sanitizeFilename(raw);
     if (!raw || typeof raw !== "string") return "";
-    const cleaned = (raw.split(/[/\\]/).pop() || "").replace(/[\u0000-\u001f\u007f"<>:|?*]+/g, "").trim();
-    if (cleaned === "." || cleaned === "..") return "";
-    return cleaned.slice(0, 255);
+    let cleaned = (raw.split(/[/\\]/).pop() || "")
+      .replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff\p{Cf}]+/gu, "")
+      .replace(/["<>:|?*]+/g, "").trim().replace(/[.\s]+$/, "");
+    if (!cleaned || cleaned === "." || cleaned === "..") return "";
+    if (cleaned.length > 200) cleaned = cleaned.slice(0, 200).replace(/[.\s]+$/, "");
+    return /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\s*\..*)?$/i.test(cleaned) ? `_${cleaned}`.slice(0, 200) : cleaned;
   }
 
   function parseContentDispositionFilename(headerValue) {
@@ -231,7 +395,8 @@
     const urlPath = getUrlPathname(targetUrl);
     const extFromUrl = (urlPath.match(MEDIA_EXT_REGEX) || [])[0] || "";
     const ext = extFromCurrent || extFromUrl || (isManifest ? ".m3u8" : ".mp4");
-    return cleanTitle.toLowerCase().endsWith(ext.toLowerCase()) ? cleanTitle : `${cleanTitle}${ext}`;
+    const out = cleanTitle.toLowerCase().endsWith(ext.toLowerCase()) ? cleanTitle : `${cleanTitle}${ext}`;
+    return sanitizeCleanName(out);
   }
 
   async function mergeCookiesForUrls(targetUrl, _pageUrl, collectCookiesFn) {
@@ -243,6 +408,17 @@
       return "";
     }
     return (await collectCookiesFn(targetUrl)) || "";
+  }
+
+  function stripUrlHash(rawUrl) {
+    if (typeof rawUrl !== "string" || !rawUrl) return "";
+    try {
+      const parsed = new URL(rawUrl);
+      parsed.hash = "";
+      return parsed.href;
+    } catch {
+      return rawUrl.split("#")[0];
+    }
   }
 
   function touchTabBucket(tabId) {
@@ -285,10 +461,39 @@
     });
   }
 
-  function getTabStreams(tabId) {
+  function getOriginSafe(rawUrl) {
+    if (!rawUrl || typeof rawUrl !== "string") return "";
+    try {
+      const parsed = new URL(rawUrl.trim());
+      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return "";
+      return parsed.origin;
+    } catch {
+      return "";
+    }
+  }
+
+  function getTabStreams(tabId, filter) {
     const bucket = tabBuckets.get(tabId);
     if (!bucket) return [];
-    return sortStreams(bucket.streams.values()).map((entry) => ({
+    const hasFilter = filter && typeof filter === "object";
+    const filterFrameId = hasFilter && typeof filter.frameId === "number" ? filter.frameId : null;
+    const filterOrigin = hasFilter && typeof filter.frameOrigin === "string" ? filter.frameOrigin : "";
+    const filtered = [];
+    for (const entry of bucket.streams.values()) {
+      if (filterFrameId !== null) {
+        const entryFrameId = typeof entry.frameId === "number" ? entry.frameId : 0;
+        if (filterOrigin && entry.origin && entry.origin !== filterOrigin) continue;
+        if (filterFrameId === 0) {
+          if (entryFrameId !== 0) continue;
+        } else {
+          const sameFrame = entryFrameId === filterFrameId;
+          const sameOrigin = Boolean(filterOrigin && entry.origin && entry.origin === filterOrigin);
+          if (!sameFrame && !sameOrigin) continue;
+        }
+      }
+      filtered.push(entry);
+    }
+    return sortStreams(filtered).map((entry) => ({
       url: entry.url,
       basePath: entry.basePath,
       filename: entry.filename,
@@ -308,7 +513,13 @@
       clearTimeout(timer);
       pushTimers.delete(tabId);
     }
-    tabBuckets.delete(tabId);
+    const deleted = tabBuckets.delete(tabId);
+    if (!hydrationDone) {
+      clearedDuringHydration.add(tabId);
+      schedulePersistBuckets();
+    } else if (deleted) {
+      schedulePersistBuckets();
+    }
   }
 
   function schedulePushToTab(tabId) {
@@ -317,14 +528,25 @@
       pushTimers.delete(tabId);
       const tabsApi = typeof chrome !== "undefined" ? chrome.tabs : null;
       if (!tabsApi || typeof tabsApi.sendMessage !== "function") return;
-      try {
-        const res = tabsApi.sendMessage(tabId, {
-          type: "MEDIA_STREAMS_UPDATED",
-          streams: getTabStreams(tabId),
-        });
-        if (res && typeof res.catch === "function") res.catch(() => {});
-      } catch {
-        // Tab closed or has no content script
+      const bucket = tabBuckets.get(tabId);
+      if (!bucket) return;
+      const frameIds = new Set([0]);
+      for (const entry of bucket.streams.values()) {
+        if (typeof entry.frameId === "number" && entry.frameId > 0) {
+          frameIds.add(entry.frameId);
+        }
+      }
+      for (const frameId of frameIds) {
+        try {
+          const payload = {
+            type: "MEDIA_STREAMS_UPDATED",
+            streams: getTabStreams(tabId, { frameId }),
+          };
+          const res = tabsApi.sendMessage(tabId, payload, { frameId });
+          if (res && typeof res.catch === "function") res.catch(() => {});
+        } catch {
+          // Tab closed or frame has no content script
+        }
       }
     }, PUSH_DEBOUNCE_MS);
     pushTimers.set(tabId, timer);
@@ -349,6 +571,27 @@
     if (!mediaInfo.isManifest && size > 0 && size < MIN_MEDIA_BYTES) return null;
 
     const bucket = touchTabBucket(details.tabId);
+    if (!bucket.url) {
+      if (details.frameId === 0 && typeof details.documentUrl === "string") {
+        bucket.url = stripUrlHash(details.documentUrl);
+      } else {
+        const tabsApi = typeof chrome !== "undefined" ? chrome.tabs : null;
+        if (tabsApi && typeof tabsApi.get === "function") {
+          try {
+            tabsApi.get(details.tabId, (tab) => {
+              if (chrome.runtime?.lastError) return;
+              const currentBucket = tabBuckets.get(details.tabId);
+              if (currentBucket && !currentBucket.url && typeof tab?.url === "string") {
+                currentBucket.url = stripUrlHash(tab.url);
+                schedulePersistBuckets();
+              }
+            });
+          } catch {
+            // Tab closed or unavailable
+          }
+        }
+      }
+    }
     const isSegment = !mediaInfo.isManifest && SEGMENT_EXT_REGEX.test(normalized.pathname);
     if (isSegment && hasManifestInBucket(bucket)) return null;
     if (mediaInfo.isManifest) pruneSegmentsFromBucket(bucket);
@@ -382,6 +625,12 @@
       dispositionName ||
       (existing?.filename && !isGenericMediaFilename(existing.filename) ? existing.filename : filename);
 
+    const entryFrameId = typeof details.frameId === "number" && details.frameId >= 0 ? details.frameId : 0;
+    const entryOrigin =
+      getOriginSafe(details.documentUrl) ||
+      getOriginSafe(details.initiator) ||
+      (entryFrameId === 0 ? getOriginSafe(bucket.url) : "") ||
+      "";
     const entry = {
       url: mergeKey === normalized.url ? normalized.url : (size >= (existing?.size || 0) ? normalized.url : existing.url),
       basePath: normalized.basePath,
@@ -392,6 +641,8 @@
       contentType: rawContentType.split(";")[0].trim().toLowerCase(),
       size: bestSize,
       isManifest: mediaInfo.isManifest,
+      frameId: entryFrameId,
+      origin: entryOrigin,
       updatedAt: now,
     };
 
@@ -405,6 +656,7 @@
       }
     }
     bucket.streams.set(mergeKey, entry);
+    schedulePersistBuckets();
     schedulePushToTab(details.tabId);
     return entry;
   }
@@ -421,6 +673,10 @@
         if (!tab || typeof tab.id !== "number") continue;
         try {
           await scriptingApi.executeScript({
+            target: { tabId: tab.id, allFrames: false },
+            files: TOP_FRAME_SCRIPT_FILES,
+          });
+          await scriptingApi.executeScript({
             target: { tabId: tab.id, allFrames: true },
             files: CONTENT_SCRIPT_FILES,
           });
@@ -433,9 +689,21 @@
     }
   }
 
+  function resetBucketForUrl(tabId, bucket, nextBase) {
+    const timer = pushTimers.get(tabId);
+    if (timer) {
+      clearTimeout(timer);
+      pushTimers.delete(tabId);
+    }
+    bucket.streams.clear();
+    bucket.url = nextBase;
+    schedulePersistBuckets();
+  }
+
   function startMediaSniffer() {
     if (snifferStarted) return;
     snifferStarted = true;
+    hydrateTabBuckets();
 
     if (typeof chrome === "undefined") return;
 
@@ -449,10 +717,38 @@
 
     if (chrome.tabs?.onUpdated?.addListener) {
       chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
-        if (!changeInfo || typeof changeInfo.url !== "string") return;
+        if (!changeInfo) return;
+        const hasUrl = typeof changeInfo.url === "string";
+        const isLoading = changeInfo.status === "loading";
+        if (!hydrationDone && (hasUrl || isLoading)) {
+          const bucket = tabBuckets.get(tabId);
+          const nextBase = hasUrl ? stripUrlHash(changeInfo.url) : "";
+          if (hasUrl && !isLoading && bucket && bucket.url === nextBase) {
+            return;
+          }
+          clearedDuringHydration.add(tabId);
+          if (bucket) {
+            resetBucketForUrl(tabId, bucket, nextBase);
+          } else {
+            schedulePersistBuckets();
+          }
+          return;
+        }
+        if (!hasUrl) return;
+        const nextBase = stripUrlHash(changeInfo.url);
         const bucket = tabBuckets.get(tabId);
-        if (bucket && bucket.url !== changeInfo.url) {
-          clearTabStreams(tabId);
+        if (!bucket) return;
+        if (!bucket.url) {
+          if (isLoading) {
+            resetBucketForUrl(tabId, bucket, nextBase);
+          } else {
+            bucket.url = nextBase;
+            schedulePersistBuckets();
+          }
+          return;
+        }
+        if (bucket.url !== nextBase) {
+          resetBucketForUrl(tabId, bucket, nextBase);
         }
       });
     }
@@ -464,8 +760,12 @@
     }
   }
 
+  hydrateTabBuckets();
+
   global.__pdmBg = Object.assign(global.__pdmBg || {}, {
     CONTENT_SCRIPT_FILES,
+    TOP_FRAME_SCRIPT_FILES,
+    SESSION_BUCKETS_KEY,
     parseContentRangeTotal,
     parseContentDispositionFilename,
     detectMediaKind,
@@ -477,6 +777,8 @@
     processHeadersReceived,
     getTabStreams,
     clearTabStreams,
+    hydrateTabBuckets,
+    persistTabBuckets,
     injectContentScriptsIntoOpenTabs,
     startMediaSniffer,
   });

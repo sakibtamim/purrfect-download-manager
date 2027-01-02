@@ -90,17 +90,23 @@ for (var i = 0; i < workspace.windowList().length; i++) {
     }
 }
 "#;
+            static RAISE_SCRIPT_COUNTER: std::sync::atomic::AtomicU64 =
+                std::sync::atomic::AtomicU64::new(0);
             let runtime_dir = std::env::var("XDG_RUNTIME_DIR")
                 .ok() // agyis: no-mutant
                 .map(std::path::PathBuf::from) // agyis: no-mutant
                 .filter(|p| p.is_dir()) // agyis: no-mutant
                 .unwrap_or_else(std::env::temp_dir); // agyis: no-mutant
-            let temp_path = runtime_dir.join(format!("pdm_raise_{}.js", std::process::id()));
+            let seq = RAISE_SCRIPT_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let temp_path =
+                runtime_dir.join(format!("pdm_raise_{}_{}.js", std::process::id(), seq));
 
-            // Use atomic create_new to eliminate symlink race conditions in shared temp directories
+            // Use atomic create_new with 0o600 mode to eliminate symlink races and restrict access
+            use std::os::unix::fs::OpenOptionsExt;
             let write_result = fs::OpenOptions::new()
                 .write(true) // agyis: no-mutant
                 .create_new(true) // agyis: no-mutant
+                .mode(0o600) // agyis: no-mutant
                 .open(&temp_path) // agyis: no-mutant
                 .and_then(|mut f| {
                     use std::io::Write;
@@ -368,8 +374,159 @@ pub fn open_progress_window(app: tauri::AppHandle, gid: String) -> Result<(), St
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PostQueueAction {
+    Quit,
+    Sleep,
+    Shutdown,
+}
+
+pub(crate) fn build_post_queue_command(
+    action: PostQueueAction,
+) -> Option<(&'static str, &'static [&'static str])> {
+    match action {
+        PostQueueAction::Quit => None,
+        PostQueueAction::Sleep => {
+            #[cfg(target_os = "linux")]
+            {
+                Some(("systemctl", &["suspend"]))
+            }
+            #[cfg(target_os = "macos")]
+            {
+                Some(("pmset", &["sleepnow"]))
+            }
+            #[cfg(target_os = "windows")]
+            {
+                Some(("rundll32.exe", &["powrprof.dll,SetSuspendState", "0,1,0"]))
+            }
+            #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+            {
+                None
+            }
+        }
+        PostQueueAction::Shutdown => {
+            #[cfg(target_os = "linux")]
+            {
+                Some(("systemctl", &["poweroff"]))
+            }
+            #[cfg(target_os = "macos")]
+            {
+                Some((
+                    "osascript",
+                    &["-e", "tell app \"System Events\" to shut down"],
+                ))
+            }
+            #[cfg(target_os = "windows")]
+            {
+                Some(("shutdown", &["/s", "/t", "0"]))
+            }
+            #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+            {
+                None
+            }
+        }
+    }
+}
+
+fn sanitize_command_output(raw: &[u8], max_chars: usize) -> String {
+    let collapsed = String::from_utf8_lossy(raw)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if collapsed.chars().count() <= max_chars {
+        return collapsed;
+    }
+    let truncated: String = collapsed.chars().take(max_chars).collect();
+    format!("{}...", truncated)
+}
+
+#[tauri::command]
+pub async fn execute_post_queue_action(
+    app: tauri::AppHandle,
+    action: PostQueueAction,
+) -> Result<(), String> {
+    if action == PostQueueAction::Quit {
+        app.exit(0);
+        return Ok(());
+    }
+
+    let (program, args) = build_post_queue_command(action)
+        .ok_or_else(|| "Unsupported platform for this post-queue action".to_string())?;
+    let action_name = match action {
+        PostQueueAction::Quit => "quit",
+        PostQueueAction::Sleep => "sleep",
+        PostQueueAction::Shutdown => "shutdown",
+    };
+
+    tauri::async_runtime::spawn_blocking(move || {
+        let run_command = |bin: &str| {
+            let mut cmd = std::process::Command::new(bin);
+            cmd.args(args);
+            #[cfg(target_os = "windows")]
+            {
+                use std::os::windows::process::CommandExt;
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                cmd.creation_flags(CREATE_NO_WINDOW);
+            }
+            cmd.output()
+        };
+
+        let output = match run_command(program) {
+            Ok(out) => out,
+            Err(err) if cfg!(target_os = "linux") && err.kind() == std::io::ErrorKind::NotFound => {
+                run_command("/usr/bin/systemctl").map_err(|fallback_err| {
+                    format!("Failed to invoke systemctl: {}", fallback_err)
+                })?
+            }
+            Err(err) => return Err(format!("Failed to invoke {}: {}", program, err)),
+        };
+
+        if output.status.success() {
+            Ok(())
+        } else {
+            const MAX_ERR_CHARS: usize = 256;
+            let stderr = sanitize_command_output(&output.stderr, MAX_ERR_CHARS);
+            let stdout = sanitize_command_output(&output.stdout, MAX_ERR_CHARS);
+            let detail = if !stderr.is_empty() {
+                stderr
+            } else if !stdout.is_empty() {
+                stdout
+            } else {
+                format!("exit status {}", output.status)
+            };
+            Err(format!(
+                "Failed to run {} action ({}): {}",
+                action_name, program, detail
+            ))
+        }
+    })
+    .await
+    .map_err(|err| format!("Post-queue action task failed: {}", err))?
+}
+
+const RAISE_WINDOW_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(1500);
+static LAST_RAISE_WINDOW: std::sync::Mutex<Option<std::time::Instant>> =
+    std::sync::Mutex::new(None);
+
+fn should_allow_raise_window(now: std::time::Instant) -> bool {
+    let Ok(mut guard) = LAST_RAISE_WINDOW.lock() else {
+        return true;
+    };
+    if let Some(prev) = *guard {
+        if now.saturating_duration_since(prev) < RAISE_WINDOW_DEBOUNCE {
+            return false;
+        }
+    }
+    *guard = Some(now);
+    true
+}
+
 #[tauri::command]
 pub fn raise_window(app_handle: tauri::AppHandle) {
+    if !should_allow_raise_window(std::time::Instant::now()) {
+        return;
+    }
     activate_app_window(&app_handle);
 }
 
@@ -597,7 +754,10 @@ pub(crate) fn ensure_linux_desktop_window_rules(enable_kwin_focus_rule: bool) {
         let system_dirs = system_xdg_data_dirs();
         let exec_path = std::env::var_os("APPIMAGE")
             .filter(|v| !v.is_empty())
-            .map(std::path::PathBuf::from)
+            .and_then(|v| {
+                let candidate = std::path::PathBuf::from(v);
+                crate::native_messaging::validate_appimage_path(&candidate)
+            })
             .or_else(|| std::env::current_exe().ok());
 
         let desktop_changed = sync_linux_user_desktop_entry(
@@ -715,7 +875,13 @@ pub(crate) fn show_or_activate_main_window(app: &tauri::AppHandle) {
 }
 
 pub(crate) fn setup_tray(app: &mut tauri::App) -> tauri::Result<tauri::tray::TrayIcon<tauri::Wry>> {
-    let status_i = MenuItem::with_id(app, "status", "Purrfect DL — Ready", false, None::<&str>)?;
+    let status_i = MenuItem::with_id(
+        app,
+        "status",
+        "Purrfect Download Manager — Ready",
+        false,
+        None::<&str>,
+    )?;
     app.manage(TrayStatusItem(status_i.clone()));
     let show_i = MenuItem::with_id(app, "show", "Open Dashboard", true, None::<&str>)?;
     let new_download_i =
@@ -735,14 +901,14 @@ pub(crate) fn setup_tray(app: &mut tauri::App) -> tauri::Result<tauri::tray::Tra
     let start_on_boot_i = CheckMenuItem::with_id(
         app,
         "start-on-boot",
-        "Start on Boot",
+        "Launch at Startup",
         true,
         is_autostart,
         None::<&str>,
     )?;
     app.manage(TrayStartOnBootItem(start_on_boot_i.clone()));
 
-    let quit_i = MenuItem::with_id(app, "quit", "Exit", true, None::<&str>)?;
+    let quit_i = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
     let separator = PredefinedMenuItem::separator(app)?;
 
     let menu = Menu::with_items(
@@ -1027,5 +1193,91 @@ mod tests {
         assert!(validate_progress_gid("abc-def").is_err());
         assert!(validate_progress_gid("xyz123").is_err());
         assert!(validate_progress_gid("abcd ").is_err());
+    }
+
+    #[test]
+    fn test_post_queue_action_deserialize() {
+        let quit: PostQueueAction = serde_json::from_str("\"quit\"").unwrap();
+        let sleep: PostQueueAction = serde_json::from_str("\"sleep\"").unwrap();
+        let shutdown: PostQueueAction = serde_json::from_str("\"shutdown\"").unwrap();
+        assert_eq!(quit, PostQueueAction::Quit);
+        assert_eq!(sleep, PostQueueAction::Sleep);
+        assert_eq!(shutdown, PostQueueAction::Shutdown);
+        assert!(serde_json::from_str::<PostQueueAction>("\"notify\"").is_err());
+        assert!(serde_json::from_str::<PostQueueAction>("\"SHUTDOWN\"").is_err());
+    }
+
+    #[test]
+    fn test_build_post_queue_command() {
+        assert_eq!(build_post_queue_command(PostQueueAction::Quit), None);
+
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!(
+                build_post_queue_command(PostQueueAction::Sleep),
+                Some(("systemctl", &["suspend"][..]))
+            );
+            assert_eq!(
+                build_post_queue_command(PostQueueAction::Shutdown),
+                Some(("systemctl", &["poweroff"][..]))
+            );
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            assert_eq!(
+                build_post_queue_command(PostQueueAction::Sleep),
+                Some(("pmset", &["sleepnow"][..]))
+            );
+            assert_eq!(
+                build_post_queue_command(PostQueueAction::Shutdown),
+                Some((
+                    "osascript",
+                    &["-e", "tell app \"System Events\" to shut down"][..]
+                ))
+            );
+        }
+
+        #[cfg(target_os = "windows")]
+        {
+            assert_eq!(
+                build_post_queue_command(PostQueueAction::Sleep),
+                Some((
+                    "rundll32.exe",
+                    &["powrprof.dll,SetSuspendState", "0,1,0"][..]
+                ))
+            );
+            assert_eq!(
+                build_post_queue_command(PostQueueAction::Shutdown),
+                Some(("shutdown", &["/s", "/t", "0"][..]))
+            );
+        }
+    }
+
+    #[test]
+    fn test_sanitize_command_output_collapses_and_bounds() {
+        let short = sanitize_command_output(b"  permission\n\tdenied\nby polkit  ", 256);
+        assert_eq!(short, "permission denied by polkit");
+
+        let long_input = "a".repeat(300);
+        let bounded = sanitize_command_output(long_input.as_bytes(), 256);
+        assert_eq!(bounded.len(), 259);
+        assert!(bounded.ends_with("..."));
+    }
+
+    #[test]
+    fn test_raise_window_debounce() {
+        let base = std::time::Instant::now();
+        {
+            let mut guard = LAST_RAISE_WINDOW.lock().unwrap();
+            *guard = None;
+        }
+        assert!(should_allow_raise_window(base));
+        assert!(!should_allow_raise_window(
+            base + std::time::Duration::from_millis(500)
+        ));
+        assert!(should_allow_raise_window(
+            base + RAISE_WINDOW_DEBOUNCE + std::time::Duration::from_millis(1)
+        ));
     }
 }

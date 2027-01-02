@@ -43,12 +43,19 @@ export function hasTauriIpc(): boolean {
 }
 
 /**
- * Returns true on Windows user agents / platforms.
+ * Returns true when running inside Tauri's `"main"` window (or when window
+ * metadata is absent in legacy test mocks). Returns false outside Tauri or
+ * inside secondary windows such as `"progress-*"` that lack main-window
+ * capabilities like `autostart:default`.
  */
-export function isWindows(): boolean {
-  if (typeof navigator === 'undefined') return false;
-  const platform = (navigator as Navigator & { userAgentData?: { platform?: string } }).userAgentData?.platform || navigator.platform || '';
-  return /win/i.test(platform) || /windows/i.test(navigator.userAgent);
+export function isMainTauriWindow(): boolean {
+  if (!isTauri()) return false;
+  const label = (
+    window as unknown as {
+      __TAURI_INTERNALS__?: { metadata?: { currentWindow?: { label?: string } } };
+    }
+  ).__TAURI_INTERNALS__?.metadata?.currentWindow?.label;
+  return label === undefined || label === 'main';
 }
 
 /**
@@ -155,21 +162,23 @@ export async function fetchPublicUrl(request: PublicUrlRequest): Promise<PublicU
   };
 }
 
+export function canOpenProgressWindow(gid: string): boolean {
+  const trimmed = gid.trim();
+  if (!trimmed || trimmed.startsWith('ytdlp:')) return false;
+  return /^[0-9a-fA-F]{1,64}$/.test(trimmed);
+}
+
 export async function openProgressWindow(gid: string): Promise<void> {
   if (!isTauri()) return;
   const trimmed = gid.trim();
   if (!trimmed) return;
+  if (!canOpenProgressWindow(trimmed)) {
+    throw new Error('Standalone progress window is only available for direct downloads.');
+  }
   await invoke<void>('open_progress_window', { gid: trimmed });
 }
 
 export async function getNativeMessagingStatus(): Promise<NativeMessagingStatus | null> {
   if (!isTauri()) return null;
   return invoke<NativeMessagingStatus>('get_native_messaging_status');
-}
-
-export async function registerNativeMessagingOrigins(origins: string[]): Promise<string[]> {
-  if (!isTauri()) {
-    throw new Error('Native messaging registration requires the Tauri desktop runtime.');
-  }
-  return invoke<string[]>('register_native_messaging_origins', { origins });
 }

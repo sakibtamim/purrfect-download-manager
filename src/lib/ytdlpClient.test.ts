@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { ytdlpClient, downloadMediaStream, isDirectHttp, groupAudioTracksByLanguage, RawFormat } from './ytdlpClient';
+import { ytdlpClient, downloadMediaStream, cancelSidecarTask, isDirectHttp, getStreamProtocol, parseYtdlpProgressLine, RawFormat } from './ytdlpClient';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 
@@ -306,6 +306,75 @@ describe('ytdlpClient.extractVideoInfo', () => {
   });
 });
 
+describe('getStreamProtocol and parseYtdlpProgressLine', () => {
+  it('classifies http, hls, and dash protocols accurately', () => {
+    expect(getStreamProtocol({ url: 'https://cdn.example.com/video.mp4', protocol: 'https' })).toBe('http');
+    expect(getStreamProtocol({ url: 'https://cdn.example.com/master.m3u8', protocol: 'm3u8_native' })).toBe('hls');
+    expect(getStreamProtocol({ url: 'https://cdn.example.com/manifest.mpd', protocol: 'http_dash_segments' })).toBe('dash');
+    expect(getStreamProtocol({ url: 'https://cdn.example.com/manifest.mpd?alt=x.m3u8', protocol: 'https' })).toBe('dash');
+    expect(getStreamProtocol({ url: 'javascript:alert(1)', protocol: 'https' })).toBeNull();
+  });
+
+  it('parses structured PDM_PROGRESS lines', () => {
+    expect(parseYtdlpProgressLine('PDM_PROGRESS:1024|4096|4200|512.4| 25.0%')).toEqual({
+      downloadedBytes: 1024,
+      totalBytes: 4096,
+      speedBytesPerSec: 512,
+      percent: 25,
+    });
+    expect(parseYtdlpProgressLine('PDM_PROGRESS:500|NA|2000|NA|NA')).toEqual({
+      downloadedBytes: 500,
+      totalBytes: 2000,
+    });
+    expect(parseYtdlpProgressLine('[download] Destination: out.mp4')).toBeNull();
+  });
+
+  it('falls back to HLS/DASH formats when no direct HTTP formats exist', async () => {
+    vi.mocked(invoke).mockResolvedValueOnce(
+      JSON.stringify({
+        title: 'Live Replay',
+        duration: 120,
+        formats: [
+          {
+            format_id: 'hls-1080',
+            url: 'https://cdn.example.com/live/1080.m3u8',
+            protocol: 'm3u8_native',
+            vcodec: 'avc1',
+            acodec: 'mp4a',
+            width: 1920,
+            height: 1080,
+            tbr: 2500,
+          },
+          {
+            format_id: 'dash-720',
+            url: 'https://cdn.example.com/live/720.mpd',
+            protocol: 'http_dash_segments',
+            vcodec: 'avc1',
+            acodec: 'mp4a',
+            width: 1280,
+            height: 720,
+            tbr: 1500,
+          },
+        ],
+      })
+    );
+
+    const info = await ytdlpClient.extractVideoInfo('https://example.com/live/replay');
+    expect(info.formats).toHaveLength(2);
+    expect(info.formats[0].format_id).toBe('hls-1080');
+    expect(info.formats[0].streamProtocol).toBe('hls');
+    expect(info.formats[1].format_id).toBe('dash-720');
+    expect(info.formats[1].streamProtocol).toBe('dash');
+    expect(info.url).toBe('https://cdn.example.com/live/1080.m3u8');
+  });
+
+  it('calls cancel_sidecar_task with taskId', async () => {
+    vi.mocked(invoke).mockResolvedValueOnce(true);
+    await expect(cancelSidecarTask('task-123')).resolves.toBe(true);
+    expect(invoke).toHaveBeenCalledWith('cancel_sidecar_task', { taskId: 'task-123' });
+  });
+});
+
 describe('ytdlpClient.downloadMediaStream', () => {
   beforeEach(() => {
     vi.clearAllMocks();
@@ -514,153 +583,5 @@ describe('ytdlpClient.downloadMediaStream', () => {
     expect(info.formats[0].format_id).toBe('f-4k-note');
     expect(info.formats[1].format_id).toBe('f-width-only');
     expect(info.formats[2].format_id).toBe('f-720-note');
-  });
-});
-
-describe('multi-language audio track discovery & grouping', () => {
-  beforeEach(() => {
-    vi.restoreAllMocks();
-  });
-
-  it('groups best stream per language, preferring m4a/aac over opus and original over dubbed', () => {
-    const rawFormats: RawFormat[] = [
-      {
-        format_id: '251-hi',
-        ext: 'webm',
-        vcodec: 'none',
-        acodec: 'opus',
-        abr: 160,
-        language: 'hi-IN',
-        language_preference: 10,
-        format_note: 'medium, original',
-        protocol: 'https',
-        url: 'https://audio.example.com/hi.opus',
-        filesize: 20_000_000,
-      },
-      {
-        format_id: '140-hi',
-        ext: 'm4a',
-        vcodec: 'none',
-        acodec: 'mp4a.40.2',
-        abr: 128,
-        language: 'hi',
-        language_preference: 10,
-        format_note: 'medium, original',
-        protocol: 'https',
-        url: 'https://audio.example.com/hi.m4a',
-        filesize: 15_000_000,
-      },
-      {
-        format_id: '140-en-dubbed',
-        ext: 'm4a',
-        vcodec: 'none',
-        acodec: 'mp4a.40.2',
-        abr: 128,
-        language: 'en-US',
-        language_preference: -10,
-        format_note: 'medium, dubbed',
-        protocol: 'https',
-        url: 'https://audio.example.com/en-dubbed.m4a',
-        filesize: 14_000_000,
-      },
-      {
-        format_id: '251-bn',
-        ext: 'webm',
-        vcodec: 'none',
-        acodec: 'opus',
-        abr: 130,
-        language: 'bn',
-        language_preference: 0,
-        format_note: 'medium',
-        protocol: 'https',
-        url: 'https://audio.example.com/bn.opus',
-        filesize: 16_000_000,
-      },
-    ];
-
-    const tracks = groupAudioTracksByLanguage(rawFormats);
-    expect(tracks).toHaveLength(3);
-
-    // Primary track is Hindi (language_preference 10, original), picking m4a over opus
-    expect(tracks[0]).toMatchObject({
-      format_id: '140-hi',
-      url: 'https://audio.example.com/hi.m4a',
-      ext: 'm4a',
-      language: 'hi',
-      iso639_2: 'hin',
-      label: 'Hindi',
-      isDefault: true,
-    });
-
-    // Bengali (language_preference 0) comes before dubbed English (-10)
-    expect(tracks[1]).toMatchObject({
-      format_id: '251-bn',
-      language: 'bn',
-      iso639_2: 'ben',
-      label: 'Bengali',
-      isDefault: false,
-    });
-
-    // Dubbed English is last
-    expect(tracks[2]).toMatchObject({
-      format_id: '140-en-dubbed',
-      language: 'en',
-      iso639_2: 'eng',
-      label: 'English',
-      isDefault: false,
-      isDubbed: true,
-    });
-  });
-
-  it('extractVideoInfo preserves Hindi single-track metadata and multi-track total byte sizes', async () => {
-    const mockOutput = {
-      code: 0,
-      stdout: JSON.stringify({
-        title: 'The Roundup (Hindi)',
-        formats: [
-          {
-            format_id: '137',
-            resolution: '1920x1080',
-            width: 1920,
-            height: 1080,
-            vcodec: 'avc1.640028',
-            acodec: 'none',
-            protocol: 'https',
-            url: 'https://video.example.com/137.mp4',
-            filesize: 500_000_000,
-          },
-          {
-            format_id: '140-hi',
-            ext: 'm4a',
-            vcodec: 'none',
-            acodec: 'mp4a.40.2',
-            abr: 128,
-            language: 'hi',
-            language_preference: 0,
-            protocol: 'https',
-            url: 'https://audio.example.com/140-hi.m4a',
-            filesize: 50_000_000,
-          },
-        ],
-      }),
-      stderr: '',
-    };
-
-    vi.mocked(invoke).mockResolvedValue(mockOutput.stdout);
-
-    const info = await ytdlpClient.extractVideoInfo('https://www.youtube.com/watch?v=roundup-hi');
-    const f137 = info.formats.find((f) => f.format_id === '137');
-
-    expect(f137).toBeDefined();
-    expect(f137?.videoFileSize).toBe(500_000_000);
-    expect(f137?.fileSize).toBe(550_000_000);
-    expect(f137?.audioUrl).toBe('https://audio.example.com/140-hi.m4a');
-    expect(f137?.audioTracks).toHaveLength(1);
-    expect(f137?.audioTracks?.[0]).toMatchObject({
-      language: 'hi',
-      iso639_2: 'hin',
-      label: 'Hindi',
-      isDefault: true,
-    });
   });
 });

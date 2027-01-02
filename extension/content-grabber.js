@@ -3,7 +3,19 @@
   if (global.__pdmContentGrabberLoaded) return;
   global.__pdmContentGrabberLoaded = true;
 
-  const { resolveHttpUrl, extractFilenameFromUrl } = global.__pdmContent;
+  const contentApi = global.__pdmContent || {};
+  const baseHref = () => (typeof window !== "undefined" ? window.location.href : undefined);
+  const resolveHttpUrl = typeof contentApi.resolveHttpUrl === "function" ? contentApi.resolveHttpUrl : (rawUrl) => {
+    if (!rawUrl || typeof rawUrl !== "string" || !rawUrl.trim()) return null;
+    try { const p = new URL(rawUrl.trim(), baseHref()); return p.protocol === "http:" || p.protocol === "https:" ? p.href : null; } catch { return null; }
+  };
+  const extractFilenameFromUrl = typeof contentApi.extractFilenameFromUrl === "function" ? contentApi.extractFilenameFromUrl : (rawUrl) => {
+    if (!rawUrl || typeof rawUrl !== "string") return null;
+    try {
+      const seg = new URL(rawUrl, baseHref()).pathname.split("/").pop() || "";
+      try { return decodeURIComponent(seg) || null; } catch { return seg || null; }
+    } catch { return null; }
+  };
 
   const MAX_EXTRACTED_URLS = 100;
   const MAX_MUTED_HOSTS = 200;
@@ -12,27 +24,20 @@
   const YT_PREVIEW_SELECTORS =
     "ytd-video-preview, #inline-preview-player, ytd-moving-thumbnail-renderer, ytd-thumbnail, #video-preview";
   const LITERAL_URL_REGEX = /https?:\/\/[^\s<>"'`)\]]+/gi;
-
   const DOWNLOADABLE_EXT_REGEX =
-    /\.(?:7z|apk|appimage|avi|bz2|csv|deb|dmg|doc|docx|epub|exe|flac|gz|iso|m4a|m4v|mkv|mov|mp3|mp4|msi|ogg|opus|pdf|pkg|ppt|pptx|rar|rpm|tar|tgz|torrent|wav|webm|xls|xlsx|xz|zip)(?:$|[?#])/i;
+    /\.(?:7z|apk|appimage|avi|bat|bz2|chm|cmd|csv|deb|desktop|dmg|doc|docm|docx|epub|exe|flac|gz|hta|img|inf|iso|jar|js|jse|lnk|m4a|m4v|mkv|mov|mp3|mp4|msi|msix|ogg|opus|pdf|pkg|ppt|pptm|pptx|ps1|rar|reg|rpm|scr|sh|tar|tgz|torrent|url|vbs|vhd|vhdx|wav|webm|webloc|wsf|xls|xlsm|xlsx|xz|zip)(?:$|[?#])/i;
+  const RISKY_EXECUTABLE_EXTS = new Set(["exe", "msi", "msix", "msp", "com", "scr", "pif", "apk", "dmg", "pkg", "deb", "rpm", "appimage", "run", "bin"]);
+  const RISKY_SCRIPT_EXTS = new Set(["bat", "cmd", "ps1", "psm1", "vbs", "vbe", "js", "jse", "wsf", "wsh", "hta", "sh", "bash", "zsh", "csh", "py", "rb", "pl"]);
+  const RISKY_SHORTCUT_EXTS = new Set(["lnk", "url", "desktop", "webloc", "applescript", "scpt", "reg", "inf"]);
+  const RISKY_DISK_OR_DOC_EXTS = new Set(["iso", "img", "vhd", "vhdx", "vmdk", "docm", "xlsm", "pptm", "chm", "jar"]);
+  const DECOY_EXTS = new Set(["pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "rtf", "jpg", "jpeg", "png", "gif", "webp", "svg", "mp3", "mp4", "avi", "mkv", "zip", "rar", "7z"]);
   const VIDEO_EXT_REGEX = /\.(?:avi|m4v|mkv|mov|mp4|ogv|webm)(?:$|[?#])/i;
   const AUDIO_EXT_REGEX = /\.(?:aac|flac|m4a|mp3|ogg|opus|wav)(?:$|[?#])/i;
   const DIRECT_MEDIA_URL_EXT_REGEX =
     /\.(?:mp4|mkv|webm|mov|avi|flv|wmv|m4v|mp3|m4a|aac|ogg|opus|flac|wav|m3u8|mpd)(?:$|[?#])/i;
   const YTDLP_HOSTS = [
-    "facebook.com",
-    "fb.watch",
-    "youtube.com",
-    "youtu.be",
-    "instagram.com",
-    "tiktok.com",
-    "x.com",
-    "twitter.com",
-    "reddit.com",
-    "v.redd.it",
-    "vimeo.com",
-    "dailymotion.com",
-    "twitch.tv",
+    "facebook.com", "fb.watch", "youtube.com", "youtu.be", "instagram.com", "tiktok.com",
+    "x.com", "twitter.com", "reddit.com", "v.redd.it", "vimeo.com", "dailymotion.com", "twitch.tv",
   ];
   const POST_CONTAINER_SELECTORS =
     'article, [role="article"], [data-testid="tweet"], ytd-reel-video-renderer, shreddit-post';
@@ -104,6 +109,53 @@
     return rawUrl.replace(/[.,;:!?)'"\]]+$/, "");
   }
 
+  const FORMAT_AND_BIDI_REGEX = /[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff\p{Cf}]+/gu;
+  const isStyleHidden = (s) =>
+    Boolean(s && (s.display === "none" || s.visibility === "hidden" || s.visibility === "collapse" || parseFloat(s.opacity) === 0));
+  const isElementVisible =
+    typeof contentApi.isElementVisible === "function"
+      ? contentApi.isElementVisible
+      : (el) => {
+          if (!el || el.hidden || el.getAttribute?.("aria-hidden") === "true") return false;
+          if (typeof el.checkVisibility === "function") {
+            try { if (!el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })) return false; } catch { /* ignore */ }
+          }
+          if (isStyleHidden(el.style)) return false;
+          if (typeof window !== "undefined" && typeof window.getComputedStyle === "function") {
+            try { if (isStyleHidden(window.getComputedStyle(el))) return false; } catch { /* ignore */ }
+          }
+          if (typeof el.getBoundingClientRect === "function") {
+            try { const r = el.getBoundingClientRect(); if (r && typeof r.width === "number" && r.width <= 0 && r.height <= 0) return false; } catch { /* ignore */ }
+          }
+          return true;
+        };
+
+  function collectExtRiskReasons(rawCandidate, targetSet) {
+    if (!rawCandidate || typeof rawCandidate !== "string") return;
+    const base = (rawCandidate.split(/[/\\]/).pop() || "").split(/[?#]/)[0]
+      .replace(FORMAT_AND_BIDI_REGEX, "").trim().replace(/[.\s]+$/, "").toLowerCase();
+    const parts = base.split(".").filter(Boolean);
+    if (parts.length < 2) return;
+    const lastExt = parts[parts.length - 1];
+    const prevExt = parts.length >= 3 ? parts[parts.length - 2] : "";
+    const category = RISKY_EXECUTABLE_EXTS.has(lastExt) ? "executable"
+      : RISKY_SCRIPT_EXTS.has(lastExt) ? "script"
+      : RISKY_SHORTCUT_EXTS.has(lastExt) ? "shortcut"
+      : RISKY_DISK_OR_DOC_EXTS.has(lastExt) ? "disk-image-or-macro" : "";
+    if (!category) return;
+    targetSet.add(category);
+    if (prevExt && DECOY_EXTS.has(prevExt)) targetSet.add("double-extension");
+  }
+
+  function classifyRiskyUrl(rawUrl, filenameHint) {
+    const reasons = new Set();
+    if (filenameHint && typeof filenameHint === "string") collectExtRiskReasons(filenameHint, reasons);
+    const urlFilename = extractFilenameFromUrl(rawUrl);
+    if (urlFilename) collectExtRiskReasons(urlFilename, reasons);
+    const list = Array.from(reasons);
+    return { risky: list.length > 0, riskReasons: list };
+  }
+
   function addUniqueUrl(list, seen, rawUrl, filenameHint) {
     if (list.length >= MAX_EXTRACTED_URLS) return false;
     const resolved = resolveHttpUrl(rawUrl);
@@ -113,7 +165,13 @@
       (typeof filenameHint === "string" && filenameHint.trim()) ||
       extractFilenameFromUrl(resolved) ||
       "";
-    list.push({ url: resolved, filename });
+    const risk = classifyRiskyUrl(resolved, filename);
+    const entry = { url: resolved, filename };
+    if (risk.risky) {
+      entry.risky = true;
+      entry.riskReasons = risk.riskReasons;
+    }
+    list.push(entry);
     return true;
   }
 
@@ -154,7 +212,7 @@
       if (rootEl) {
         if (typeof rootEl.closest === "function") {
           const ancestorAnchor = rootEl.closest("a[href]");
-          if (ancestorAnchor) {
+          if (ancestorAnchor && isElementVisible(ancestorAnchor)) {
             addUniqueUrl(
               urls,
               seen,
@@ -167,6 +225,7 @@
           for (const anchor of rootEl.querySelectorAll("a[href]")) {
             if (urls.length >= MAX_EXTRACTED_URLS) break;
             if (!elementIntersectsRange(range, anchor)) continue;
+            if (!isElementVisible(anchor)) continue;
             addUniqueUrl(
               urls,
               seen,
@@ -626,23 +685,34 @@
         (typeof filenameHint === "string" && filenameHint.trim()) ||
         extractFilenameFromUrl(resolved) ||
         "";
-      items.push({ url: resolved, filename, kind: classifyLinkKind(resolved, kindHint) });
+      const risk = classifyRiskyUrl(resolved, filename);
+      const entry = { url: resolved, filename, kind: classifyLinkKind(resolved, kindHint) };
+      if (risk.risky) {
+        entry.risky = true;
+        entry.riskReasons = risk.riskReasons;
+      }
+      items.push(entry);
     };
 
     if (typeof document.querySelectorAll !== "function") return items;
 
     for (const video of document.querySelectorAll("video")) {
       if (items.length >= MAX_EXTRACTED_URLS) break;
+      if (!isElementVisible(video)) continue;
       const direct = resolveMediaSource(video);
       if (direct) pushItem(direct, "video", "");
     }
     for (const audio of document.querySelectorAll("audio")) {
       if (items.length >= MAX_EXTRACTED_URLS) break;
+      if (!isElementVisible(audio)) continue;
       const direct = resolveMediaSource(audio);
       if (direct) pushItem(direct, "audio", "");
     }
     for (const source of document.querySelectorAll("source[src]")) {
       if (items.length >= MAX_EXTRACTED_URLS) break;
+      const parentMedia =
+        typeof source.closest === "function" ? source.closest("video, audio") : source.parentElement;
+      if (parentMedia && !isElementVisible(parentMedia)) continue;
       const typeAttr = (source.getAttribute("type") || "").toLowerCase();
       const hint = typeAttr.startsWith("video/")
         ? "video"
@@ -653,6 +723,7 @@
     }
     for (const anchor of document.querySelectorAll("a[href]")) {
       if (items.length >= MAX_EXTRACTED_URLS) break;
+      if (!isElementVisible(anchor)) continue;
       const rawHref = anchor.getAttribute("href") || anchor.href;
       const resolved = resolveHttpUrl(rawHref);
       if (!resolved) continue;
@@ -672,6 +743,8 @@
     getCurrentHost,
     clamp,
     sendMessageAsync,
+    isElementVisible,
+    classifyRiskyUrl,
     extractUrlsFromSelection,
     isYtDlpSiteHost,
     isYtDlpPageUrl,

@@ -14,10 +14,14 @@ Purrfect Download Manager is a cross-platform desktop application designed for h
 
 ### Core Transfer Engine
 * **Multi-Connection Acceleration**: Utilizes `aria2` to dynamically segment files and establish multiple parallel connections per server for maximum bandwidth utilization.
-* **Global Speed Limiter**: Configure maximum download speeds directly from the dashboard header to conserve network bandwidth.
+* **Global & Per-Download Speed Limits**: Configure global or per-task download speed caps plus queue priority reordering (`Move to Top/Up/Down/Bottom`).
+* **Expired-Link Recovery**: Refresh download addresses on paused/waiting (`changeUri`) or error/removed tasks (preserving `.aria2` partial chunks) with cross-origin credential stripping.
+* **Multi-URL Paste & Queue Import/Export**: Paste multiple URLs or import/export `.txt`/`.json` queues directly into the batch queue modal via hardened native Rust dialogs.
+* **Post-Queue Actions & Time-of-Day Scheduler**: Run `notify`, `quit`, `sleep`, or `shutdown` when the queue drains (20s safety countdown, error skip for power actions), and enforce local wall-clock bandwidth schedules from Rust (survives hidden tray throttling and engine restarts).
+* **HTTP/HTTPS Proxy Routing**: Configure ordered per-domain rules (`direct` / `pool` / proxy) with `0600` credential storage and an authenticated loopback forwarder for `aria2c`. *(SOCKS5 upstream support and OS keychain storage are planned/gated on optional dependencies.)*
 * **Persistent Session State**: Active download queues and session metadata automatically persist to disk, resuming seamlessly across application restarts.
-* **Collision-Safe Renaming**: Detects duplicate filenames on disk and applies collision-resistant numbering (`(1)`, `(2)`, etc.) before writes occur.
-* **Safe Deep Deletion**: Remove completed or cancelled tasks from download history, with optional physical file deletion that safely removes primary files, companion streams, control files (`.aria2`), and isolated multi-file directories.
+* **Collision-Safe Renaming, Templates & Duplicate Detection**: Apply safe filename templates (`{name}`, `{ext}`, `{domain}`, `{category}`, `{date}`, `{resolution}`), detect duplicate URL/size transfers with Rename / Replace List Entry / Reveal options, and apply collision-resistant numbering (`(1)`, `(2)`, etc.).
+* **Safe Deep Deletion & Auto-Category Routing**: Route downloads automatically by domain, extension, or category folder (`Software`, `Media`, `Documents`, `Archives`, `Other`) with scoped deletion protecting primary files, companion streams, control files (`.aria2`), and configured category roots.
 
 ### Multi-Drive & Storage Management
 * **Dynamic Drive Discovery**: Automatically probes mounted physical storage volumes on Linux (`/mnt/*`, `/run/media/*`, `$HOME`, `/`), Windows drive letters (`C:\`, `D:\`), and macOS volumes (`/Volumes/*`).
@@ -26,16 +30,18 @@ Purrfect Download Manager is a cross-platform desktop application designed for h
 * **Folder Picker Breakout**: Automatically seeds folder dialogs with the target drive's path (`defaultPath`), eliminating the `$HOME` folder trap on desktop portal dialogs.
 
 ### Media Extraction & Web Tools
-* **Stream Extraction**: Paste media links from supported platforms into Web Tools; PDM invokes `yt-dlp` to resolve direct media streams.
-* **Adaptive Stream Multiplexing**: Automatically detects separate high-definition video and audio tracks, downloads them concurrently via `aria2`, and multiplexes them into `.mp4` containers via bundled `ffmpeg`.
-* **Site Asset Grabber**: Crawls web pages directly through native desktop HTTP channels to extract downloadable media, documents, and archives for batch queuing.
+* **Stream Extraction & Native HLS/DASH**: Paste media or `.m3u8`/`.mpd` manifest links; PDM resolves direct streams or downloads adaptive HLS/DASH via `yt-dlp` with live progress, stall watchdog, cancel/exit cleanup, and `.part` fragment cleanup.
+* **Adaptive Stream Multiplexing & Subtitles**: Automatically detects separate video/audio tracks and manual/auto subtitles, downloading sidecar `.srt`/`.vtt` files or embedding subtitles (`mov_text`/`webvtt`/`srt`) and metadata via bundled `ffmpeg`.
+* **Opt-In Playlist & Channel Queue Picker**: Detect playlist/channel URLs and extract up to 200 items with `--flat-playlist`, quality presets, and bounded concurrent queueing.
+* **Web Link Scanning (via Browser Extension)**: Scan downloadable media, documents, and archives from the active browser tab using the companion browser extension and queue them into PDM.
 
 ### Desktop & OS Integration
+* **Customizable Keyboard Shortcuts & Command Palette**: Cross-platform `Ctrl/Cmd+K` Command Palette, `Ctrl/Cmd+N` New Download, `Ctrl/Cmd+F` Search, `Space` Pause/Resume, `Delete` confirm-delete dialog, and layered `Escape`, with an in-app keycap recorder to rebind shortcuts.
+* **Pinned Settings Sub-Tabs & Friendly Advanced View**: Settings are organized into **5 pinned sub-tabs** (`General`, `Downloads`, `Network`, `Extension`, `Advanced`). The Advanced tab shows friendly engine status and companion binary summaries (`aria2c`/`yt-dlp`/`ffmpeg`/`node`) with raw endpoints and file paths hidden behind technical toggles, alongside a read-only PDM release check and an optional SHA-256-verified managed `yt-dlp` updater that leaves system packages untouched. *(Binary PDM self-update, clipboard monitor, and BitTorrent/magnet support remain deferred.)*
 * **Taskbar Progress Indicator**: Reflects active queue progress, pause states, and error alerts directly on the native OS taskbar and dock icons.
 * **System Tray Service**: Runs quietly in the background with a live tray menu displaying transfer rates, queue counts, and quick pause/resume controls. Closing the main window cleanly minimizes to tray.
 * **Slide-Over Inspector**: Slide-over drawer providing chunk visualization, transfer metrics, connection statuses, and one-click file reveal in your system file manager (Explorer, Finder, xdg-open).
 * **Dual Layout Options**: High-density tabular view with zero horizontal scrolling (optimized for viewports down to `700×450`, default `920×560`) and a grid card view.
-* **Google Safe Browsing**: Optional automated threat inspection against Google Safe Browsing APIs before download staging.
 * **Desktop Notifications**: System notifications for completed, failed, or staged downloads requiring operator confirmation.
 
 ### Companion Browser Extension
@@ -51,9 +57,9 @@ Purrfect Download Manager is a cross-platform desktop application designed for h
 * **Mandatory Ephemeral Tokens**: Secures all Aria2 JSON-RPC communication behind high-entropy, per-session authentication secrets (`--rpc-secret`).
 * **Zero Wildcard CORS**: Aria2 RPC daemon restricts origin permissions; webview communication routes over native Rust sockets via `@tauri-apps/plugin-http` to shield the RPC port from browser web pages.
 * **Native Messaging Extension Bridge**: The companion extension connects strictly via browser Native Messaging (`com.purrfectsoftwareltd.pdm`) over a single-instance owner-only (`0600`) Unix domain socket — zero localhost extension TCP port and zero pairing token copy-paste. (`aria2c` JSON-RPC still binds locally on `127.0.0.1:6800–6820` with an ephemeral per-session `--rpc-secret`.)
-* **DNS-Resolving SSRF Defense**: Outbound proxy and fetch paths resolve target hostnames and block loopback, private, and link-local IP ranges before issuing requests.
-* **Path Traversal Defense**: Filename sanitization decodes multi-pass percent encodings, strips directory traversal sequences (`../`, `..\`), and removes trailing slashes before saving to disk.
-* **Scoped File Deletion Whitelist**: Deletion requests are strictly validated against configured download directories to prevent accidental deletion outside user-selected download roots.
+* **DNS-Resolving SSRF Defense & Proxy Isolation**: Outbound fetch paths block loopback, private, and link-local IP ranges before connecting; local/private proxies require explicit opt-in (`allowLocalProxy`), proxy passwords stay in `0600` storage (never passed to `aria2c` via `all-proxy-passwd`), and `yt-dlp` uses `0600` RAII temp `--config-location` files.
+* **SHA-256 Verified Managed `yt-dlp` & Internal Redacted Log Buffer**: Managed `yt-dlp` updates enforce host-pinned GitHub HTTPS, release-download prefix checks, streaming byte caps, pure-Rust FIPS 180-4 `SHA2-256SUMS` verification, `0700`/`0600` symlink-checked atomic swaps, and a backend-only 200-entry redacted log buffer.
+* **Path Traversal Defense & Scoped Deletion**: Filename sanitization and templates strip traversal sequences, separators, and control characters; queue import/export opens dialogs inside Rust (2 MB cap, `O_NOFOLLOW`, app dirs blocked); deletion whitelists protect configured download roots and their ancestors.
 
 ---
 
@@ -122,7 +128,7 @@ The browser extension source resides in the `extension/` directory.
 
 ### Connecting the Extension with PDM
 1. Start the PDM desktop application — Native Messaging manifests for `com.purrfectsoftwareltd.pdm` are registered automatically over the local `0600` single-instance Unix socket (no localhost TCP port or pairing token required).
-2. The packaged extension ID (`jhkmpggcjoeiamjmefgeimckfjbiahdk`) is built in automatically. If you load an unpacked Chromium/Brave dev build with a different ID, add its `chrome-extension://...` origin under **Settings → Browser Extension (Native Messaging)** and click **Save Origins**.
+2. Packaged extension IDs (`jhkmpggcjoeiamjmefgeimckfjbiahdk` for Chromium and `pdm-extension@purrfecthq.com` for Firefox) are built in automatically. Check live connection status under **Settings → Extension** (`Browser Companion Extension`).
 
 ---
 

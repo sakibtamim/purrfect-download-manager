@@ -2,6 +2,7 @@ import type { StateCreator } from 'zustand';
 import type { Aria2Download } from '@/lib/aria2Client';
 import type { DetectedChecksum } from '@/lib/utils';
 import type {
+  AddDownloadOptions,
   AudioDownloadInput,
   DownloadMetadata,
   DownloadState,
@@ -10,8 +11,11 @@ import type {
 import {
   type CachedMeta,
   type MuxFfmpegAudioInput,
+  type MuxFfmpegSubtitleInput,
   getMuxAudioTracks,
   getMuxAudioGids,
+  getMuxSubtitleTracks,
+  getMuxSubtitleGids,
   buildMuxFfmpegArgs,
 } from './muxRunner';
 import { isGooglevideoUrl } from './rangeProxyHelpers';
@@ -30,10 +34,12 @@ import { createAddDownloadAction } from './download/addDownloadAction';
 import { createDownloadControlActions } from './download/downloadControlActions';
 import { createDownloadRemovalActions } from './download/downloadRemovalActions';
 
-export type { CachedMeta, MuxFfmpegAudioInput };
+export type { CachedMeta, MuxFfmpegAudioInput, MuxFfmpegSubtitleInput };
 export {
   getMuxAudioTracks,
   getMuxAudioGids,
+  getMuxSubtitleTracks,
+  getMuxSubtitleGids,
   buildMuxFfmpegArgs,
   isGooglevideoUrl,
   BINARY_MEDIA_EXTENSIONS,
@@ -67,7 +73,7 @@ export interface DownloadDataSlice {
     sourceUrl?: string,
     fileSize?: number,
     audioTracks?: AudioDownloadInput[],
-    addOptions?: { skipProgressWindow?: boolean }
+    addOptions?: AddDownloadOptions
   ) => Promise<void>;
   pauseDownload: (gid: string) => Promise<void>;
   resumeDownload: (gid: string) => Promise<void>;
@@ -77,7 +83,18 @@ export interface DownloadDataSlice {
   resumeAllDownloads: () => Promise<void>;
   clearCompletedDownloads: () => Promise<void>;
   redownload: (gid: string) => Promise<void>;
+  refreshDownloadAddress: (
+    gid: string,
+    newUrl: string,
+    extraHeaders?: string[]
+  ) => Promise<string>;
   setSpeedLimit: (bytesPerSecond: string) => Promise<void>;
+  setDownloadSpeedLimit: (gid: string, bytesPerSecond: string) => Promise<void>;
+  moveDownloadPosition: (
+    gid: string,
+    pos: number,
+    how: 'POS_SET' | 'POS_CUR' | 'POS_END'
+  ) => Promise<number>;
   getUniqueFilename: (name: string, dir?: string) => Promise<string>;
 }
 
@@ -107,7 +124,10 @@ export const createDownloadSlice: StateCreator<DownloadState, [], [], DownloadDa
     pauseAllDownloads,
     resumeAllDownloads,
     redownload,
+    refreshDownloadAddress,
     setSpeedLimit,
+    setDownloadSpeedLimit,
+    moveDownloadPosition,
   } = createDownloadControlActions(ctx);
   const { cancelDownload, deleteDownload, clearCompletedDownloads } =
     createDownloadRemovalActions(ctx);
@@ -141,7 +161,10 @@ export const createDownloadSlice: StateCreator<DownloadState, [], [], DownloadDa
     resumeAllDownloads,
     clearCompletedDownloads,
     redownload,
+    refreshDownloadAddress,
     setSpeedLimit,
+    setDownloadSpeedLimit,
+    moveDownloadPosition,
 
     getUniqueFilename: async (name: string, dir?: string): Promise<string> => {
       const { uniqueName } = await resolveUniqueFilename(name, dir, false);

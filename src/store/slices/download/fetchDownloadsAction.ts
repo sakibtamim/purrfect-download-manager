@@ -5,12 +5,14 @@ import { decodeFilename } from '@/lib/utils';
 import { getDownloadFileName, getDownloadFilePath, openDownloadFile, revealDownloadInFolder } from '@/lib/downloadUiHelpers';
 import { runCompletionActionsOnce } from '@/components/progress/progressHelpers';
 import type { DownloadMetadata } from '../../types';
-import { type CachedMeta, getMuxAudioGids } from '../muxRunner';
+import { evaluatePostQueueTransition } from '../uiSlice';
+import { type CachedMeta, getMuxAudioGids, getMuxSubtitleGids } from '../muxRunner';
 import { LOOPBACK_RANGE_PROXY_RE, rebindStaleProxyUri } from '../rangeProxyHelpers';
 import { parseSafeInt } from '../downloadMetaCache';
 import {
   BINARY_MEDIA_EXTENSIONS,
   STARTUP_ENGINE_ERROR_RE,
+  activeYtdlpDownloads,
   cancelledCompanionAudioGids,
   getIsInitialFetch,
   getMetaStore,
@@ -24,6 +26,7 @@ import {
   launchWaitingMuxes,
 } from './muxLifecycle';
 import {
+  applyDownloadQuarantineBestEffort,
   deduplicateDownloadLists,
   rehydrateMissingDownloads,
   verifyCompletedFilesOnDisk,
@@ -81,6 +84,23 @@ async function executeFetchDownloads(ctx: DownloadSliceContext, myGen: number): 
     const combinedActive = [...active, ...waiting];
     const completed = stopped.filter((d) => d.status === 'complete');
     const failed = stopped.filter((d) => d.status === 'error' || d.status === 'removed');
+
+    // Merge in-memory native yt-dlp sidecar tasks with aria2 lists.
+    for (const ytdlpDl of activeYtdlpDownloads.values()) {
+      if (ytdlpDl.status === 'complete') {
+        if (!completed.some((d) => d.gid === ytdlpDl.gid)) {
+          completed.push({ ...ytdlpDl, files: ytdlpDl.files.map((f) => ({ ...f })) });
+        }
+      } else if (ytdlpDl.status === 'error' || ytdlpDl.status === 'removed') {
+        if (!failed.some((d) => d.gid === ytdlpDl.gid)) {
+          failed.push({ ...ytdlpDl, files: ytdlpDl.files.map((f) => ({ ...f })) });
+        }
+      } else {
+        if (!combinedActive.some((d) => d.gid === ytdlpDl.gid)) {
+          combinedActive.push({ ...ytdlpDl, files: ytdlpDl.files.map((f) => ({ ...f })) });
+        }
+      }
+    }
 
     const metaStore = await getMetaStore();
     const allDownloads = [...combinedActive, ...completed, ...failed];
@@ -226,11 +246,12 @@ async function executeFetchDownloads(ctx: DownloadSliceContext, myGen: number): 
         cached.downloadUrl && !LOOPBACK_RANGE_PROXY_RE.test(cached.downloadUrl)
           ? cached.downloadUrl
           : undefined;
-      if (cached.sourceUrl || cached.title || safeDownloadUrl) {
+      if (cached.sourceUrl || cached.title || safeDownloadUrl || cached.maxDownloadLimit !== undefined) {
         fetchedMetadataUpdates[dl.gid] = {
           ...(cached.sourceUrl ? { sourceUrl: cached.sourceUrl } : {}),
           ...(cached.title ? { title: decodeFilename(cached.title) } : {}),
           ...(safeDownloadUrl ? { downloadUrl: safeDownloadUrl } : {}),
+          ...(cached.maxDownloadLimit !== undefined ? { maxDownloadLimit: cached.maxDownloadLimit } : {}),
         };
       }
 
@@ -254,25 +275,29 @@ async function executeFetchDownloads(ctx: DownloadSliceContext, myGen: number): 
 
     const prevCompleted = get().completed || [];
     const prevFailed = get().failed || [];
+    const prevMuxErrorGids = new Set(
+      (get().pendingMuxes || []).filter((m) => m.status === 'error').map((m) => m.videoGid)
+    );
 
     const newCompleted = completed.filter((c) => !prevCompleted.find((p) => p.gid === c.gid));
     const newFailed = failed.filter((f) => !prevFailed.find((p) => p.gid === f.gid));
 
-    const notify = async (title: string, body: string) => {
-      if (myGen !== getFetchGeneration()) return;
+    const sendOsNotification = async (title: string, body: string, skipGenCheck = false) => {
+      if (!skipGenCheck && myGen !== getFetchGeneration()) return;
       try {
         let permissionGranted = await isPermissionGranted();
         if (!permissionGranted) {
           const permission = await requestPermission();
           permissionGranted = permission === 'granted';
         }
-        if (permissionGranted && myGen === getFetchGeneration()) {
+        if (permissionGranted && (skipGenCheck || myGen === getFetchGeneration())) {
           sendNotification({ title, body });
         }
       } catch (e) {
         console.warn('Notification failed', e);
       }
     };
+    const notify = (title: string, body: string) => sendOsNotification(title, body, false);
 
     const { pendingMuxes, audioGidSet, videoMuxMap } = await discoverPendingMuxes({
       ctx,
@@ -283,7 +308,13 @@ async function executeFetchDownloads(ctx: DownloadSliceContext, myGen: number): 
 
     if (newCompleted.length > 0 && !wasInitialFetch) {
       const nonMuxCompleted = newCompleted.filter(
-        (c) => !pendingMuxes.some((m) => m.videoGid === c.gid || getMuxAudioGids(m).includes(c.gid))
+        (c) =>
+          !pendingMuxes.some(
+            (m) =>
+              m.videoGid === c.gid ||
+              getMuxAudioGids(m).includes(c.gid) ||
+              getMuxSubtitleGids(m).includes(c.gid)
+          )
       );
       if (nonMuxCompleted.length > 0 && typeof metaStore.reload === 'function') {
         try {
@@ -303,12 +334,20 @@ async function executeFetchDownloads(ctx: DownloadSliceContext, myGen: number): 
           freshMeta = undefined;
         }
         const effectiveMeta = freshMeta || (await getCachedMeta(dl.gid));
+        const storeMeta = get().downloadMetadata[dl.gid];
+        const targetFilePath = effectiveMeta?.path || getDownloadFilePath(dl);
+        if (isTauri()) {
+          await applyDownloadQuarantineBestEffort(dl, targetFilePath, {
+            downloadUrl: effectiveMeta?.downloadUrl || storeMeta?.downloadUrl,
+            sourceUrl: effectiveMeta?.sourceUrl || storeMeta?.sourceUrl,
+          });
+        }
         const opts = effectiveMeta?.completionOptions;
         if (opts) {
           await runCompletionActionsOnce(
             dl.gid,
             effectiveMeta?.title || getDownloadFileName(dl),
-            effectiveMeta?.path || getDownloadFilePath(dl),
+            targetFilePath,
             dl.dir || effectiveMeta?.dir,
             {
               ...opts,
@@ -342,6 +381,7 @@ async function executeFetchDownloads(ctx: DownloadSliceContext, myGen: number): 
         myGen,
         pendingMuxes,
         completed,
+        failed,
         getCachedMeta,
         notify,
       });
@@ -372,6 +412,7 @@ async function executeFetchDownloads(ctx: DownloadSliceContext, myGen: number): 
       metaStore,
       allDownloads,
       audioGidSet,
+      filteredActive,
       filteredCompleted,
       filteredFailed,
       fetchedMetadataUpdates,
@@ -406,6 +447,8 @@ async function executeFetchDownloads(ctx: DownloadSliceContext, myGen: number): 
       return;
     }
 
+    let postQueueNotify: { title: string; body: string } | undefined;
+
     set((state) => {
       const mergedMetadata: Record<string, DownloadMetadata> = { ...state.downloadMetadata };
       for (const [gidKey, entry] of Object.entries(fetchedMetadataUpdates)) {
@@ -418,9 +461,29 @@ async function executeFetchDownloads(ctx: DownloadSliceContext, myGen: number): 
             ...(entry.sourceUrl && !existing.sourceUrl ? { sourceUrl: entry.sourceUrl } : {}),
             ...(entry.title && !existing.title ? { title: entry.title } : {}),
             ...(entry.downloadUrl && !existing.downloadUrl ? { downloadUrl: entry.downloadUrl } : {}),
+            ...(entry.maxDownloadLimit !== undefined && existing.maxDownloadLimit === undefined
+              ? { maxDownloadLimit: entry.maxDownloadLimit }
+              : {}),
           };
         }
       }
+
+      const pendingMuxesState = state.pendingMuxes || [];
+      const nonErrorPendingMuxCount = pendingMuxesState.filter((m) => m.status !== 'error').length;
+      const sawNewError =
+        newFailed.some((f) => f.status === 'error') ||
+        pendingMuxesState.some((m) => m.status === 'error' && !prevMuxErrorGids.has(m.videoGid));
+      const postQueueEval = evaluatePostQueueTransition({
+        postQueueAction: state.postQueueAction,
+        postQueueArmed: state.postQueueArmed,
+        postQueueSawError: state.postQueueSawError,
+        pendingPostQueueAction: state.pendingPostQueueAction,
+        wasInitialFetch,
+        activeCount: uniqueActive.length,
+        nonErrorPendingMuxCount,
+        sawNewError,
+      });
+      postQueueNotify = postQueueEval.triggerNotify;
 
       return {
         active: uniqueActive,
@@ -430,8 +493,13 @@ async function executeFetchDownloads(ctx: DownloadSliceContext, myGen: number): 
         downloadMetadata: mergedMetadata,
         engineStatus: 'connected',
         engineError: null,
+        ...postQueueEval.patch,
       };
     });
+
+    if (postQueueNotify && isTauri()) {
+      void sendOsNotification(postQueueNotify.title, postQueueNotify.body, true);
+    }
   } catch (error) {
     const err = error as Error;
     const priorError = get().engineError;

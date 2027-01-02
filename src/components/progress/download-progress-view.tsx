@@ -9,6 +9,7 @@ import {
   type Aria2FileServers,
 } from "@/lib/aria2Client";
 import { isTauri } from "@/lib/platform";
+import { formatInvokeError } from "@/lib/diagnostics";
 import {
   copyTextToClipboard,
   formatEta,
@@ -35,6 +36,15 @@ import { DownloadStatusTab } from "./download-status-tab";
 import { DownloadCompleteView } from "./download-complete-view";
 import { TitleBar } from "@/components/title-bar";
 
+export const MAX_CONSECUTIVE_POLL_ERRORS = 5;
+
+export function getNextPollDelayOnError(consecutiveErrors: number): number | null {
+  if (consecutiveErrors >= MAX_CONSECUTIVE_POLL_ERRORS) {
+    return null;
+  }
+  return Math.min(1000 * 2 ** Math.max(0, consecutiveErrors - 1), 15000);
+}
+
 const PROGRESS_STATUS_KEYS = [
   "gid",
   "status",
@@ -58,6 +68,7 @@ export interface DownloadProgressViewProps {
 
 export function DownloadProgressView({ gid }: DownloadProgressViewProps) {
   const speedUnit = useAppStore((state) => state.speedUnit);
+  const setDownloadSpeedLimit = useAppStore((state) => state.setDownloadSpeedLimit);
   const showCompletionDialog = useAppStore((state) => state.showCompletionDialog);
   const setShowCompletionDialog = useAppStore((state) => state.setShowCompletionDialog);
 
@@ -120,6 +131,7 @@ export function DownloadProgressView({ gid }: DownloadProgressViewProps) {
     if (!gid) return;
     let active = true;
     let optionLoaded = false;
+    let consecutiveErrors = 0;
     let timer: ReturnType<typeof setTimeout> | undefined;
 
     const poll = async () => {
@@ -128,6 +140,7 @@ export function DownloadProgressView({ gid }: DownloadProgressViewProps) {
       try {
         const statusData = await aria2Client.tellStatus(gid, PROGRESS_STATUS_KEYS);
         if (!active) return;
+        consecutiveErrors = 0;
         setDownload(statusData);
         setError(null);
 
@@ -181,12 +194,13 @@ export function DownloadProgressView({ gid }: DownloadProgressViewProps) {
         }
       } catch (err) {
         if (!active) return;
-        setError(err instanceof Error ? err.message : "Unable to load download status.");
+        consecutiveErrors += 1;
+        setError(formatInvokeError(err, "Unable to load download status."));
         if (!optionLoaded) {
           optionLoaded = true;
           setLimiterLoaded(true);
         }
-        nextDelayMs = null;
+        nextDelayMs = getNextPollDelayOnError(consecutiveErrors);
       }
 
       if (active && nextDelayMs !== null) {
@@ -337,7 +351,7 @@ export function DownloadProgressView({ gid }: DownloadProgressViewProps) {
         setDownload((prev) => (prev ? { ...prev, status: "paused", downloadSpeed: "0" } : prev));
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Action failed.");
+      setError(formatInvokeError(err, "Action failed."));
     }
   }, [download, gid]);
 
@@ -346,7 +360,7 @@ export function DownloadProgressView({ gid }: DownloadProgressViewProps) {
       await aria2Client.remove(gid);
       setDownload((prev) => (prev ? { ...prev, status: "removed", downloadSpeed: "0" } : prev));
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to cancel download.");
+      setError(formatInvokeError(err, "Failed to cancel download."));
     }
   }, [gid]);
 
@@ -362,7 +376,7 @@ export function DownloadProgressView({ gid }: DownloadProgressViewProps) {
         setError("Retry requires the desktop main window.");
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to request retry.");
+      setError(formatInvokeError(err, "Failed to request retry."));
     } finally {
       setIsRetrying(false);
     }
@@ -409,12 +423,12 @@ export function DownloadProgressView({ gid }: DownloadProgressViewProps) {
 
   const handleApplySpeedLimit = useCallback(
     async (enabled: boolean, kbps: number) => {
-      const value = enabled ? `${kbps}K` : "0";
-      await aria2Client.changeOption(gid, { "max-download-limit": value });
+      const bytesPerSecond = enabled ? String(Math.max(1, Math.round(kbps)) * 1024) : "0";
+      await setDownloadSpeedLimit(gid, bytesPerSecond);
       setLimiterEnabled(enabled);
       setLimiterKbps(kbps);
     },
-    [gid]
+    [gid, setDownloadSpeedLimit]
   );
 
   const handleSaveCompletionOptions = useCallback(
@@ -444,7 +458,7 @@ export function DownloadProgressView({ gid }: DownloadProgressViewProps) {
           <TitleBar title="Download Progress" showLogo={false} compact />
         </div>
         <div className="flex-1 flex items-center justify-center p-4 text-xs text-muted-foreground">
-          No download GID specified.
+          No download selected.
         </div>
       </div>
     );
@@ -497,8 +511,8 @@ export function DownloadProgressView({ gid }: DownloadProgressViewProps) {
         {(
           [
             { id: "status", label: "Download status" },
-            { id: "limiter", label: "Speed Limiter" },
-            { id: "completion", label: "Options on completion" },
+            { id: "limiter", label: "Speed limit" },
+            { id: "completion", label: "Completion options" },
           ] as const
         ).map((tab) => (
           <button

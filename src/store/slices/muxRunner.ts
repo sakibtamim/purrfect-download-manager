@@ -2,6 +2,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { toIso639_2 } from '@/lib/audioLanguages';
 import { isTauri } from '@/lib/platform';
+import { createId } from '@/lib/utils';
 
 export interface MuxTrackDescriptor {
   gid: string;
@@ -10,10 +11,19 @@ export interface MuxTrackDescriptor {
   isDefault?: boolean;
 }
 
+export interface MuxSubtitleTrackDescriptor {
+  gid: string;
+  lang: string;
+  language?: string;
+  label?: string;
+  ext: 'vtt' | 'srt';
+}
+
 export interface MuxTaskDescriptor {
   videoGid: string;
   audioGid: string;
   audioTracks?: MuxTrackDescriptor[];
+  subtitleTracks?: MuxSubtitleTrackDescriptor[];
   finalFilename: string;
   status: 'waiting' | 'muxing' | 'error';
   progress?: number;
@@ -22,6 +32,16 @@ export interface MuxTaskDescriptor {
 import type { CompletionOptions } from '../types';
 
 export interface CachedMeta {
+  engine?: 'aria2' | 'ytdlp';
+  formatId?: string;
+  subtitleLangs?: string[];
+  includeAutoSubs?: boolean;
+  embedSubs?: boolean;
+  embedChapters?: boolean;
+  embedThumbnail?: boolean;
+  outputDir?: string;
+  filename?: string;
+  downloadSpeed?: string;
   totalLength: string;
   completedLength: string;
   addedAt?: number;
@@ -35,13 +55,16 @@ export interface CachedMeta {
   dir?: string;
   status?: string;
   fileMissing?: boolean;
+  maxDownloadLimit?: string;
   completionOptions?: CompletionOptions;
   completionActionsRan?: boolean;
   companionGid?: string;
   companionAudioGid?: string;
   companionAudioTracks?: MuxTrackDescriptor[];
+  companionSubtitleTracks?: MuxSubtitleTrackDescriptor[];
   companionVideoGid?: string;
   isCompanionAudio?: boolean;
+  isCompanionSubtitle?: boolean;
   audioLanguage?: string;
   audioLabel?: string;
   isDefaultAudio?: boolean;
@@ -54,6 +77,12 @@ export interface MuxFfmpegAudioInput {
   language?: string;
   label?: string;
   isDefault?: boolean;
+}
+
+export interface MuxFfmpegSubtitleInput {
+  path: string;
+  language?: string;
+  label?: string;
 }
 
 export interface FfmpegProgressEvent {
@@ -96,15 +125,39 @@ export function getMuxAudioGids(mux: MuxTaskDescriptor): string[] {
 }
 
 /**
+ * Returns the ordered subtitle track metadata list for a pending mux.
+ */
+export function getMuxSubtitleTracks(mux: MuxTaskDescriptor): MuxSubtitleTrackDescriptor[] {
+  return mux.subtitleTracks && mux.subtitleTracks.length > 0 ? mux.subtitleTracks : [];
+}
+
+/**
+ * Returns deduplicated ordered companion subtitle GIDs for a pending mux.
+ */
+export function getMuxSubtitleGids(mux: MuxTaskDescriptor): string[] {
+  const seen = new Set<string>();
+  const gids: string[] = [];
+  for (const track of getMuxSubtitleTracks(mux)) {
+    if (track.gid && !seen.has(track.gid)) {
+      seen.add(track.gid);
+      gids.push(track.gid);
+    }
+  }
+  return gids;
+}
+
+/**
  * Builds FFmpeg arguments for lossless stream-copy muxing with optional ISO-639-2/T language
- * tags, titles, and default track dispositions across 1..N companion audio streams.
+ * tags, titles, and default track dispositions across 1..N companion audio streams and
+ * optional embedded subtitle streams.
  */
 export function buildMuxFfmpegArgs(params: {
   vPath: string;
   audioInputs: MuxFfmpegAudioInput[];
+  subtitleInputs?: MuxFfmpegSubtitleInput[];
   finalPath: string;
 }): string[] {
-  const { vPath, audioInputs, finalPath } = params;
+  const { vPath, audioInputs, subtitleInputs = [], finalPath } = params;
   const args = [
     '-nostdin',
     '-nostats',
@@ -117,6 +170,9 @@ export function buildMuxFfmpegArgs(params: {
   for (const input of audioInputs) {
     args.push('-i', input.path);
   }
+  for (const sub of subtitleInputs) {
+    args.push('-i', sub.path);
+  }
 
   const hasExplicitMeta =
     audioInputs.length > 1 ||
@@ -125,7 +181,7 @@ export function buildMuxFfmpegArgs(params: {
       return iso !== 'und' || Boolean(sanitizeTrackLabel(a.label));
     });
 
-  if (!hasExplicitMeta) {
+  if (!hasExplicitMeta && subtitleInputs.length === 0) {
     args.push('-c:v', 'copy', '-c:a', 'copy', finalPath);
     return args;
   }
@@ -134,8 +190,19 @@ export function buildMuxFfmpegArgs(params: {
   for (let idx = 0; idx < audioInputs.length; idx++) {
     args.push('-map', `${idx + 1}:a:0`);
   }
+  const subOffset = 1 + audioInputs.length;
+  for (let idx = 0; idx < subtitleInputs.length; idx++) {
+    args.push('-map', `${subOffset + idx}:s:0`);
+  }
 
   args.push('-c:v', 'copy', '-c:a', 'copy');
+
+  if (subtitleInputs.length > 0) {
+    const extMatch = finalPath.toLowerCase().match(/\.([a-z0-9]+)$/);
+    const ext = extMatch ? extMatch[1] : '';
+    const subCodec = ext === 'mp4' || ext === 'm4v' ? 'mov_text' : ext === 'webm' ? 'webvtt' : 'srt';
+    args.push('-c:s', subCodec);
+  }
 
   const foundDefaultIdx = audioInputs.findIndex((a) => a.isDefault);
   const defaultIdx = foundDefaultIdx >= 0 ? foundDefaultIdx : 0;
@@ -153,6 +220,18 @@ export function buildMuxFfmpegArgs(params: {
     }
   }
 
+  for (let idx = 0; idx < subtitleInputs.length; idx++) {
+    const sub = subtitleInputs[idx];
+    const iso = toIso639_2(sub.language);
+    if (iso !== 'und') {
+      args.push(`-metadata:s:s:${idx}`, `language=${iso}`);
+    }
+    const trimmedLabel = sanitizeTrackLabel(sub.label);
+    if (trimmedLabel) {
+      args.push(`-metadata:s:s:${idx}`, `title=${trimmedLabel}`);
+    }
+  }
+
   args.push(finalPath);
   return args;
 }
@@ -164,8 +243,10 @@ export function stripMuxMetaFields(cached: CachedMeta): CachedMeta {
   const next: CachedMeta = { ...cached };
   delete next.companionAudioGid;
   delete next.companionAudioTracks;
+  delete next.companionSubtitleTracks;
   delete next.companionVideoGid;
   delete next.isCompanionAudio;
+  delete next.isCompanionSubtitle;
   delete next.companionGid;
   delete next.muxFinalFilename;
   delete next.audioLanguage;
@@ -192,10 +273,7 @@ export function deleteMuxArtifactPaths(paths: string[], customDir: string | unde
 }
 
 function createMuxTaskId(): string {
-  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
-    return crypto.randomUUID();
-  }
-  return `mux-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+  return createId('mux');
 }
 
 /**
@@ -205,7 +283,10 @@ function createMuxTaskId(): string {
 export async function runFfmpegMux(params: {
   vPath: string;
   audioInputs: MuxFfmpegAudioInput[];
+  subtitleInputs?: MuxFfmpegSubtitleInput[];
   finalPath: string;
+  sourceUrl?: string;
+  referrerUrl?: string;
   totalBytesToMux: number;
   onProgress?: (pct: number) => void;
 }): Promise<{ code: number }> {
@@ -218,6 +299,15 @@ export async function runFfmpegMux(params: {
       ...(iso !== 'und' ? { language: iso } : {}),
       ...(cleanLabel ? { label: cleanLabel } : {}),
       isDefault: Boolean(input.isDefault),
+    };
+  });
+  const normalizedSubtitleInputs = params.subtitleInputs?.map((sub) => {
+    const iso = toIso639_2(sub.language);
+    const cleanLabel = sanitizeTrackLabel(sub.label);
+    return {
+      path: sub.path,
+      ...(iso !== 'und' ? { language: iso } : {}),
+      ...(cleanLabel ? { label: cleanLabel } : {}),
     };
   });
 
@@ -241,7 +331,12 @@ export async function runFfmpegMux(params: {
       taskId,
       vPath: params.vPath,
       audioInputs: normalizedAudioInputs,
+      ...(normalizedSubtitleInputs && normalizedSubtitleInputs.length > 0
+        ? { subtitleInputs: normalizedSubtitleInputs }
+        : {}),
       finalPath: params.finalPath,
+      ...(params.sourceUrl ? { sourceUrl: params.sourceUrl } : {}),
+      ...(params.referrerUrl ? { referrerUrl: params.referrerUrl } : {}),
     });
 
     return { code: typeof code === 'number' ? code : 1 };

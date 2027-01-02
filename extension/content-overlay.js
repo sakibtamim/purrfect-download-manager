@@ -82,13 +82,38 @@
     );
   }
 
+  const HOST_BASE_STYLE =
+    "all:initial;position:fixed;top:0;left:0;z-index:2147483647;pointer-events:none;";
+
+  function resetHostStyle(host) {
+    if (!host) return;
+    if (host.style) host.style.cssText = HOST_BASE_STYLE;
+    if (typeof host.removeAttribute === "function") host.removeAttribute("class");
+  }
+
+  function isHostStyleTampered(host) {
+    if (!host || typeof window === "undefined" || typeof window.getComputedStyle !== "function") {
+      return false;
+    }
+    try {
+      const s = window.getComputedStyle(host);
+      if (!s) return false;
+      if (s.opacity !== undefined && s.opacity !== "" && parseFloat(s.opacity) < 1) return true;
+      if (s.transform && s.transform !== "none") return true;
+      if (s.clipPath && s.clipPath !== "none") return true;
+      if (s.filter && s.filter !== "none") return true;
+    } catch {
+      // ignore
+    }
+    return false;
+  }
+
   function createOverlayHost(name, cssText) {
     const mountTarget = getOverlayMountTarget();
     if (!mountTarget || typeof document.createElement !== "function") return null;
     const host = document.createElement("div");
     host.setAttribute("data-pdm-overlay", name);
-    host.style.cssText =
-      "all:initial;position:fixed;top:0;left:0;z-index:2147483647;pointer-events:none;";
+    resetHostStyle(host);
     if (typeof host.attachShadow !== "function") return null;
     const root = host.attachShadow({ mode: "closed" });
     const style = document.createElement("style");
@@ -134,6 +159,7 @@
     let chipUrls = [];
     let dismissedSelectionKey = "";
     let chipHideTimer = null;
+    let chipTamperObserver = null;
 
     let mediaHost = null;
     let mediaWrap = null;
@@ -144,10 +170,56 @@
     let mediaStreamMenu = null;
     let mediaTipEl = null;
     let mediaStatusTimer = null;
+    let mediaTamperObserver = null;
     let mediaHovering = false;
     let dropdownOpen = false;
 
     const getSelectionKey = (urls) => urls.map((u) => u.url).join("|");
+
+    function detachTamperObserver(kind) {
+      if (kind === "chip" && chipTamperObserver) {
+        chipTamperObserver.disconnect();
+        chipTamperObserver = null;
+      } else if (kind === "media" && mediaTamperObserver) {
+        mediaTamperObserver.disconnect();
+        mediaTamperObserver = null;
+      }
+    }
+
+    function attachTamperObserver(host, kind, onTamper) {
+      if (!host || typeof MutationObserver !== "function") return;
+      detachTamperObserver(kind);
+      resetHostStyle(host);
+      const canonicalStyle =
+        typeof host.getAttribute === "function"
+          ? host.getAttribute("style") || HOST_BASE_STYLE
+          : HOST_BASE_STYLE;
+      const observer = new MutationObserver((mutations) => {
+        for (const mutation of mutations) {
+          if (mutation.type !== "attributes") continue;
+          const currentStyle =
+            typeof host.getAttribute === "function" ? host.getAttribute("style") || "" : "";
+          const styleChanged = mutation.attributeName === "style" && currentStyle !== canonicalStyle;
+          const classChanged =
+            mutation.attributeName === "class" &&
+            typeof host.getAttribute === "function" &&
+            Boolean(host.getAttribute("class"));
+          if (styleChanged || classChanged) {
+            detachTamperObserver(kind);
+            resetHostStyle(host);
+            onTamper();
+            return;
+          }
+        }
+      });
+      try {
+        observer.observe(host, { attributes: true, attributeFilter: ["style", "class"] });
+        if (kind === "chip") chipTamperObserver = observer;
+        else mediaTamperObserver = observer;
+      } catch {
+        // ignore observer failures
+      }
+    }
 
     function updateChipLabel() {
       if (!chipDownloadLabel) return;
@@ -185,7 +257,8 @@
       chipDownloadBtn.appendChild(chipGlyphEl);
       chipDownloadBtn.appendChild(chipDownloadLabel);
 
-      chipDownloadBtn.addEventListener("click", async () => {
+      chipDownloadBtn.addEventListener("click", async (e) => {
+        if (!e || !e.isTrusted) return;
         if (chipUrls.length === 0) return;
         clearTimeout(chipHideTimer);
         chipDownloadBtn.disabled = true;
@@ -224,7 +297,8 @@
       helpBtn.textContent = "?";
       helpBtn.title = "Selection chip help";
       helpBtn.setAttribute("aria-label", "Selection chip help");
-      helpBtn.addEventListener("click", () => {
+      helpBtn.addEventListener("click", (e) => {
+        if (!e || !e.isTrusted) return;
         if (chipTipEl) chipTipEl.classList.toggle("visible");
       });
 
@@ -235,6 +309,7 @@
       closeBtn.title = "Dismiss (Shift+click to hide on this site)";
       closeBtn.setAttribute("aria-label", "Dismiss PDM selection chip");
       closeBtn.addEventListener("click", async (e) => {
+        if (!e || !e.isTrusted) return;
         if (e.shiftKey) {
           await deps.muteCurrentSite();
           return;
@@ -256,7 +331,10 @@
       muteBtn.type = "button";
       muteBtn.className = "pdm-mute-link";
       muteBtn.textContent = "Hide on this site";
-      muteBtn.addEventListener("click", deps.muteCurrentSite);
+      muteBtn.addEventListener("click", (e) => {
+        if (!e || !e.isTrusted) return;
+        deps.muteCurrentSite();
+      });
       chipTipEl.appendChild(tipText);
       chipTipEl.appendChild(muteBtn);
 
@@ -269,6 +347,7 @@
 
     function hideSelectionChip() {
       clearTimeout(chipHideTimer);
+      detachTamperObserver("chip");
       if (chipContainer) chipContainer.classList.remove("visible");
       if (chipTipEl) chipTipEl.classList.remove("visible");
       if (chipDownloadBtn) {
@@ -307,7 +386,13 @@
 
       chipContainer.style.top = `${Math.round(top)}px`;
       chipContainer.style.left = `${Math.round(left)}px`;
+      resetHostStyle(chipHost);
+      if (isHostStyleTampered(chipHost)) {
+        hideSelectionChip();
+        return;
+      }
       chipContainer.classList.add("visible");
+      attachTamperObserver(chipHost, "chip", hideSelectionChip);
     }
 
     function resetMediaButtonIdle() {
@@ -420,7 +505,7 @@
         const pageRow = document.createElement("button");
         pageRow.type = "button";
         pageRow.className = "pdm-stream-item";
-        pageRow.title = `Extract full video with audio via yt-dlp (${pageHref})`;
+        pageRow.title = `Download full video with audio (${pageHref})`;
 
         const pageBadge = document.createElement("span");
         pageBadge.className = "pdm-stream-badge";
@@ -439,6 +524,7 @@
         pageRow.appendChild(pageName);
         pageRow.appendChild(pageKind);
         pageRow.addEventListener("click", (e) => {
+          if (!e || !e.isTrusted) return;
           e.preventDefault();
           e.stopPropagation();
           sendGrabPayload({
@@ -475,6 +561,7 @@
         row.appendChild(name);
         row.appendChild(size);
         row.addEventListener("click", (e) => {
+          if (!e || !e.isTrusted) return;
           e.preventDefault();
           e.stopPropagation();
           sendGrabPayload(buildStreamGrabPayload(stream));
@@ -518,6 +605,7 @@
       mediaPillBtn.appendChild(mediaCountPill);
 
       mediaPillBtn.addEventListener("click", (e) => {
+        if (!e || !e.isTrusted) return;
         e.preventDefault();
         e.stopPropagation();
         if (isYtDlpHostPage()) {
@@ -549,6 +637,7 @@
       helpBtn.textContent = "?";
       helpBtn.title = "Help";
       helpBtn.addEventListener("click", (e) => {
+        if (!e || !e.isTrusted) return;
         e.preventDefault();
         e.stopPropagation();
         closeDropdown();
@@ -561,6 +650,7 @@
       closeBtn.textContent = "×";
       closeBtn.title = "Hide (Shift+click to mute this site)";
       closeBtn.addEventListener("click", (e) => {
+        if (!e || !e.isTrusted) return;
         e.preventDefault();
         e.stopPropagation();
         if (e.shiftKey) deps.muteCurrentSite();
@@ -574,12 +664,13 @@
       mediaTipEl.className = "pdm-media-tip";
       const tipText = document.createElement("div");
       tipText.textContent =
-        "Sends this video/audio stream (or page URL for yt-dlp) to Purrfect Download Manager.";
+        "Sends this video or audio to Purrfect Download Manager.";
       const muteBtn = document.createElement("button");
       muteBtn.type = "button";
       muteBtn.className = "pdm-media-mute";
       muteBtn.textContent = "Hide on this site";
       muteBtn.addEventListener("click", (e) => {
+        if (!e || !e.isTrusted) return;
         e.preventDefault();
         e.stopPropagation();
         deps.muteCurrentSite();
@@ -630,13 +721,20 @@
         hideMediaPill();
         return false;
       }
+      resetHostStyle(mediaHost);
+      if (isHostStyleTampered(mediaHost)) {
+        hideMediaPill();
+        return false;
+      }
       mediaWrap.classList.add("visible");
+      attachTamperObserver(mediaHost, "media", hideMediaPill);
       return true;
     }
 
     function hideMediaPill() {
       mediaHovering = false;
       clearTimeout(mediaStatusTimer);
+      detachTamperObserver("media");
       closeDropdown();
       if (mediaWrap) mediaWrap.classList.remove("visible");
       if (mediaTipEl) mediaTipEl.classList.remove("visible");

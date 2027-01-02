@@ -57,7 +57,7 @@ jobs:
         run: pnpm install --frozen-lockfile
 
       - name: Dependency Audit (Advisory)
-        # Advisory-only while transitive dev-dependency advisories are triaged.
+        # Advisory-only until transitive dev-dependency upgrades are approved.
         continue-on-error: true
         run: pnpm audit --audit-level=high
 
@@ -72,6 +72,9 @@ jobs:
 
       - name: Build Next.js App
         run: pnpm build
+
+      - name: Package Browser Extension
+        run: pnpm package:extension
 
       - name: Setup Rust stable
         # TODO(pin-sha): pin dtolnay/rust-toolchain@stable to full 40-char commit SHA

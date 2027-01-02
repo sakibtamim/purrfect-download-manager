@@ -22,7 +22,7 @@ describe("DownloadCompleteView", () => {
     expect(html).toContain("2,097,152 Bytes");
     expect(html).toContain('value="https://example.com/archive.tar.gz"');
     expect(html).toContain('value="/home/user/Downloads/archive.tar.gz"');
-    expect(html).toContain("Open folder");
+    expect(html).toContain("Show in Folder");
     expect(html).toContain("Close");
     expect(html).toContain("Don&#x27;t show this dialog again");
   });

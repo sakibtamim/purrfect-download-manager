@@ -7,7 +7,7 @@
 ## 1. Standalone Window Contract (`/progress?gid=<hex>`)
 
 ### 1.1 Route & Window Identity
-- **Route**: `/progress?gid=<hex>` where `gid` is a validated hexadecimal aria2 identifier (typically 16 hex characters, `/^[0-9a-fA-F]{1,32}$/`).
+- **Route**: `/progress?gid=<hex>` where `gid` is a validated hexadecimal aria2 identifier (typically 16 hex characters, `/^[0-9a-fA-F]{1,64}$/`, excluding `ytdlp:*` media job IDs).
 - **Window label**: `progress-<lowercase-gid>` (distinct from `"main"`).
 - **Invalid/missing `gid`**: Render an explicit error banner with a safe `Close` button; never crash, hang, or fall back to another download.
 

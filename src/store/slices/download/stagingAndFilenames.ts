@@ -1,9 +1,8 @@
-import { isPermissionGranted, requestPermission, sendNotification } from '@tauri-apps/plugin-notification';
-import { getCurrentWindow, UserAttentionType } from '@tauri-apps/api/window';
 import { invoke } from '@tauri-apps/api/core';
 import { join } from '@tauri-apps/api/path';
 import { aria2Client } from '@/lib/aria2Client';
 import { isTauri } from '@/lib/platform';
+import { clearWindowAlwaysOnTop, raiseAndNotifyWindow } from '@/lib/windowAttention';
 import type { StagedDownload } from '../../types';
 import {
   MAX_UNIQUE_FILENAME_ATTEMPTS,
@@ -12,7 +11,7 @@ import {
   type UniqueFilenameResolution,
 } from './runtimeState';
 
-export function makeReservationKey(dirPath: string, fileName: string): string {
+function makeReservationKey(dirPath: string, fileName: string): string {
   return `${dirPath.replace(/\\/g, '/').replace(/\/+$/, '')}/${fileName}`;
 }
 
@@ -93,74 +92,43 @@ export function createResolveUniqueFilename(
   };
 }
 
+export const MAX_STAGED_QUEUE_ITEMS = 25;
+
 export function createStageActions(set: DownloadSliceSet, get: DownloadSliceGet) {
   const stagedQueue: StagedDownload[] = [];
 
   const stageDownload = async (download: StagedDownload): Promise<void> => {
-    if (get().stagedDownload) {
+    const current = get().stagedDownload;
+    if (current) {
+      // Coalesce duplicate URLs already shown or queued
+      if (current.url === download.url || stagedQueue.some((item) => item.url === download.url)) {
+        return;
+      }
+      if (stagedQueue.length >= MAX_STAGED_QUEUE_ITEMS) {
+        console.warn(`stagedQueue cap (${MAX_STAGED_QUEUE_ITEMS}) reached; dropping incoming item`);
+        return;
+      }
       stagedQueue.push(download);
       return;
     }
 
     set({ stagedDownload: download });
 
-    try {
-      if (isTauri()) {
-        try {
-          await invoke('raise_window');
-        } catch {
-          // fallback
-        }
-        const appWindow = getCurrentWindow();
-        await appWindow.unminimize();
-        await appWindow.show();
-        await appWindow.setAlwaysOnTop(true);
-        await appWindow.setFocus();
-        try {
-          await appWindow.requestUserAttention(UserAttentionType.Critical);
-        } catch {
-          // ignore if platform does not support user attention
-        }
-      }
-    } catch (e) {
-      console.warn('Failed to focus window', e);
-    }
-
-    try {
-      if (isTauri()) {
-        let permissionGranted = await isPermissionGranted();
-        if (!permissionGranted) {
-          const permission = await requestPermission();
-          permissionGranted = permission === 'granted';
-        }
-        if (permissionGranted) {
-          sendNotification({
-            title: 'New Download Ready',
-            body: download.filename
-              ? `Confirmation required for: ${download.filename}`
-              : 'A new download requires your confirmation.',
-          });
-        }
-      }
-    } catch (e) {
-      console.warn('Notification failed', e);
-    }
+    await raiseAndNotifyWindow({
+      title: 'New Download Ready',
+      body: download.filename
+        ? `Confirmation required for: ${download.filename}`
+        : 'A new download requires your confirmation.',
+    });
   };
 
   const clearStagedDownload = async (): Promise<void> => {
     const nextQueued = stagedQueue.shift() ?? null;
     set({ stagedDownload: nextQueued });
-    if (nextQueued) {
+    if (nextQueued || get().stagedBatch) {
       return;
     }
-    try {
-      if (isTauri()) {
-        const appWindow = getCurrentWindow();
-        await appWindow.setAlwaysOnTop(false);
-      }
-    } catch (e) {
-      console.warn('Failed to reset always on top', e);
-    }
+    await clearWindowAlwaysOnTop();
   };
 
   return { stageDownload, clearStagedDownload };

@@ -100,7 +100,7 @@ describe('progressHelpers', () => {
     expect(withCdn).toEqual([
       {
         index: 1,
-        uri: 'rr3---sn-abc.googlevideo.com (Range Proxy)',
+        uri: 'rr3---sn-abc.googlevideo.com (Accelerated)',
         speedBytesPerSec: 512000,
         status: 'receiving',
       },
@@ -109,14 +109,14 @@ describe('progressHelpers', () => {
     expect(withCdn[0].uri).not.toContain('53c39c47c8ce');
 
     const withSourcePage = mapServerRows(proxiedServers, 'https://www.youtube.com/watch?v=abc123');
-    expect(withSourcePage[0].uri).toBe('youtube.com (Range Proxy)');
+    expect(withSourcePage[0].uri).toBe('youtube.com (Accelerated)');
 
     const withoutUpstream = mapServerRows(proxiedServers);
-    expect(withoutUpstream[0].uri).toBe('PDM Range Proxy');
+    expect(withoutUpstream[0].uri).toBe('Accelerated');
 
     // Never leaks a proxy URL even if passed as displayUpstreamUrl
     const withProxyUpstream = mapServerRows(proxiedServers, proxyUri);
-    expect(withProxyUpstream[0].uri).toBe('PDM Range Proxy');
+    expect(withProxyUpstream[0].uri).toBe('Accelerated');
   });
 
   it('formats masked upstream labels and empty server status labels cleanly', () => {
@@ -154,7 +154,7 @@ describe('progressHelpers', () => {
 
   it('maps download states to concise IDM-style status labels', () => {
     expect(resolveProgressStatusLabel('active', 1024, 500)).toBe('Receiving data...');
-    expect(resolveProgressStatusLabel('active', 0, 500)).toBe('Buffering / Flushing disk...');
+    expect(resolveProgressStatusLabel('active', 0, 500)).toBe('Writing to disk…');
     expect(resolveProgressStatusLabel('active', 0, 0)).toBe('Connecting...');
     expect(resolveProgressStatusLabel('waiting', 0, 0)).toBe('Waiting...');
     expect(resolveProgressStatusLabel('paused', 0, 100)).toBe('Paused');

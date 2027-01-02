@@ -243,9 +243,12 @@ describe('downloadSlice metadata tracking', () => {
     expect(capturedOptions?.['stream-piece-selector']).toBe('inorder');
   });
 
-  it('logs warning when attempting to add HLS manifest (.m3u8)', async () => {
-    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
-    vi.spyOn(aria2Client, 'addUri').mockResolvedValue('gid-m3u8');
+  it('routes HLS manifest (.m3u8) to ytdlpClient instead of aria2', async () => {
+    const { ytdlpClient } = await import('@/lib/ytdlpClient');
+    const addUriSpy = vi.spyOn(aria2Client, 'addUri').mockResolvedValue('gid-m3u8');
+    const streamSpy = vi
+      .spyOn(ytdlpClient, 'downloadMediaStream')
+      .mockResolvedValue({ code: 0, stdout: '', stderr: '' });
 
     const useTestStore = createDownloadTestStore();
 
@@ -256,11 +259,19 @@ describe('downloadSlice metadata tracking', () => {
       'video.m3u8'
     );
 
-    expect(warnSpy).toHaveBeenCalledWith(
-      expect.stringContaining('Attempted to download HLS manifest directly with aria2:'),
-      'https://manifest.googlevideo.com/playlist/index.m3u8'
+    expect(addUriSpy).not.toHaveBeenCalled();
+    expect(streamSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        url: 'https://manifest.googlevideo.com/playlist/index.m3u8',
+        outputDir: '/tmp',
+        filename: 'video.m3u8',
+      })
     );
-    expect(useTestStore.getState().downloadMetadata['gid-m3u8']?.title).toBe('video.m3u8');
+    const ytdlpGid = Object.keys(useTestStore.getState().downloadMetadata).find((k) =>
+      k.startsWith('ytdlp:')
+    );
+    expect(ytdlpGid).toBeTruthy();
+    expect(useTestStore.getState().downloadMetadata[ytdlpGid!]?.title).toBe('video.m3u8');
   });
 
   it('initializes engineStatus to connecting and updates to connected on successful fetch', async () => {

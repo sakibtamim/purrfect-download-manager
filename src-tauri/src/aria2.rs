@@ -19,6 +19,7 @@ const TRUSTED_SYSTEM_ARIA2_PATHS: &[&str] = &["/usr/bin/aria2c", "/usr/local/bin
 struct Aria2LifecycleInner {
     shutdown: bool,
     child: Option<tauri_plugin_shell::process::CommandChild>,
+    session_path: Option<PathBuf>,
 }
 
 #[derive(Clone, Default)]
@@ -29,20 +30,31 @@ impl Aria2Lifecycle {
         self.0.lock().map(|g| g.shutdown).unwrap_or(true)
     }
 
+    pub(crate) fn set_session_path(&self, path: PathBuf) {
+        let mut guard = match self.0.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.session_path = Some(path);
+    }
+
     pub(crate) fn shutdown_and_kill(&self) {
-        let child = match self.0.lock() {
+        let (child, session_path) = match self.0.lock() {
             Ok(mut guard) => {
                 guard.shutdown = true;
-                guard.child.take()
+                (guard.child.take(), guard.session_path.clone())
             }
             Err(poisoned) => {
                 let mut guard = poisoned.into_inner();
                 guard.shutdown = true;
-                guard.child.take()
+                (guard.child.take(), guard.session_path.clone())
             }
         };
         if let Some(child) = child {
             let _ = child.kill();
+        }
+        if let Some(session_path) = session_path {
+            ensure_file_mode_0600(&session_path);
         }
     }
 
@@ -84,7 +96,7 @@ impl Aria2Lifecycle {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum Aria2BinaryChoice {
+pub(crate) enum Aria2BinaryChoice {
     Sidecar,
     System(PathBuf),
 }
@@ -226,7 +238,7 @@ fn probe_aria2_binary_version(program: &std::ffi::OsStr) -> Option<(u32, u32, u3
     parse_aria2_version(&stdout)
 }
 
-fn select_aria2_binary() -> Aria2BinaryChoice {
+pub(crate) fn select_aria2_binary() -> Aria2BinaryChoice {
     let trusted_system = resolve_trusted_system_aria2_path();
     let Some(sidecar_path) = crate::sidecars::resolve_sidecar_binary_path("pdm-aria2c")
         .filter(|p| crate::sidecars::is_usable_sidecar_binary(p))
@@ -382,6 +394,17 @@ async fn sleep_with_shutdown(duration: Duration, lifecycle: &Aria2Lifecycle) -> 
     matches!(finished, Ok(true))
 }
 
+const ARIA2_CLEARED_PROXY_ENV: &[(&str, &str)] = &[
+    ("NO_PROXY", ""),
+    ("no_proxy", ""),
+    ("HTTP_PROXY", ""),
+    ("http_proxy", ""),
+    ("HTTPS_PROXY", ""),
+    ("https_proxy", ""),
+    ("ALL_PROXY", ""),
+    ("all_proxy", ""),
+];
+
 fn spawn_aria2_process(
     app: &tauri::AppHandle,
     args: &[String],
@@ -395,10 +418,11 @@ fn spawn_aria2_process(
 > {
     match binary_choice {
         Aria2BinaryChoice::Sidecar => {
-            let sidecar_spawn = app
-                .shell()
-                .sidecar("pdm-aria2c")
-                .and_then(|cmd| cmd.args(args.iter().map(String::as_str)).spawn());
+            let sidecar_spawn = app.shell().sidecar("pdm-aria2c").and_then(|cmd| {
+                cmd.args(args.iter().map(String::as_str))
+                    .envs(ARIA2_CLEARED_PROXY_ENV.iter().copied())
+                    .spawn()
+            });
             match sidecar_spawn {
                 Ok(child) => Ok(child),
                 Err(err) => {
@@ -411,6 +435,7 @@ fn spawn_aria2_process(
                         app.shell()
                             .command(sys_path)
                             .args(args.iter().map(String::as_str))
+                            .envs(ARIA2_CLEARED_PROXY_ENV.iter().copied())
                             .spawn()
                     } else {
                         Err(err)
@@ -422,6 +447,7 @@ fn spawn_aria2_process(
             .shell()
             .command(path)
             .args(args.iter().map(String::as_str))
+            .envs(ARIA2_CLEARED_PROXY_ENV.iter().copied())
             .spawn(),
     }
 }
@@ -462,6 +488,574 @@ pub fn get_aria2_secret(state: tauri::State<Aria2Config>) -> String {
 #[tauri::command]
 pub fn get_aria2_error(state: tauri::State<Aria2ErrorState>) -> Option<String> {
     state.0.lock().ok().and_then(|guard| guard.clone())
+}
+
+const MAX_GUARDED_REDIRECTS: usize = 10;
+const ALLOWED_GUARDED_OPTION_KEYS: &[&str] = &[
+    "split",
+    "max-connection-per-server",
+    "min-split-size",
+    "stream-piece-selector",
+    "max-download-limit",
+    "continue",
+    "auto-file-renaming",
+    "allow-overwrite",
+];
+const SENSITIVE_SESSION_HEADER_NAMES: &[&str] = &[
+    "cookie:",
+    "authorization:",
+    "proxy-authorization:",
+    "x-api-key:",
+    "x-auth-token:",
+];
+
+fn validate_aria2_checksum(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control()) {
+        return Err("Invalid checksum format".to_string());
+    }
+    let Some((algo_raw, digest_raw)) = trimmed.split_once('=') else {
+        return Err("Invalid checksum format: expected algo=hex".to_string());
+    };
+    let algo = algo_raw.trim().to_ascii_lowercase();
+    let expected_len = match algo.as_str() {
+        "md5" => 32,
+        "sha-1" => 40,
+        "sha-224" => 56,
+        "sha-256" => 64,
+        "sha-384" => 96,
+        "sha-512" => 128,
+        _ => return Err(format!("Unsupported checksum algorithm '{}'", algo_raw)),
+    };
+    let digest = digest_raw.trim();
+    if digest.len() != expected_len || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("Invalid checksum digest length or characters".to_string());
+    }
+    Ok(format!("{}={}", algo, digest.to_ascii_lowercase()))
+}
+
+fn validate_size_or_limit_value(raw: &str, key: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control()) {
+        return Err(format!("Invalid value for option '{}'", key));
+    }
+    let bytes = trimmed.as_bytes();
+    let last = *bytes.last().unwrap();
+    let digits = if matches!(last, b'K' | b'M' | b'G' | b'k' | b'm' | b'g') {
+        &bytes[..bytes.len() - 1]
+    } else {
+        bytes
+    };
+    if digits.is_empty() || !digits.iter().all(|b| b.is_ascii_digit()) {
+        return Err(format!("Invalid size/limit value for option '{}'", key));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn validate_guarded_extra_option(key: &str, val: &str) -> Result<String, String> {
+    if !ALLOWED_GUARDED_OPTION_KEYS.contains(&key) {
+        return Err(format!("Disallowed aria2 option '{}'", key));
+    }
+    if val.chars().any(|c| c.is_control()) {
+        return Err(format!("Control characters disallowed in option '{}'", key));
+    }
+    let trimmed = val.trim();
+    match key {
+        "split" | "max-connection-per-server" => {
+            let n: u32 = trimmed
+                .parse()
+                .map_err(|_| format!("Invalid integer value for option '{}'", key))?;
+            if !(1..=64).contains(&n) {
+                return Err(format!("Option '{}' must be between 1 and 64", key));
+            }
+            Ok(n.to_string())
+        }
+        "min-split-size" | "max-download-limit" => validate_size_or_limit_value(trimmed, key),
+        "stream-piece-selector" => {
+            let lower = trimmed.to_ascii_lowercase();
+            if matches!(lower.as_str(), "default" | "inorder" | "random" | "geom") {
+                Ok(lower)
+            } else {
+                Err(format!(
+                    "Invalid value '{}' for option 'stream-piece-selector'",
+                    trimmed
+                ))
+            }
+        }
+        "continue" | "auto-file-renaming" | "allow-overwrite" => {
+            if matches!(trimmed, "true" | "false") {
+                Ok(trimmed.to_string())
+            } else {
+                Err(format!("Option '{}' must be 'true' or 'false'", key))
+            }
+        }
+        _ => Err(format!("Disallowed aria2 option '{}'", key)),
+    }
+}
+
+const SCRUBBED_SESSION_PROXY_PREFIXES: &[&str] = &[
+    "all-proxy=",
+    "all-proxy-user=",
+    "all-proxy-passwd=",
+    "http-proxy=",
+    "http-proxy-user=",
+    "http-proxy-passwd=",
+    "https-proxy=",
+    "https-proxy-user=",
+    "https-proxy-passwd=",
+    "ftp-proxy=",
+    "no-proxy=",
+];
+
+fn is_sensitive_session_header_line(line: &str) -> bool {
+    let lower = line.trim_start().to_ascii_lowercase();
+    if SCRUBBED_SESSION_PROXY_PREFIXES
+        .iter()
+        .any(|prefix| lower.starts_with(prefix))
+    {
+        return true;
+    }
+    let Some(rest) = lower.strip_prefix("header=") else {
+        return false;
+    };
+    let header_part = rest.trim_start();
+    SENSITIVE_SESSION_HEADER_NAMES
+        .iter()
+        .any(|prefix| header_part.starts_with(prefix))
+}
+
+/// Scrubs persisted sensitive auth/cookie header lines from aria2's `session.txt` and enforces
+/// `0600` permissions on the file.
+/// Note: aria2c 1.37 does not support excluding `header` options from `--save-session`, and we
+/// intentionally avoid `umask(0o077)` on aria2c so normal downloaded files keep `0644` permissions;
+/// `0600` is enforced on startup (including unchanged sessions), daemon exit, and shutdown.
+pub(crate) fn scrub_session_auth_headers(session_path: &Path) {
+    use std::io::Read;
+    let Ok(link_meta) = fs::symlink_metadata(session_path) else {
+        return;
+    };
+    if link_meta.file_type().is_symlink() || !link_meta.is_file() {
+        log::warn!(
+            "Refusing to scrub non-regular file or symlink aria2 session '{}'",
+            session_path.display()
+        );
+        return;
+    }
+    let mut open_opts = fs::OpenOptions::new();
+    open_opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open_opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let Ok(mut file) = open_opts.open(session_path) else {
+        return;
+    };
+    let Ok(fd_meta) = file.metadata() else {
+        return;
+    };
+    if !fd_meta.is_file() {
+        return;
+    }
+    // Enforce 0600 on the opened O_NOFOLLOW fd so unchanged or non-UTF-8 session files cannot
+    // stay 0644 after aria2c rewrites them under the default umask.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(err) = file.set_permissions(fs::Permissions::from_mode(0o600)) {
+            log::warn!(
+                "Failed to enforce 0600 permissions on aria2 session file '{}': {}",
+                session_path.display(),
+                err
+            );
+        }
+    }
+    let mut raw = String::new();
+    if file.read_to_string(&mut raw).is_err() {
+        return;
+    }
+    let mut changed = false;
+    let mut kept = Vec::new();
+    for line in raw.lines() {
+        if is_sensitive_session_header_line(line) {
+            changed = true;
+            continue;
+        }
+        kept.push(line);
+    }
+    if !changed {
+        return;
+    }
+    let mut output = kept.join("\n");
+    if !output.is_empty() {
+        output.push('\n');
+    }
+    if let Err(err) = write_secure_file_0600(session_path, output.as_bytes()) {
+        log::warn!(
+            "Failed to scrub sensitive header lines from aria2 session file '{}': {}",
+            session_path.display(),
+            err
+        );
+    }
+}
+
+fn apply_range_proxy_override(rpc_opts: &mut serde_json::Map<String, serde_json::Value>) {
+    // Override the global `all-proxy` from `aria2-rpc-<pid>.conf` so PDM's own
+    // authenticated local `range_proxy` stream is reached directly.
+    rpc_opts.insert(
+        "all-proxy".to_string(),
+        serde_json::Value::String(String::new()),
+    );
+}
+
+fn format_aria2_rpc_conf(secret_token: &str, egress_proxy: Option<(&str, &str)>) -> String {
+    let mut conf = format!("rpc-secret={}\n", secret_token);
+    if let Some((proxy_url, token)) = egress_proxy {
+        conf.push_str(&format!("all-proxy={}\n", proxy_url));
+        conf.push_str("all-proxy-user=pdm\n");
+        conf.push_str(&format!("all-proxy-passwd={}\n", token));
+    }
+    conf
+}
+
+fn is_registered_range_proxy_url(
+    raw_url: &str,
+    range_proxy: &crate::range_proxy::RangeProxyState,
+) -> bool {
+    let Ok(parsed) = tauri_plugin_http::reqwest::Url::parse(raw_url.trim()) else {
+        return false;
+    };
+    if parsed.scheme() != "http"
+        || parsed.host_str() != Some("127.0.0.1")
+        || parsed.port() != Some(range_proxy.port())
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        return false;
+    }
+    let Some(token) = parsed.path().strip_prefix("/stream/") else {
+        return false;
+    };
+    !token.is_empty() && !token.contains('/') && range_proxy.has_target(token)
+}
+
+fn derive_guarded_out_filename(
+    out_hint: Option<&str>,
+    final_url: &tauri_plugin_http::reqwest::Url,
+) -> String {
+    if let Some(hint) = out_hint.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Ok(safe) = crate::bridge::sanitize_canonical_filename(hint) {
+            return safe;
+        }
+    }
+    if let Some(seg) = final_url
+        .path_segments()
+        .and_then(|mut s| s.next_back())
+        .filter(|s| !s.is_empty())
+    {
+        if let Ok(safe) = crate::bridge::sanitize_canonical_filename(seg) {
+            return safe;
+        }
+    }
+    "download".to_string()
+}
+
+fn parse_sanitized_header_pairs(raw_headers: &[String]) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for line in raw_headers {
+        if line.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
+            continue;
+        }
+        let Some((name, val)) = line.split_once(':') else {
+            continue;
+        };
+        let n = name.trim();
+        let v = val.trim();
+        if n.is_empty() || v.is_empty() {
+            continue;
+        }
+        out.push((n.to_string(), v.to_string()));
+    }
+    out
+}
+
+fn is_cross_origin_url(
+    a: &tauri_plugin_http::reqwest::Url,
+    b: &tauri_plugin_http::reqwest::Url,
+) -> bool {
+    a.scheme() != b.scheme()
+        || !a
+            .host_str()
+            .zip(b.host_str())
+            .is_some_and(|(ha, hb)| ha.eq_ignore_ascii_case(hb))
+        || a.port_or_known_default() != b.port_or_known_default()
+}
+
+fn sanitize_headers_on_cross_origin_redirect(
+    headers: Vec<(String, String)>,
+    origin_url: &tauri_plugin_http::reqwest::Url,
+    target_url: &tauri_plugin_http::reqwest::Url,
+) -> Vec<(String, String)> {
+    let mut out = Vec::with_capacity(headers.len());
+    for (name, val) in headers {
+        let lower = name.to_ascii_lowercase();
+        if crate::net_security::should_strip_auth_header_on_redirect(&lower, origin_url, target_url)
+        {
+            continue;
+        }
+        if lower == "referer" {
+            if let Some(trimmed) = crate::net_security::trim_referer_for_cross_origin(&val) {
+                out.push((name, trimmed));
+            }
+            continue;
+        }
+        out.push((name, val));
+    }
+    out
+}
+
+async fn preresolve_guarded_redirects(
+    initial_url: tauri_plugin_http::reqwest::Url,
+    initial_headers: Vec<(String, String)>,
+    proxy_state: &Arc<crate::proxy::ProxyRouterState>,
+) -> Result<(tauri_plugin_http::reqwest::Url, Vec<(String, String)>), String> {
+    use tauri_plugin_http::reqwest;
+
+    let mut current_url = initial_url;
+    let mut current_headers = initial_headers;
+    let mut previous_urls: Vec<reqwest::Url> = Vec::new();
+    let mut resolved = false;
+
+    for _ in 0..MAX_GUARDED_REDIRECTS {
+        let proxy = proxy_state.resolve_for_url(current_url.as_str())?;
+        if crate::net_security::should_validate_url_dns(proxy.as_ref()) {
+            let dns_url = current_url.clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                crate::net_security::validate_public_url_dns(&dns_url)
+            })
+            .await
+            .map_err(|e| format!("DNS validation task failed: {}", e))??;
+        }
+        let client = crate::net_security::build_reqwest_client_with_proxy(
+            Duration::from_secs(8),
+            0,
+            proxy.as_ref(),
+        )?;
+        let mut req = client.head(current_url.clone());
+        for (name, val) in &current_headers {
+            if let (Ok(hn), Ok(hv)) = (
+                reqwest::header::HeaderName::from_bytes(name.as_bytes()),
+                reqwest::header::HeaderValue::from_str(val),
+            ) {
+                req = req.header(hn, hv);
+            }
+        }
+        let Ok(resp) = req.send().await else {
+            resolved = true;
+            break;
+        };
+        if !matches!(
+            resp.status(),
+            reqwest::StatusCode::MOVED_PERMANENTLY
+                | reqwest::StatusCode::FOUND
+                | reqwest::StatusCode::SEE_OTHER
+                | reqwest::StatusCode::TEMPORARY_REDIRECT
+                | reqwest::StatusCode::PERMANENT_REDIRECT
+        ) {
+            resolved = true;
+            break;
+        }
+        let Some(loc) = resp
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .and_then(|v| v.to_str().ok())
+        else {
+            resolved = true;
+            break;
+        };
+        let next_url = current_url
+            .join(loc)
+            .map_err(|e| format!("Invalid redirect Location URL: {}", e))?;
+        let next_url = crate::net_security::validate_public_url_syntax(next_url.as_str())?;
+        previous_urls.push(current_url.clone());
+        if crate::net_security::is_redirect_scheme_downgrade(&previous_urls, &next_url) {
+            return Err("Blocked redirect scheme downgrade from https to http".to_string());
+        }
+        if is_cross_origin_url(&current_url, &next_url) {
+            current_headers =
+                sanitize_headers_on_cross_origin_redirect(current_headers, &current_url, &next_url);
+        }
+        current_url = next_url;
+    }
+
+    if !resolved {
+        return Err("Too many redirects while resolving download URL".to_string());
+    }
+
+    Ok((current_url, current_headers))
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn add_download_guarded(
+    app: tauri::AppHandle,
+    aria2_state: tauri::State<'_, Aria2Config>,
+    error_state: tauri::State<'_, Aria2ErrorState>,
+    proxy_state: tauri::State<'_, Arc<crate::proxy::ProxyRouterState>>,
+    range_proxy_state: tauri::State<'_, Arc<crate::range_proxy::RangeProxyState>>,
+    url: String,
+    headers: Option<Vec<String>>,
+    dir: Option<String>,
+    out: Option<String>,
+    checksum: Option<String>,
+    extra_options: Option<std::collections::HashMap<String, String>>,
+) -> Result<String, String> {
+    if let Ok(guard) = error_state.0.lock() {
+        if let Some(ref err) = *guard {
+            return Err(err.clone());
+        }
+    }
+    if aria2_state.port == 0 {
+        return Err("Download engine is unavailable (no bound port).".to_string());
+    }
+
+    let trimmed_url = url.trim();
+    let is_range_proxy = is_registered_range_proxy_url(trimmed_url, range_proxy_state.inner());
+    let header_pairs = parse_sanitized_header_pairs(headers.as_deref().unwrap_or(&[]));
+
+    let (final_url, final_headers) = if is_range_proxy {
+        let parsed = tauri_plugin_http::reqwest::Url::parse(trimmed_url)
+            .map_err(|e| format!("Invalid range proxy URL: {}", e))?;
+        (parsed, header_pairs)
+    } else {
+        let syntax_ok = crate::net_security::validate_public_url_syntax(trimmed_url)?;
+        preresolve_guarded_redirects(syntax_ok, header_pairs, proxy_state.inner()).await?
+    };
+
+    let safe_dir = match dir.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw_dir) => {
+            let home_dir = app
+                .path()
+                .home_dir()
+                .ok()
+                .and_then(|h| h.canonicalize().ok());
+            let app_dirs = crate::fs_ops::collect_app_data_dirs(&app);
+            let raw_dir_owned = raw_dir.to_string();
+            let validated = tauri::async_runtime::spawn_blocking(move || {
+                crate::fs_ops::validate_download_folder_with_home(
+                    &raw_dir_owned,
+                    home_dir.as_deref(),
+                    &app_dirs,
+                )
+            })
+            .await
+            .map_err(|e| format!("Folder validation task failed: {}", e))??;
+            Some(validated)
+        }
+        None => None,
+    };
+
+    let safe_out = derive_guarded_out_filename(out.as_deref(), &final_url);
+
+    let mut rpc_opts = serde_json::Map::new();
+    rpc_opts.insert(
+        "check-certificate".to_string(),
+        serde_json::Value::String("true".to_string()),
+    );
+    rpc_opts.insert("out".to_string(), serde_json::Value::String(safe_out));
+    if let Some(d) = safe_dir {
+        rpc_opts.insert("dir".to_string(), serde_json::Value::String(d));
+    }
+    if let Some(cs) = checksum.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let valid_cs = validate_aria2_checksum(cs)?;
+        rpc_opts.insert("checksum".to_string(), serde_json::Value::String(valid_cs));
+    }
+    if !final_headers.is_empty() {
+        let header_vals: Vec<serde_json::Value> = final_headers
+            .into_iter()
+            .map(|(k, v)| serde_json::Value::String(format!("{}: {}", k, v)))
+            .collect();
+        rpc_opts.insert("header".to_string(), serde_json::Value::Array(header_vals));
+    }
+    if let Some(extras) = extra_options {
+        for (k, v) in extras {
+            let key = k.trim();
+            let valid_val = validate_guarded_extra_option(key, &v)?;
+            rpc_opts.insert(key.to_string(), serde_json::Value::String(valid_val));
+        }
+    }
+
+    if is_range_proxy {
+        apply_range_proxy_override(&mut rpc_opts);
+    } else {
+        let proxy_arc = Arc::clone(proxy_state.inner());
+        let target_for_proxy = final_url.to_string();
+        let proxy_opts = tauri::async_runtime::spawn_blocking(move || {
+            let proxy = proxy_arc.resolve_for_url(&target_for_proxy)?;
+            let (proxy_url, forwarder_token) =
+                proxy_arc.ensure_aria2_egress_proxy(proxy.as_ref())?;
+            Ok::<_, String>(vec![
+                ("all-proxy".to_string(), proxy_url),
+                ("all-proxy-user".to_string(), "pdm".to_string()),
+                ("all-proxy-passwd".to_string(), forwarder_token),
+                ("no-proxy".to_string(), String::new()),
+            ])
+        })
+        .await
+        .map_err(|e| format!("Proxy resolution task failed: {}", e))??;
+        for (k, v) in proxy_opts {
+            rpc_opts.insert(k, serde_json::Value::String(v));
+        }
+    }
+
+    let payload = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": "pdm-guarded-add",
+        "method": "aria2.addUri",
+        "params": [
+            format!("token:{}", aria2_state.secret),
+            [final_url.as_str()],
+            serde_json::Value::Object(rpc_opts)
+        ]
+    });
+
+    let rpc_url = format!("http://127.0.0.1:{}/jsonrpc", aria2_state.port);
+    let req_body = serde_json::to_vec(&payload)
+        .map_err(|e| format!("Failed to serialize aria2 RPC request: {}", e))?;
+    let client = tauri_plugin_http::reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .map_err(|e| format!("Failed to build local aria2 RPC client: {}", e))?;
+    let resp = client
+        .post(&rpc_url)
+        .header(
+            tauri_plugin_http::reqwest::header::CONTENT_TYPE,
+            "application/json",
+        )
+        .body(req_body)
+        .send()
+        .await
+        .map_err(|e| format!("Failed to reach download engine: {}", e))?;
+    let resp_bytes = resp
+        .bytes()
+        .await
+        .map_err(|e| format!("Failed to read aria2 RPC response: {}", e))?;
+    let body: serde_json::Value = serde_json::from_slice(&resp_bytes)
+        .map_err(|e| format!("Invalid aria2 RPC response: {}", e))?;
+    if let Some(err_msg) = body
+        .get("error")
+        .and_then(|e| e.get("message"))
+        .and_then(|m| m.as_str())
+    {
+        return Err(err_msg.to_string());
+    }
+    body.get("result")
+        .and_then(|r| r.as_str())
+        .map(str::to_string)
+        .ok_or_else(|| "aria2.addUri did not return a download GID".to_string())
 }
 
 fn find_available_port(start: u16, end: u16) -> Option<u16> {
@@ -541,12 +1135,101 @@ fn cleanup_stale_aria2_rpc_confs(dir: &std::path::Path, current_pid: u32) {
     }
 }
 
+fn build_aria2_args(
+    aria2_port: u16,
+    current_pid: u32,
+    session_file: &Path,
+    rpc_conf_path: &Path,
+    download_dir: Option<&Path>,
+) -> Vec<String> {
+    let mut aria2_args: Vec<String> = vec![
+        "--enable-rpc".to_string(),
+        "--rpc-listen-all=false".to_string(),
+        format!("--rpc-listen-port={}", aria2_port),
+        "--check-certificate=true".to_string(),
+        "--follow-torrent=false".to_string(),
+        "--follow-metalink=false".to_string(),
+        "--no-proxy=".to_string(),
+        // Avoid Btrfs COW/zstd extent flush bugs (aria2 errorCode 17 / SIGABRT on Pause)
+        // by delegating allocation and write caching to the OS kernel page cache.
+        "--file-allocation=none".to_string(),
+        "--save-session-interval=10".to_string(),
+        "--continue=true".to_string(),
+        "--split=32".to_string(),
+        "--max-connection-per-server=16".to_string(),
+        "--min-split-size=1M".to_string(),
+        "--disk-cache=0".to_string(),
+        "--piece-length=1M".to_string(),
+        "--stream-piece-selector=inorder".to_string(),
+        format!("--stop-with-process={}", current_pid),
+        format!("--save-session={}", session_file.to_string_lossy()),
+        format!("--input-file={}", session_file.to_string_lossy()),
+        format!("--conf-path={}", rpc_conf_path.to_string_lossy()),
+        "--user-agent=Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36".to_string(),
+    ];
+    if let Some(d) = download_dir {
+        aria2_args.push(format!("--dir={}", d.to_string_lossy()));
+    }
+    aria2_args
+}
+
+fn ensure_dir_mode_0700(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mut open_opts = fs::OpenOptions::new();
+        open_opts
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY);
+        let dir = match open_opts.open(path) {
+            Ok(d) => d,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
+            Err(err) if err.raw_os_error() == Some(libc::ELOOP) => {
+                log::warn!(
+                    "Refusing to enforce 0700 permissions on symlink directory '{}'",
+                    path.display()
+                );
+                return;
+            }
+            Err(err) => {
+                log::warn!(
+                    "Failed to open directory '{}' to enforce 0700 permissions: {}",
+                    path.display(),
+                    err
+                );
+                return;
+            }
+        };
+        let Ok(fd_meta) = dir.metadata() else {
+            return;
+        };
+        if !fd_meta.is_dir() {
+            log::warn!(
+                "Refusing to enforce 0700 permissions on non-directory '{}'",
+                path.display()
+            );
+            return;
+        }
+        if let Err(err) = dir.set_permissions(fs::Permissions::from_mode(0o700)) {
+            log::warn!(
+                "Failed to enforce 0700 permissions on directory '{}': {}",
+                path.display(),
+                err
+            );
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+}
+
 pub(crate) fn start_aria2_daemon(
     app: &tauri::AppHandle,
     error_state: &Aria2ErrorState,
     secret_token: &str,
     conf_cleanup: &Arc<std::sync::Mutex<Option<std::path::PathBuf>>>,
     lifecycle: &Aria2Lifecycle,
+    scheduler_state: &crate::scheduler::BandwidthSchedulerState,
+    proxy_router: &Arc<crate::proxy::ProxyRouterState>,
 ) -> std::io::Result<u16> {
     let aria2_port_opt = find_available_port(6800, 6820);
     let aria2_port = match aria2_port_opt {
@@ -563,21 +1246,25 @@ pub(crate) fn start_aria2_daemon(
         }
     };
 
-    let port_arg = format!("--rpc-listen-port={}", aria2_port);
-
-    let dir_arg = app
+    let download_dir = app
         .path()
         .download_dir()
         .ok()
-        .filter(|d| !d.as_os_str().is_empty())
-        .map(|d| format!("--dir={}", d.to_string_lossy()));
+        .filter(|d| !d.as_os_str().is_empty());
 
     let app_local_data_dir = app.path().app_local_data_dir().map_err(|err| {
         log::error!("Failed to resolve app_local_data_dir: {}", err);
         std::io::Error::other(err.to_string())
     })?;
     if !app_local_data_dir.exists() {
-        fs::create_dir_all(&app_local_data_dir).map_err(|err| {
+        let mut builder = fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(&app_local_data_dir).map_err(|err| {
             log::error!(
                 "Failed to create app_local_data_dir '{}': {}",
                 app_local_data_dir.display(),
@@ -586,6 +1273,9 @@ pub(crate) fn start_aria2_daemon(
             err
         })?;
     }
+    // Keep app_local_data_dir owner-only so session.txt remains protected at runtime even if
+    // aria2c --save-session rewrites it at 0644 under the default umask (without affecting ~/Downloads).
+    ensure_dir_mode_0700(&app_local_data_dir);
 
     let session_file = app_local_data_dir.join("session.txt");
     if !session_file.exists() {
@@ -598,16 +1288,26 @@ pub(crate) fn start_aria2_daemon(
             std::io::Error::other(err)
         })?;
     } else {
-        ensure_file_mode_0600(&session_file);
+        scrub_session_auth_headers(&session_file);
     }
-    let session_arg = format!("--save-session={}", session_file.to_string_lossy());
-    let input_file_arg = format!("--input-file={}", session_file.to_string_lossy());
+    lifecycle.set_session_path(session_file.clone());
 
-    // Keep rpc-secret off process argv by writing it to a 0600 temp conf file.
+    // Keep rpc-secret and global egress proxy credentials off process argv by writing them
+    // to a 0600 temp conf file so resumed aria2c downloads also stay DNS-pinned.
     let current_pid = std::process::id();
     cleanup_stale_aria2_rpc_confs(&app_local_data_dir, current_pid);
     let rpc_conf_path = app_local_data_dir.join(format!("aria2-rpc-{}.conf", current_pid));
-    let conf_contents = format!("rpc-secret={}\n", secret_token);
+    let egress_pair = proxy_router.ensure_direct_egress_proxy().map_err(|err| {
+        log::error!(
+            "Failed to start global direct egress proxy for aria2c: {}",
+            err
+        );
+        std::io::Error::other(err)
+    })?;
+    let conf_contents = format_aria2_rpc_conf(
+        secret_token,
+        Some((egress_pair.0.as_str(), egress_pair.1.as_str())),
+    );
     write_secure_file_0600(&rpc_conf_path, conf_contents.as_bytes()).map_err(|err| {
         log::error!(
             "Failed to create aria2 RPC conf file '{}': {}",
@@ -619,43 +1319,39 @@ pub(crate) fn start_aria2_daemon(
     if let Ok(mut guard) = conf_cleanup.lock() {
         *guard = Some(rpc_conf_path.clone());
     }
-    let conf_arg = format!("--conf-path={}", rpc_conf_path.to_string_lossy());
 
-    let stop_with_process_arg = format!("--stop-with-process={}", current_pid);
-
-    let mut aria2_args: Vec<String> = vec![
-        "--enable-rpc".to_string(),
-        "--rpc-listen-all=false".to_string(),
-        port_arg,
-        "--check-certificate=true".to_string(),
-        // Avoid Btrfs COW/zstd extent flush bugs (aria2 errorCode 17 / SIGABRT on Pause)
-        // by delegating allocation and write caching to the OS kernel page cache.
-        "--file-allocation=none".to_string(),
-        "--save-session-interval=10".to_string(),
-        "--continue=true".to_string(),
-        "--split=32".to_string(),
-        "--max-connection-per-server=16".to_string(),
-        "--min-split-size=1M".to_string(),
-        "--disk-cache=0".to_string(),
-        "--piece-length=1M".to_string(),
-        "--stream-piece-selector=inorder".to_string(),
-        stop_with_process_arg,
-        session_arg,
-        input_file_arg,
-        conf_arg,
-        "--user-agent=Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36".to_string(),
-    ];
-    if let Some(d) = dir_arg {
-        aria2_args.push(d);
-    }
+    let aria2_args = build_aria2_args(
+        aria2_port,
+        current_pid,
+        &session_file,
+        &rpc_conf_path,
+        download_dir.as_deref(),
+    );
 
     let binary_choice = select_aria2_binary();
+    if let Some(log_buf) = app.try_state::<crate::diagnostics::DiagnosticsLogBuffer>() {
+        let src_label = match &binary_choice {
+            Aria2BinaryChoice::Sidecar => "bundled sidecar",
+            Aria2BinaryChoice::System(_) => "system binary",
+        };
+        log_buf.push(
+            "info",
+            "aria2",
+            &format!(
+                "Starting aria2 daemon ({}) on port {}",
+                src_label, aria2_port
+            ),
+        );
+    }
     let initial_spawn =
         lifecycle.spawn_if_not_shutdown(|| spawn_aria2_process(app, &aria2_args, &binary_choice));
 
     let app_handle_for_events = app.clone();
     let error_state_for_events = error_state.clone();
     let lifecycle_for_events = lifecycle.clone();
+    let scheduler_state_for_events = scheduler_state.clone();
+    let secret_for_events = secret_token.to_string();
+    let session_file_for_events = session_file.clone();
     match initial_spawn {
         Ok(None) => {
             log::info!("Skipping aria2 daemon launch because shutdown is already in progress");
@@ -704,6 +1400,7 @@ pub(crate) fn start_aria2_daemon(
                         }
                     }
                     lifecycle_for_events.clear_child();
+                    ensure_file_mode_0600(&session_file_for_events);
 
                     if lifecycle_for_events.is_shutdown() {
                         break;
@@ -753,12 +1450,64 @@ pub(crate) fn start_aria2_daemon(
                         Ok(Some(next_rx)) => {
                             set_aria2_error(&error_state_for_events, None);
                             let _ = app_handle_for_events.emit("aria2-restarted", aria2_port);
+                            let app_for_sched = app_handle_for_events.clone();
+                            let sched_for_restart = scheduler_state_for_events.clone();
+                            let secret_for_restart = secret_for_events.clone();
+                            let lifecycle_for_restart = lifecycle_for_events.clone();
+                            if let Err(err) = std::thread::Builder::new()
+                                .name("pdm-aria2-resched".into())
+                                .spawn(move || {
+                                    const MAX_ATTEMPTS: usize = 5;
+                                    const RETRY_DELAY: Duration = Duration::from_millis(400);
+                                    let addr =
+                                        std::net::SocketAddr::from(([127, 0, 0, 1], aria2_port));
+                                    for attempt in 0..MAX_ATTEMPTS {
+                                        if lifecycle_for_restart.is_shutdown() {
+                                            return;
+                                        }
+                                        if std::net::TcpStream::connect_timeout(
+                                            &addr,
+                                            Duration::from_millis(150),
+                                        )
+                                        .is_ok()
+                                        {
+                                            break;
+                                        }
+                                        if attempt + 1 < MAX_ATTEMPTS {
+                                            std::thread::sleep(RETRY_DELAY);
+                                        }
+                                    }
+                                    if !lifecycle_for_restart.is_shutdown() {
+                                        crate::scheduler::apply_schedule_now(
+                                            &app_for_sched,
+                                            aria2_port,
+                                            &secret_for_restart,
+                                            &sched_for_restart,
+                                            true,
+                                        );
+                                    }
+                                })
+                            {
+                                log::warn!("Failed to spawn pdm-aria2-resched thread: {}", err);
+                            }
                             log::info!(
                                 "aria2 daemon restarted successfully (attempt {}/{}) on port {}",
                                 attempt,
                                 ARIA2_RESTART_MAX_ATTEMPTS,
                                 aria2_port
                             );
+                            if let Some(log_buf) = app_handle_for_events
+                                .try_state::<crate::diagnostics::DiagnosticsLogBuffer>(
+                            ) {
+                                log_buf.push(
+                                    "info",
+                                    "aria2",
+                                    &format!(
+                                        "Restarted aria2 daemon (attempt {}/{}) on port {}",
+                                        attempt, ARIA2_RESTART_MAX_ATTEMPTS, aria2_port
+                                    ),
+                                );
+                            }
                             current_rx = Some(next_rx);
                         }
                         Err(err) => {
@@ -1078,6 +1827,298 @@ mod tests {
         assert_eq!(
             probe_aria2_binary_version(script.as_os_str()),
             Some((1, 37, 0))
+        );
+
+        let _ = fs::remove_dir_all(temp_dir);
+    }
+
+    #[test]
+    fn test_build_aria2_args_disables_torrent_and_metalink_following() {
+        let args = build_aria2_args(
+            6801,
+            1234,
+            Path::new("/tmp/session.txt"),
+            Path::new("/tmp/aria2-rpc-1234.conf"),
+            Some(Path::new("/tmp/downloads")),
+        );
+        assert!(args.iter().any(|a| a == "--follow-torrent=false"));
+        assert!(args.iter().any(|a| a == "--follow-metalink=false"));
+        assert!(args.iter().any(|a| a == "--no-proxy="));
+        assert!(args.iter().any(|a| a == "--check-certificate=true"));
+        assert!(args.iter().any(|a| a == "--rpc-listen-all=false"));
+        assert!(args.iter().any(|a| a == "--dir=/tmp/downloads"));
+    }
+
+    #[test]
+    fn test_format_aria2_rpc_conf_and_range_proxy_override() {
+        let conf = format_aria2_rpc_conf("rpc-sec", Some(("http://127.0.0.1:44444", "eg-tok")));
+        assert!(conf.contains("rpc-secret=rpc-sec\n"));
+        assert!(conf.contains("all-proxy=http://127.0.0.1:44444\n"));
+        assert!(conf.contains("all-proxy-user=pdm\n"));
+        assert!(conf.contains("all-proxy-passwd=eg-tok\n"));
+
+        let mut opts = serde_json::Map::new();
+        opts.insert(
+            "all-proxy".to_string(),
+            serde_json::Value::String("http://127.0.0.1:44444".to_string()),
+        );
+        apply_range_proxy_override(&mut opts);
+        assert_eq!(opts.get("all-proxy").and_then(|v| v.as_str()), Some(""));
+    }
+
+    #[test]
+    fn test_scrub_session_auth_headers_strips_sensitive_lines() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("pdm_test_session_scrub_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp_dir);
+        fs::create_dir_all(&temp_dir).unwrap();
+        let session_path = temp_dir.join("session.txt");
+        fs::write(
+            &session_path,
+            "https://example.com/file.zip\n  out=file.zip\n  header=Cookie: sid=secret\n  header=Authorization: Bearer tok\n  all-proxy=http://127.0.0.1:8080\n  all-proxy-user=pdm\n  all-proxy-passwd=ephemeral-token\n  http-proxy=http://1.2.3.4:80\n  http-proxy-user=u\n  http-proxy-passwd=p\n  https-proxy=http://1.2.3.4:443\n  https-proxy-user=u\n  https-proxy-passwd=p\n  ftp-proxy=http://1.2.3.4:21\n  no-proxy=localhost\n  header=User-Agent: PDM\n",
+        )
+        .unwrap();
+
+        scrub_session_auth_headers(&session_path);
+        let after = fs::read_to_string(&session_path).unwrap();
+        for forbidden in [
+            "sid=secret",
+            "Bearer tok",
+            "ephemeral-token",
+            "all-proxy=",
+            "all-proxy-user=",
+            "all-proxy-passwd=",
+            "http-proxy=",
+            "http-proxy-user=",
+            "http-proxy-passwd=",
+            "https-proxy=",
+            "https-proxy-user=",
+            "https-proxy-passwd=",
+            "ftp-proxy=",
+            "no-proxy=",
+        ] {
+            assert!(
+                !after.contains(forbidden),
+                "expected '{}' scrubbed from session.txt, got:\n{}",
+                forbidden,
+                after
+            );
+        }
+        assert!(after.contains("header=User-Agent: PDM"));
+        assert!(after.contains("out=file.zip"));
+
+        let _ = fs::remove_dir_all(temp_dir);
+    }
+
+    #[test]
+    fn test_derive_guarded_out_filename_sanitizes_untrusted_inputs() {
+        let url =
+            tauri_plugin_http::reqwest::Url::parse("https://cdn.example.com/CON%20.txt").unwrap();
+        assert_eq!(
+            derive_guarded_out_filename(Some("report\u{202E}fdp.exe"), &url),
+            "reportfdp.exe"
+        );
+        assert_eq!(derive_guarded_out_filename(Some("..foo"), &url), "foo");
+        assert_eq!(derive_guarded_out_filename(Some("   "), &url), "CON%20.txt");
+        let root_url = tauri_plugin_http::reqwest::Url::parse("https://cdn.example.com/").unwrap();
+        assert_eq!(derive_guarded_out_filename(None, &root_url), "download");
+    }
+
+    #[test]
+    fn test_validate_guarded_extra_option_and_checksum() {
+        assert!(validate_guarded_extra_option("check-certificate", "false").is_err());
+        assert!(validate_guarded_extra_option("on-download-complete", "/bin/sh").is_err());
+        assert!(validate_guarded_extra_option("split", "16\nheader=Evil: 1").is_err());
+        assert!(validate_guarded_extra_option("split", "65").is_err());
+        assert!(validate_guarded_extra_option("split", "0").is_err());
+        assert_eq!(validate_guarded_extra_option("split", "16").unwrap(), "16");
+        assert_eq!(
+            validate_guarded_extra_option("continue", "true").unwrap(),
+            "true"
+        );
+        assert_eq!(
+            validate_guarded_extra_option("auto-file-renaming", "false").unwrap(),
+            "false"
+        );
+        assert_eq!(
+            validate_guarded_extra_option("allow-overwrite", "false").unwrap(),
+            "false"
+        );
+        assert!(validate_guarded_extra_option("continue", "yes").is_err());
+        assert_eq!(
+            validate_guarded_extra_option("min-split-size", "1M").unwrap(),
+            "1M"
+        );
+        assert!(validate_guarded_extra_option("min-split-size", "1MB").is_err());
+        assert_eq!(
+            validate_guarded_extra_option("stream-piece-selector", "inorder").unwrap(),
+            "inorder"
+        );
+        assert!(validate_guarded_extra_option("stream-piece-selector", "evil").is_err());
+
+        let sha256 = format!("sha-256={}", "a".repeat(64));
+        assert_eq!(validate_aria2_checksum(&sha256).unwrap(), sha256);
+        assert!(validate_aria2_checksum("sha-256=deadbeef").is_err());
+        assert!(validate_aria2_checksum(&format!("{}\n", "a".repeat(32))).is_err());
+        assert!(validate_aria2_checksum("crc32=12345678").is_err());
+    }
+
+    #[test]
+    fn test_cross_origin_redirect_trims_referer_and_strips_auth() {
+        let origin =
+            tauri_plugin_http::reqwest::Url::parse("https://origin.example.com/private/path")
+                .unwrap();
+        let target =
+            tauri_plugin_http::reqwest::Url::parse("https://cdn.other.org/asset.bin").unwrap();
+        let headers = vec![
+            ("Cookie".to_string(), "sid=secret".to_string()),
+            ("Authorization".to_string(), "Bearer tok".to_string()),
+            (
+                "Referer".to_string(),
+                "https://origin.example.com/secret/page?token=123".to_string(),
+            ),
+            ("User-Agent".to_string(), "PDM/1.0".to_string()),
+        ];
+        let cleaned = sanitize_headers_on_cross_origin_redirect(headers, &origin, &target);
+        assert_eq!(
+            cleaned,
+            vec![
+                (
+                    "Referer".to_string(),
+                    "https://origin.example.com/".to_string()
+                ),
+                ("User-Agent".to_string(), "PDM/1.0".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_scrub_session_auth_headers_handles_whitespace_and_symlinks() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("pdm_test_session_ws_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp_dir);
+        fs::create_dir_all(&temp_dir).unwrap();
+        let session_path = temp_dir.join("session.txt");
+        fs::write(
+            &session_path,
+            "https://example.com/file.zip\n  header=  Cookie: sid=ws\n  header=X-Api-Key: k\n  header=Accept: */*\n",
+        )
+        .unwrap();
+        scrub_session_auth_headers(&session_path);
+        let after = fs::read_to_string(&session_path).unwrap();
+        assert!(!after.contains("sid=ws"));
+        assert!(!after.contains("X-Api-Key"));
+        assert!(after.contains("header=Accept: */*"));
+
+        #[cfg(unix)]
+        {
+            let target = temp_dir.join("real.txt");
+            let link = temp_dir.join("sym-session.txt");
+            fs::write(&target, "  header=Cookie: keepme\n").unwrap();
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            scrub_session_auth_headers(&link);
+            assert!(fs::read_to_string(&target).unwrap().contains("keepme"));
+        }
+
+        let _ = fs::remove_dir_all(temp_dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_scrub_session_auth_headers_enforces_0600_mode() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp_dir =
+            std::env::temp_dir().join(format!("pdm_test_session_mode_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp_dir);
+        fs::create_dir_all(&temp_dir).unwrap();
+
+        // Unchanged session (no sensitive headers) must still be chmodded from 0644 -> 0600
+        let clean_path = temp_dir.join("clean-session.txt");
+        fs::write(
+            &clean_path,
+            "https://example.com/file.zip\n  out=file.zip\n",
+        )
+        .unwrap();
+        fs::set_permissions(&clean_path, fs::Permissions::from_mode(0o644)).unwrap();
+        scrub_session_auth_headers(&clean_path);
+        let clean_mode = fs::metadata(&clean_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(clean_mode, 0o600);
+
+        // Changed session (sensitive header stripped) must also end up at 0600
+        let dirty_path = temp_dir.join("dirty-session.txt");
+        fs::write(
+            &dirty_path,
+            "https://example.com/file.zip\n  header=Cookie: sid=secret\n  out=file.zip\n",
+        )
+        .unwrap();
+        fs::set_permissions(&dirty_path, fs::Permissions::from_mode(0o644)).unwrap();
+        scrub_session_auth_headers(&dirty_path);
+        let dirty_mode = fs::metadata(&dirty_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(dirty_mode, 0o600);
+        assert!(!fs::read_to_string(&dirty_path)
+            .unwrap()
+            .contains("sid=secret"));
+
+        // Lifecycle shutdown must re-enforce 0600 on the tracked session file
+        fs::set_permissions(&clean_path, fs::Permissions::from_mode(0o644)).unwrap();
+        let lifecycle = Aria2Lifecycle::default();
+        lifecycle.set_session_path(clean_path.clone());
+        lifecycle.shutdown_and_kill();
+        let after_shutdown_mode = fs::metadata(&clean_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(after_shutdown_mode, 0o600);
+
+        let _ = fs::remove_dir_all(temp_dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_ensure_dir_mode_0700_and_file_mode_0600_refuse_symlinks() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp_dir =
+            std::env::temp_dir().join(format!("pdm_test_mode_helpers_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp_dir);
+        fs::create_dir_all(&temp_dir).unwrap();
+
+        let data_dir = temp_dir.join("app-data");
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::set_permissions(&data_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        ensure_dir_mode_0700(&data_dir);
+        assert_eq!(
+            fs::metadata(&data_dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+
+        let target_dir = temp_dir.join("target-dir");
+        fs::create_dir_all(&target_dir).unwrap();
+        fs::set_permissions(&target_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        let dir_link = temp_dir.join("link-dir");
+        std::os::unix::fs::symlink(&target_dir, &dir_link).unwrap();
+        ensure_dir_mode_0700(&dir_link);
+        assert_eq!(
+            fs::metadata(&target_dir).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+
+        let regular_file = temp_dir.join("session.txt");
+        fs::write(&regular_file, b"ok\n").unwrap();
+        fs::set_permissions(&regular_file, fs::Permissions::from_mode(0o644)).unwrap();
+        ensure_file_mode_0600(&regular_file);
+        assert_eq!(
+            fs::metadata(&regular_file).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        let target_file = temp_dir.join("target.txt");
+        fs::write(&target_file, b"keep\n").unwrap();
+        fs::set_permissions(&target_file, fs::Permissions::from_mode(0o644)).unwrap();
+        let file_link = temp_dir.join("link-file");
+        std::os::unix::fs::symlink(&target_file, &file_link).unwrap();
+        ensure_file_mode_0600(&file_link);
+        assert_eq!(
+            fs::metadata(&target_file).unwrap().permissions().mode() & 0o777,
+            0o644
         );
 
         let _ = fs::remove_dir_all(temp_dir);

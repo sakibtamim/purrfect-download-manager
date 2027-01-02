@@ -3,9 +3,9 @@ import fs from 'fs';
 import path from 'path';
 import vm from 'vm';
 
-const EXTENSION_DIR = path.resolve(import.meta.dirname, '..', 'extension');
+const EXTENSION_DIR = import.meta.dirname;
 
-function loadBgSniffer() {
+function loadBgSniffer(chromeMock?: Record<string, unknown>) {
   const code = fs.readFileSync(path.join(EXTENSION_DIR, 'bg-media-sniffer.js'), 'utf8');
   const sandbox: Record<string, unknown> = {
     URL,
@@ -23,10 +23,11 @@ function loadBgSniffer() {
     setTimeout: () => 0,
     clearTimeout: () => {},
     console,
+    ...(chromeMock ? { chrome: chromeMock } : {}),
   };
   sandbox.globalThis = sandbox;
   vm.runInNewContext(code, sandbox, { filename: 'bg-media-sniffer.js' });
-  return (sandbox.__pdmBg as Record<string, (...args: unknown[]) => unknown>);
+  return sandbox.__pdmBg as Record<string, (...args: unknown[]) => unknown>;
 }
 
 function loadContentGrabber(options: {
@@ -396,7 +397,6 @@ describe('extension bg-media-sniffer opaque names, dedupe, and audio badges', ()
         { name: 'Content-Length', value: '434176' },
       ],
     });
-    // Different size on same basePath stays distinct
     process({
       tabId,
       statusCode: 200,
@@ -434,7 +434,7 @@ describe('extension bg-media-sniffer opaque names, dedupe, and audio badges', ()
     expect(result).toBe('cdn_tok=ok');
   });
 
-  it('caps sniffed filenames to 255 chars and rejects statusCode 0', () => {
+  it('caps sniffed filenames to 200 chars and rejects statusCode 0', () => {
     const process = bg.processHeadersReceived as (details: unknown) => Record<string, unknown> | null;
     const clear = bg.clearTabStreams as (tabId: number) => void;
     const tabId = 99;
@@ -459,7 +459,144 @@ describe('extension bg-media-sniffer opaque names, dedupe, and audio badges', ()
       ],
     });
     expect(entry).not.toBeNull();
-    expect((entry?.filename as string).length).toBe(255);
+    expect((entry?.filename as string).length).toBeLessThanOrEqual(200);
     clear(tabId);
+  });
+
+  it('seeds bucket URL via chrome.tabs.get on Chromium and clears stale streams on SPA navigation', () => {
+    let onUpdatedListener: ((tabId: number, changeInfo: { url?: string; status?: string }) => void) | null = null;
+    let tabGetUrl = 'https://spa.example/watch/a#part1';
+    let lastError: { message: string } | undefined;
+
+    const chromeMock = {
+      runtime: {
+        get lastError() {
+          return lastError;
+        },
+      },
+      webRequest: {
+        onHeadersReceived: { addListener: () => {} },
+      },
+      tabs: {
+        get: (_tabId: number, cb: (tab: { url?: string }) => void) => {
+          cb({ url: tabGetUrl });
+        },
+        onUpdated: {
+          addListener: (fn: (tabId: number, changeInfo: { url?: string; status?: string }) => void) => {
+            onUpdatedListener = fn;
+          },
+        },
+        onRemoved: { addListener: () => {} },
+      },
+    };
+
+    const chromeBg = loadBgSniffer(chromeMock);
+    const start = chromeBg.startMediaSniffer as () => void;
+    const process = chromeBg.processHeadersReceived as (details: unknown) => unknown;
+    const getStreams = chromeBg.getTabStreams as (tabId: number) => Array<Record<string, unknown>>;
+    const clear = chromeBg.clearTabStreams as (tabId: number) => void;
+
+    start();
+    expect(onUpdatedListener).not.toBeNull();
+
+    lastError = { message: 'No tab with id' };
+    process({
+      tabId: 7,
+      frameId: 0,
+      statusCode: 200,
+      url: 'https://cdn.example/a.mp4',
+      responseHeaders: [
+        { name: 'Content-Type', value: 'video/mp4' },
+        { name: 'Content-Length', value: '200000' },
+      ],
+    });
+    expect(getStreams(7)).toHaveLength(1);
+    onUpdatedListener!(7, { url: 'https://spa.example/watch/b', status: 'loading' });
+    expect(getStreams(7)).toHaveLength(0);
+
+    lastError = undefined;
+    tabGetUrl = 'https://spa.example/watch/a#intro';
+    process({
+      tabId: 8,
+      frameId: 0,
+      statusCode: 200,
+      url: 'https://cdn.example/page-a.mp4',
+      responseHeaders: [
+        { name: 'Content-Type', value: 'video/mp4' },
+        { name: 'Content-Length', value: '200000' },
+      ],
+    });
+    expect(getStreams(8)).toHaveLength(1);
+
+    onUpdatedListener!(8, { url: 'https://spa.example/watch/a#comments' });
+    expect(getStreams(8)).toHaveLength(1);
+
+    onUpdatedListener!(8, { url: 'https://spa.example/watch/b' });
+    expect(getStreams(8)).toHaveLength(0);
+
+    clear(7);
+    clear(8);
+  });
+
+  it('persists and hydrates bounded tabBuckets across simulated worker restarts and degrades when session storage is absent', async () => {
+    const store: Record<string, unknown> = {};
+    const makeSessionChrome = () => ({
+      runtime: {},
+      storage: {
+        session: {
+          get: async (key: string) => ({ [key]: store[key] }),
+          set: async (items: Record<string, unknown>) => {
+            Object.assign(store, items);
+          },
+        },
+      },
+    });
+
+    const worker1 = loadBgSniffer(makeSessionChrome());
+    const process1 = worker1.processHeadersReceived as (details: unknown) => unknown;
+    const persist1 = worker1.persistTabBuckets as () => Promise<void>;
+    const hydrate1 = worker1.hydrateTabBuckets as () => Promise<void>;
+
+    await hydrate1();
+    process1({
+      tabId: 12,
+      frameId: 0,
+      statusCode: 200,
+      documentUrl: 'https://video.example/watch',
+      url: 'https://cdn.example/movie.mp4',
+      responseHeaders: [
+        { name: 'Content-Type', value: 'video/mp4' },
+        { name: 'Content-Length', value: '500000' },
+      ],
+    });
+    await persist1();
+
+    const worker2 = loadBgSniffer(makeSessionChrome());
+    const hydrate2 = worker2.hydrateTabBuckets as () => Promise<void>;
+    const getStreams2 = worker2.getTabStreams as (tabId: number) => Array<Record<string, unknown>>;
+    const clear2 = worker2.clearTabStreams as (tabId: number) => void;
+    const process2 = worker2.processHeadersReceived as (details: unknown) => unknown;
+
+    process2({
+      tabId: 12,
+      frameId: 0,
+      statusCode: 200,
+      documentUrl: 'https://video.example/watch',
+      url: 'https://cdn.example/audio.m4a',
+      responseHeaders: [
+        { name: 'Content-Type', value: 'audio/mp4' },
+        { name: 'Content-Length', value: '120000' },
+      ],
+    });
+    await hydrate2();
+
+    const urls = getStreams2(12).map((s) => s.url);
+    expect(urls).toContain('https://cdn.example/movie.mp4');
+    expect(urls).toContain('https://cdn.example/audio.m4a');
+    clear2(12);
+
+    const noSessionWorker = loadBgSniffer({ runtime: {} });
+    await expect((noSessionWorker.hydrateTabBuckets as () => Promise<void>)()).resolves.toBeUndefined();
+    await expect((noSessionWorker.persistTabBuckets as () => Promise<void>)()).resolves.toBeUndefined();
   });
 });

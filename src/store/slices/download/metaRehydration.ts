@@ -3,10 +3,14 @@ import type { Store } from '@tauri-apps/plugin-store';
 import type { Aria2Download } from '@/lib/aria2Client';
 import { decodeFilename } from '@/lib/utils';
 import type { DownloadMetadata } from '../../types';
-import { type CachedMeta, getMuxAudioGids } from '../muxRunner';
+import { type CachedMeta, getMuxAudioGids, getMuxSubtitleGids } from '../muxRunner';
 import { LOOPBACK_RANGE_PROXY_RE } from '../rangeProxyHelpers';
 import { getCachedFileExists, parseSafeInt, recordFileExists } from '../downloadMetaCache';
-import { BINARY_MEDIA_EXTENSIONS, type DownloadSliceContext } from './runtimeState';
+import {
+  BINARY_MEDIA_EXTENSIONS,
+  isYtdlpGid,
+  type DownloadSliceContext,
+} from './runtimeState';
 
 export async function rehydrateMissingDownloads(params: {
   ctx: DownloadSliceContext;
@@ -16,6 +20,7 @@ export async function rehydrateMissingDownloads(params: {
   metaStore: Store;
   allDownloads: Aria2Download[];
   audioGidSet: Set<string>;
+  filteredActive: Aria2Download[];
   filteredCompleted: Aria2Download[];
   filteredFailed: Aria2Download[];
   fetchedMetadataUpdates: Record<string, DownloadMetadata>;
@@ -30,6 +35,7 @@ export async function rehydrateMissingDownloads(params: {
     metaStore,
     allDownloads,
     audioGidSet,
+    filteredActive,
     filteredCompleted,
     filteredFailed,
     fetchedMetadataUpdates,
@@ -45,7 +51,9 @@ export async function rehydrateMissingDownloads(params: {
   const allStoreKeys = await metaStore.keys();
   const liveGids = new Set(allDownloads.map((d) => d.gid));
   const livePendingMuxes = get().pendingMuxes || [];
-  const pendingMuxGids = new Set(livePendingMuxes.flatMap((m) => [m.videoGid, ...getMuxAudioGids(m)]));
+  const pendingMuxGids = new Set(
+    livePendingMuxes.flatMap((m) => [m.videoGid, ...getMuxAudioGids(m), ...getMuxSubtitleGids(m)])
+  );
   let storeMutated = false;
 
   for (const key of allStoreKeys) {
@@ -54,7 +62,7 @@ export async function rehydrateMissingDownloads(params: {
     }
     if (!liveGids.has(key) && !audioGidSet.has(key) && !pendingMuxGids.has(key)) {
       const cached = await getCachedMeta(key);
-      if (cached) {
+      if (cached && !cached.isCompanionSubtitle) {
         const safeTitle = cached.title ? decodeFilename(cached.title) : undefined;
         const isComplete =
           cached.status === 'complete' ||
@@ -212,6 +220,7 @@ export async function rehydrateMissingDownloads(params: {
             ...(cached.sourceUrl ? { sourceUrl: cached.sourceUrl } : {}),
             ...(safeTitle ? { title: safeTitle } : {}),
             ...(safeCompletedDownloadUrl ? { downloadUrl: safeCompletedDownloadUrl } : {}),
+            ...(cached.maxDownloadLimit !== undefined ? { maxDownloadLimit: cached.maxDownloadLimit } : {}),
           };
         } else if (cached.status === 'removed' || cached.status === 'error') {
           // Decision 2 - Option A: Retain cancelled & failed downloads in the Failed tab across restarts
@@ -245,13 +254,59 @@ export async function rehydrateMissingDownloads(params: {
             cached.downloadUrl && !LOOPBACK_RANGE_PROXY_RE.test(cached.downloadUrl)
               ? cached.downloadUrl
               : undefined;
-          if (cached.sourceUrl || safeTitle || safeFailedDownloadUrl) {
+          if (cached.sourceUrl || safeTitle || safeFailedDownloadUrl || cached.maxDownloadLimit !== undefined) {
             fetchedMetadataUpdates[key] = {
               ...(cached.sourceUrl ? { sourceUrl: cached.sourceUrl } : {}),
               ...(safeTitle ? { title: safeTitle } : {}),
               ...(safeFailedDownloadUrl ? { downloadUrl: safeFailedDownloadUrl } : {}),
+              ...(cached.maxDownloadLimit !== undefined ? { maxDownloadLimit: cached.maxDownloadLimit } : {}),
             };
           }
+        } else if (
+          (isYtdlpGid(key) || cached.engine === 'ytdlp') &&
+          (cached.status === 'active' || cached.status === 'waiting' || cached.status === 'paused')
+        ) {
+          // On startup/crash recovery, never leave a native sidecar entry spinning 'active'.
+          if (cached.status === 'active' || cached.status === 'waiting') {
+            await setCachedMeta(key, { ...cached, status: 'paused', downloadSpeed: '0' });
+            storeMutated = true;
+          }
+          const rehydratedPaused: Aria2Download = {
+            gid: key,
+            status: 'paused',
+            totalLength: cached.totalLength || '0',
+            completedLength: cached.completedLength || '0',
+            downloadSpeed: '0',
+            dir: cached.outputDir || cached.dir || get().defaultDownloadDir || '',
+            files:
+              cached.files && cached.files.length > 0
+                ? cached.files
+                : [
+                    {
+                      path: cached.path || '',
+                      length: cached.totalLength || '0',
+                      completedLength: cached.completedLength || '0',
+                      uris:
+                        cached.downloadUrl || cached.sourceUrl
+                          ? [{ status: 'used', uri: (cached.downloadUrl || cached.sourceUrl)! }]
+                          : [],
+                    },
+                  ],
+            addedAt: cached.addedAt || Date.now(),
+          };
+          if (!filteredActive.some((d) => d.gid === key)) {
+            filteredActive.push(rehydratedPaused);
+          }
+          const safePausedDownloadUrl =
+            cached.downloadUrl && !LOOPBACK_RANGE_PROXY_RE.test(cached.downloadUrl)
+              ? cached.downloadUrl
+              : undefined;
+          fetchedMetadataUpdates[key] = {
+            ...(cached.sourceUrl ? { sourceUrl: cached.sourceUrl } : {}),
+            ...(safeTitle ? { title: safeTitle } : {}),
+            ...(safePausedDownloadUrl ? { downloadUrl: safePausedDownloadUrl } : {}),
+            ...(cached.maxDownloadLimit !== undefined ? { maxDownloadLimit: cached.maxDownloadLimit } : {}),
+          };
         }
       }
     }
@@ -264,6 +319,43 @@ export async function rehydrateMissingDownloads(params: {
   filteredCompleted.sort((a, b) => (b.addedAt || 0) - (a.addedAt || 0));
   filteredFailed.sort((a, b) => (b.addedAt || 0) - (a.addedAt || 0));
   return true;
+}
+
+function isNonLoopbackHttpUrl(raw: string | undefined): raw is string {
+  if (!raw) return false;
+  const trimmed = raw.trim();
+  if (!/^https?:\/\//i.test(trimmed)) return false;
+  return !LOOPBACK_RANGE_PROXY_RE.test(trimmed);
+}
+
+export function resolveQuarantineUrls(
+  dl: Aria2Download,
+  meta: Pick<DownloadMetadata, 'downloadUrl' | 'sourceUrl'> | null | undefined
+): { sourceUrl: string | null; referrerUrl: string | null } {
+  const candidates = [meta?.downloadUrl, dl.files?.[0]?.uris?.[0]?.uri, meta?.sourceUrl];
+  const sourceUrl = candidates.find(isNonLoopbackHttpUrl)?.trim() ?? null;
+  const rawReferrer = isNonLoopbackHttpUrl(meta?.sourceUrl) ? meta.sourceUrl.trim() : null;
+  const referrerUrl = rawReferrer && rawReferrer !== sourceUrl ? rawReferrer : null;
+  return { sourceUrl, referrerUrl };
+}
+
+export async function applyDownloadQuarantineBestEffort(
+  dl: Aria2Download,
+  filePath: string | undefined,
+  meta: Pick<DownloadMetadata, 'downloadUrl' | 'sourceUrl'> | null | undefined
+): Promise<void> {
+  if (!filePath) return;
+  const { sourceUrl, referrerUrl } = resolveQuarantineUrls(dl, meta);
+  if (!sourceUrl) return;
+  try {
+    await invoke('mark_download_quarantine', {
+      path: filePath,
+      sourceUrl,
+      referrerUrl,
+    });
+  } catch (qErr) {
+    console.warn(`Failed to apply quarantine metadata for ${filePath}:`, qErr);
+  }
 }
 
 export async function verifyCompletedFilesOnDisk(params: {

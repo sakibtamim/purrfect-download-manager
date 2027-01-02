@@ -14,6 +14,7 @@ const mockStoreState = vi.hoisted(() => ({
   setSelectedDownload: vi.fn(),
   deleteDownload: vi.fn(),
   redownload: vi.fn(),
+  setDownloadSpeedLimit: vi.fn(),
 }));
 
 vi.mock('@/store', () => ({
@@ -25,6 +26,7 @@ vi.mock('@/store', () => ({
 
 import {
   DownloadDetailsPanel,
+  parseKbpsInputToBytes,
   resolveConnectionEndpoint,
   resolveActiveTransferDisplay,
 } from './download-details-panel';
@@ -59,13 +61,13 @@ describe('resolveConnectionEndpoint', () => {
     });
   });
 
-  it('falls back to Local Range Proxy when no upstream URL parses cleanly', () => {
+  it('falls back to Accelerated when no upstream URL parses cleanly', () => {
     const endpoint = resolveConnectionEndpoint('http://127.0.0.1:38901/stream/abc', {
       downloadUrl: 'http://127.0.0.1:38901/stream/other',
     });
 
     expect(endpoint).toEqual({
-      host: 'Local Range Proxy',
+      host: 'Accelerated',
       protocol: 'HTTPS',
       port: '443',
       viaProxy: true,
@@ -116,31 +118,31 @@ describe('resolveActiveTransferDisplay', () => {
     });
   });
 
-  it('shows Buffering / Flushing disk... when speed === 0 and completedLength > 0', () => {
+  it('shows Writing to disk… when speed === 0 and completedLength > 0', () => {
     expect(resolveActiveTransferDisplay(0, 1024 * 1024, 16, 'MBps')).toEqual({
-      primary: 'Buffering / Flushing disk...',
-      secondary: '• 16 active sockets • Waiting on I/O',
+      primary: 'Writing to disk…',
+      secondary: '• 16 connections • Waiting for server…',
     });
 
     expect(resolveActiveTransferDisplay(0, 512, 1, 'MBps')).toEqual({
-      primary: 'Buffering / Flushing disk...',
-      secondary: '• 1 active socket • Waiting on I/O',
+      primary: 'Writing to disk…',
+      secondary: '• 1 connection • Waiting for server…',
     });
 
     expect(resolveActiveTransferDisplay(0, 512, 0, 'MBps')).toEqual({
-      primary: 'Buffering / Flushing disk...',
-      secondary: '• Waiting on disk/network I/O',
+      primary: 'Writing to disk…',
+      secondary: '• Waiting for server…',
     });
   });
 
-  it('shows Connecting... only when speed === 0 and completedLength === 0', () => {
+  it('shows Connecting… only when speed === 0 and completedLength === 0', () => {
     expect(resolveActiveTransferDisplay(0, 0, 4, 'MBps')).toEqual({
-      primary: 'Connecting...',
-      secondary: '• Negotiating stream...',
+      primary: 'Connecting…',
+      secondary: '• Connecting…',
     });
 
     expect(resolveActiveTransferDisplay(0, 0, 0, 'MBps')).toEqual({
-      primary: 'Connecting...',
+      primary: 'Connecting…',
       secondary: '',
     });
   });
@@ -262,14 +264,69 @@ describe('DownloadDetailsPanel URL sanitization, keying & ARIA', () => {
     expect(html1).toContain('aria-label="Delete Download"');
     expect(html1).toContain('aria-label="Close details panel"');
     expect(html1).toContain('href="https://example.com/archive.zip"');
-    expect(html1).toContain('GID: gid-alpha');
+    expect(html1).not.toContain('GID: gid-alpha');
 
     mockStoreState.selectedDownloadId = 'gid-beta';
 
     const element2 = React.createElement(DownloadDetailsPanel);
     const html2 = renderToStaticMarkup(element2);
-    expect(html2).toContain('GID: gid-beta');
+    expect(html2).not.toContain('GID: gid-beta');
     expect(html2).not.toContain('href="javascript:');
     expect(html2).not.toContain('<a ');
+  });
+});
+
+describe('parseKbpsInputToBytes and OverviewTab speed limit input', () => {
+  it('converts KB/s input strings to bytes/sec and rejects invalid values', () => {
+    expect(parseKbpsInputToBytes('')).toBe('0');
+    expect(parseKbpsInputToBytes('0')).toBe('0');
+    expect(parseKbpsInputToBytes('512')).toBe('524288');
+    expect(parseKbpsInputToBytes(' 1024 ')).toBe('1048576');
+    expect(() => parseKbpsInputToBytes('-5')).toThrow(/non-negative/i);
+    expect(() => parseKbpsInputToBytes('12.5')).toThrow(/non-negative/i);
+    expect(() => parseKbpsInputToBytes('999999999999999')).toThrow(/too large|non-negative/i);
+    expect(() => parseKbpsInputToBytes('abc')).toThrow(/non-negative/i);
+  });
+
+  it('renders inline speed limit input when canEditSpeedLimit is true', () => {
+    const dl: Aria2Download = {
+      gid: 'gid-limit',
+      status: 'active',
+      totalLength: '1024',
+      completedLength: '256',
+      downloadSpeed: '128',
+      dir: '/downloads',
+      files: [{ path: '/downloads/a.bin', length: '1024', completedLength: '256', uris: [] }],
+    };
+
+    const html = renderToStaticMarkup(
+      React.createElement(OverviewTab, {
+        download: dl,
+        activeTransferDisplay: { primary: '128 B/s', secondary: '• 1 split connection' },
+        progress: 25,
+        completedLength: 256,
+        totalLength: 1024,
+        eta: '6s',
+        isMuxing: false,
+        ext: 'bin',
+        filePath: '/downloads/a.bin',
+        displayUrl: 'https://example.com/a.bin',
+        copiedPath: false,
+        copiedUrl: false,
+        onCopyPath: vi.fn(),
+        onCopyUrl: vi.fn(),
+        checksumOpt: null,
+        isChecksumError: false,
+        hashAlgo: 'SHA-256',
+        hashDigest: 'No hash specified',
+        canEditSpeedLimit: true,
+        speedLimitInput: '512',
+        speedLimitError: 'Invalid speed limit',
+      })
+    );
+
+    expect(html).toContain('aria-label="Per-download speed limit in KB/s"');
+    expect(html).toContain('value="512"');
+    expect(html).toContain('Invalid speed limit');
   });
 });

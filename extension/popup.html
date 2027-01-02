@@ -31,7 +31,7 @@
 
   <main class="main">
     <button type="button" id="grab-links-btn" class="primary-btn">
-      <span>Grab Page Links</span>
+      <span>Scan Page Links</span>
       <span class="count-badge" id="links-count-badge" hidden>0</span>
     </button>
     <p class="action-feedback" id="action-feedback" role="status" aria-live="polite" hidden></p>
@@ -46,23 +46,23 @@
       </div>
 
       <div class="switch-row">
-        <label for="overlay-toggle" class="switch-label">Floating chip &amp; media button</label>
-        <label class="switch" aria-label="Floating chip and media button">
+        <label for="overlay-toggle" class="switch-label">Text selection button</label>
+        <label class="switch" aria-label="Text selection button">
           <input type="checkbox" id="overlay-toggle">
+          <span class="slider" aria-hidden="true"></span>
+        </label>
+      </div>
+
+      <div class="switch-row">
+        <label for="media-overlay-toggle" class="switch-label">Video/audio hover button</label>
+        <label class="switch" aria-label="Video/audio hover button">
+          <input type="checkbox" id="media-overlay-toggle">
           <span class="slider" aria-hidden="true"></span>
         </label>
       </div>
     </div>
 
     <section id="settings-drawer" class="settings-drawer" hidden>
-      <div class="switch-row drawer-row">
-        <label for="media-overlay-toggle" class="switch-label">Media hover button</label>
-        <label class="switch" aria-label="Media hover button">
-          <input type="checkbox" id="media-overlay-toggle">
-          <span class="slider" aria-hidden="true"></span>
-        </label>
-      </div>
-
       <div class="drawer-row">
         <button type="button" id="reset-muted-btn" class="drawer-btn">
           Reset muted sites (0)

@@ -9,10 +9,15 @@ import {
   FolderOpen,
   FileText,
   RefreshCw,
+  Link2,
   Copy,
   Info,
   Trash2,
   ExternalLink,
+  ArrowUp,
+  ArrowDown,
+  ArrowUpToLine,
+  ArrowDownToLine,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { copyTextToClipboard } from "@/lib/downloadUiHelpers";
@@ -36,9 +41,11 @@ export interface DownloadContextMenuProps {
   onOpenFile?: (filePath: string) => void;
   onOpenFolder?: (filePath: string) => void;
   onRedownload?: (gid: string) => void;
+  onRefreshAddress?: (gid: string) => void;
   onViewDetails?: (gid: string) => void;
   onOpenProgressWindow?: (gid: string) => void;
   onCopyPath?: (path: string) => void;
+  onMovePosition?: (gid: string, pos: number, how: 'POS_SET' | 'POS_CUR' | 'POS_END') => void;
   onDelete?: (gid: string) => void;
   isPlayfulMode?: boolean;
   isRedownloading?: boolean;
@@ -106,12 +113,20 @@ export function getDownloadContextMenuActions(
   const isFailedOrError = download.status === "error" || download.status === "removed";
   const isCorrupted = Boolean(download.fileMissing) || Boolean(download.fileCorrupt);
   const canRedownload = !isMuxing && (hasMissingFile || isFailedOrError || isCorrupted);
+  const canRefreshAddress =
+    !isMuxing &&
+    (download.status === "paused" ||
+      download.status === "waiting" ||
+      download.status === "error" ||
+      download.status === "removed");
 
   const canPause = download.status === "active" && !isMuxing;
   const canResume =
     (download.status === "paused" || download.status === "waiting") && !isMuxing;
   const canOpenFile = download.status === "complete" && !isMuxing && !hasMissingFile && !isCorrupted && Boolean(filePath);
   const canOpenFolder = Boolean(filePath || download.dir);
+  const canReorderQueue =
+    !isMuxing && (download.status === "waiting" || download.status === "paused");
 
   const pauseLabel = isPlayful ? "Put to Sleep 💤" : "Pause";
   const resumeLabel = isPlayful ? "Wake Up & Pounce 🐾" : "Resume";
@@ -123,6 +138,8 @@ export function getDownloadContextMenuActions(
     canOpenFile,
     canOpenFolder,
     canRedownload,
+    canRefreshAddress,
+    canReorderQueue,
     pauseLabel,
     resumeLabel,
     openFileLabel,
@@ -144,9 +161,11 @@ export function DownloadContextMenu({
   onOpenFile,
   onOpenFolder,
   onRedownload,
+  onRefreshAddress,
   onViewDetails,
   onOpenProgressWindow,
   onCopyPath,
+  onMovePosition,
   onDelete,
   isPlayfulMode: propPlayfulMode,
   isRedownloading = false,
@@ -168,6 +187,8 @@ export function DownloadContextMenu({
 
   const posX = position?.x;
   const posY = position?.y;
+  const downloadStatus = download?.status;
+  const downloadFileMissing = download?.fileMissing;
 
   useIsomorphicLayoutEffect(() => {
     if (posX === undefined || posY === undefined) return;
@@ -182,7 +203,25 @@ export function DownloadContextMenu({
     setCoords((prev) =>
       prev.x === nextCoords.x && prev.y === nextCoords.y ? prev : nextCoords
     );
-  }, [posX, posY]);
+  }, [posX, posY, isOpen, downloadStatus, downloadFileMissing, isPlayful, isRedownloading]);
+
+  useEffect(() => {
+    if (!isOpen || posX === undefined || posY === undefined) return;
+    const menuEl = menuRef.current;
+    if (!menuEl || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(() => {
+      const nextCoords = clampPosition(
+        { x: posX, y: posY },
+        { width: menuEl.offsetWidth, height: menuEl.offsetHeight },
+        { width: window.innerWidth, height: window.innerHeight }
+      );
+      setCoords((prev) =>
+        prev.x === nextCoords.x && prev.y === nextCoords.y ? prev : nextCoords
+      );
+    });
+    observer.observe(menuEl);
+    return () => observer.disconnect();
+  }, [isOpen, posX, posY]);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -244,7 +283,10 @@ export function DownloadContextMenu({
       onCloseRef.current();
     };
 
-    const handleScroll = () => {
+    const handleScroll = (e: Event) => {
+      if (menuRef.current && e.target instanceof Node && menuRef.current.contains(e.target)) {
+        return;
+      }
       onCloseRef.current();
     };
 
@@ -281,7 +323,7 @@ export function DownloadContextMenu({
         e.stopPropagation();
       }}
       style={{ left: `${coords.x}px`, top: `${coords.y}px` }}
-      className="fixed z-50 min-w-[210px] max-w-[280px] rounded-xl border border-border/80 bg-popover/95 dark:bg-slate-900/95 backdrop-blur-md p-1.5 shadow-2xl text-popover-foreground text-xs animate-in fade-in-0 zoom-in-95 select-none"
+      className="fixed z-50 min-w-[210px] max-w-[280px] max-h-[calc(100vh-16px)] overflow-y-auto rounded-xl border border-border/80 bg-popover/95 dark:bg-slate-900/95 backdrop-blur-md p-1.5 shadow-2xl text-popover-foreground text-xs animate-in fade-in-0 zoom-in-95 select-none"
     >
       {/* 1. Resume */}
       {actions.canResume && (
@@ -331,7 +373,7 @@ export function DownloadContextMenu({
         </button>
       )}
 
-      {/* 4. Open Destination Folder */}
+      {/* 4. Show in Folder */}
       <button
         type="button"
         role="menuitem"
@@ -344,10 +386,26 @@ export function DownloadContextMenu({
         }}
       >
         <FolderOpen className="h-3.5 w-3.5 text-amber-500 shrink-0" />
-        <span className="truncate">Open Destination Folder</span>
+        <span className="truncate">Show in Folder</span>
       </button>
 
-      {/* 5. Redownload */}
+      {/* 5. Refresh Download Address */}
+      {actions.canRefreshAddress && (
+        <button
+          type="button"
+          role="menuitem"
+          className="w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-left text-xs font-medium text-foreground hover:bg-muted/80 focus:bg-muted/80 focus:outline-none transition-colors cursor-pointer"
+          onClick={() => {
+            onRefreshAddress?.(download.gid);
+            onClose();
+          }}
+        >
+          <Link2 className="h-3.5 w-3.5 text-primary shrink-0" />
+          <span className="truncate">Refresh Download Address</span>
+        </button>
+      )}
+
+      {/* 6. Redownload */}
       {actions.canRedownload && (
         <button
           type="button"
@@ -378,6 +436,61 @@ export function DownloadContextMenu({
 
       {/* Separator */}
       <div className="my-1 h-px bg-border/60" role="separator" />
+
+      {/* Queue Priority Actions */}
+      {actions.canReorderQueue && (
+        <>
+          <button
+            type="button"
+            role="menuitem"
+            className="w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-left text-xs font-medium text-foreground hover:bg-muted/80 focus:bg-muted/80 focus:outline-none transition-colors cursor-pointer"
+            onClick={() => {
+              onMovePosition?.(download.gid, 0, "POS_SET");
+              onClose();
+            }}
+          >
+            <ArrowUpToLine className="h-3.5 w-3.5 text-muted-foreground shrink-0" />
+            <span className="truncate">Move to Top</span>
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            className="w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-left text-xs font-medium text-foreground hover:bg-muted/80 focus:bg-muted/80 focus:outline-none transition-colors cursor-pointer"
+            onClick={() => {
+              onMovePosition?.(download.gid, -1, "POS_CUR");
+              onClose();
+            }}
+          >
+            <ArrowUp className="h-3.5 w-3.5 text-muted-foreground shrink-0" />
+            <span className="truncate">Move Up</span>
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            className="w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-left text-xs font-medium text-foreground hover:bg-muted/80 focus:bg-muted/80 focus:outline-none transition-colors cursor-pointer"
+            onClick={() => {
+              onMovePosition?.(download.gid, 1, "POS_CUR");
+              onClose();
+            }}
+          >
+            <ArrowDown className="h-3.5 w-3.5 text-muted-foreground shrink-0" />
+            <span className="truncate">Move Down</span>
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            className="w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-left text-xs font-medium text-foreground hover:bg-muted/80 focus:bg-muted/80 focus:outline-none transition-colors cursor-pointer"
+            onClick={() => {
+              onMovePosition?.(download.gid, 0, "POS_END");
+              onClose();
+            }}
+          >
+            <ArrowDownToLine className="h-3.5 w-3.5 text-muted-foreground shrink-0" />
+            <span className="truncate">Move to Bottom</span>
+          </button>
+          <div className="my-1 h-px bg-border/60" role="separator" />
+        </>
+      )}
 
       {/* 6. Copy File Path */}
       <button

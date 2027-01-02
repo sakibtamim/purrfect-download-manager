@@ -89,10 +89,13 @@ describe('audioLanguages', () => {
       expect(getLanguageLabel('fil')).toBe('Filipino');
     });
 
-    it('uses cleaned fallbackNote when language is und and falls back to Default Audio', () => {
+    it('uses cleaned fallbackNote when language is und and falls back to Default Audio or custom fallback', () => {
       expect(getLanguageLabel('und', 'medium, dubbed, 128 kbps')).toBe('Default Audio');
       expect(getLanguageLabel(undefined, 'Director Commentary (128k opus)')).toBe('Director Commentary');
       expect(getLanguageLabel(undefined, undefined)).toBe('Default Audio');
+      expect(getLanguageLabel('und', undefined, 'Unknown Language')).toBe('Unknown Language');
+      expect(getLanguageLabel(undefined, undefined, 'Unknown Language')).toBe('Unknown Language');
+      expect(getLanguageLabel('en', undefined, 'Unknown Language')).toBe('English');
     });
 
     it('does not collide with Object.prototype properties such as constructor, __proto__, toString, or valueOf', () => {

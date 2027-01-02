@@ -17,7 +17,10 @@ trigger: always_on
     directory writes and enforce strict path sanitization.
   - Treat spawned sidecar binaries (`aria2c`, `yt-dlp`, `ffmpeg`) as untrusted inputs
     for command arguments—sanitize and validate all external inputs.
-  - Validate loopback extension bridge requests with pairing tokens and strict `Origin` checks.
+  - Communicate with the companion browser extension strictly via Native Messaging
+    (`com.purrfectsoftwareltd.pdm`) over a single-instance owner-only (`0600`) Unix domain socket
+    (zero localhost extension TCP port; keep `aria2c` JSON-RPC internal with an ephemeral per-session
+    `--rpc-secret`).
   - Reject private/loopback/link-local targets during outbound URL fetches via DNS-resolving SSRF checks.
 
 ## 3. Secrets and Environment
