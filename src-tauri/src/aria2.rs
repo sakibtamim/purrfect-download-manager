@@ -19,6 +19,7 @@ const TRUSTED_SYSTEM_ARIA2_PATHS: &[&str] = &["/usr/bin/aria2c", "/usr/local/bin
 struct Aria2LifecycleInner {
     shutdown: bool,
     child: Option<tauri_plugin_shell::process::CommandChild>,
+    session_path: Option<PathBuf>,
 }
 
 #[derive(Clone, Default)]
@@ -29,20 +30,31 @@ impl Aria2Lifecycle {
         self.0.lock().map(|g| g.shutdown).unwrap_or(true)
     }
 
+    pub(crate) fn set_session_path(&self, path: PathBuf) {
+        let mut guard = match self.0.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.session_path = Some(path);
+    }
+
     pub(crate) fn shutdown_and_kill(&self) {
-        let child = match self.0.lock() {
+        let (child, session_path) = match self.0.lock() {
             Ok(mut guard) => {
                 guard.shutdown = true;
-                guard.child.take()
+                (guard.child.take(), guard.session_path.clone())
             }
             Err(poisoned) => {
                 let mut guard = poisoned.into_inner();
                 guard.shutdown = true;
-                guard.child.take()
+                (guard.child.take(), guard.session_path.clone())
             }
         };
         if let Some(child) = child {
             let _ = child.kill();
+        }
+        if let Some(session_path) = session_path {
+            ensure_file_mode_0600(&session_path);
         }
     }
 
@@ -612,9 +624,11 @@ fn is_sensitive_session_header_line(line: &str) -> bool {
         .any(|prefix| header_part.starts_with(prefix))
 }
 
-/// Scrubs persisted sensitive auth/cookie header lines from aria2's `session.txt`.
-/// Note: aria2c 1.37 does not support excluding `header` options from `--save-session`,
-/// so `session.txt` is kept `0600` at runtime and scrubbed on startup to limit persistence.
+/// Scrubs persisted sensitive auth/cookie header lines from aria2's `session.txt` and enforces
+/// `0600` permissions on the file.
+/// Note: aria2c 1.37 does not support excluding `header` options from `--save-session`, and we
+/// intentionally avoid `umask(0o077)` on aria2c so normal downloaded files keep `0644` permissions;
+/// `0600` is enforced on startup (including unchanged sessions), daemon exit, and shutdown.
 pub(crate) fn scrub_session_auth_headers(session_path: &Path) {
     use std::io::Read;
     let Ok(link_meta) = fs::symlink_metadata(session_path) else {
@@ -642,6 +656,19 @@ pub(crate) fn scrub_session_auth_headers(session_path: &Path) {
     };
     if !fd_meta.is_file() {
         return;
+    }
+    // Enforce 0600 on the opened O_NOFOLLOW fd so unchanged or non-UTF-8 session files cannot
+    // stay 0644 after aria2c rewrites them under the default umask.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(err) = file.set_permissions(fs::Permissions::from_mode(0o600)) {
+            log::warn!(
+                "Failed to enforce 0600 permissions on aria2 session file '{}': {}",
+                session_path.display(),
+                err
+            );
+        }
     }
     let mut raw = String::new();
     if file.read_to_string(&mut raw).is_err() {
@@ -1202,9 +1229,10 @@ pub(crate) fn start_aria2_daemon(
             std::io::Error::other(err)
         })?;
     } else {
-        ensure_file_mode_0600(&session_file);
         scrub_session_auth_headers(&session_file);
+        ensure_file_mode_0600(&session_file);
     }
+    lifecycle.set_session_path(session_file.clone());
 
     // Keep rpc-secret and global egress proxy credentials off process argv by writing them
     // to a 0600 temp conf file so resumed aria2c downloads also stay DNS-pinned.
@@ -1265,6 +1293,7 @@ pub(crate) fn start_aria2_daemon(
     let lifecycle_for_events = lifecycle.clone();
     let scheduler_state_for_events = scheduler_state.clone();
     let secret_for_events = secret_token.to_string();
+    let session_file_for_events = session_file.clone();
     match initial_spawn {
         Ok(None) => {
             log::info!("Skipping aria2 daemon launch because shutdown is already in progress");
@@ -1313,6 +1342,7 @@ pub(crate) fn start_aria2_daemon(
                         }
                     }
                     lifecycle_for_events.clear_child();
+                    ensure_file_mode_0600(&session_file_for_events);
 
                     if lifecycle_for_events.is_shutdown() {
                         break;
@@ -1931,6 +1961,54 @@ mod tests {
             scrub_session_auth_headers(&link);
             assert!(fs::read_to_string(&target).unwrap().contains("keepme"));
         }
+
+        let _ = fs::remove_dir_all(temp_dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_scrub_session_auth_headers_enforces_0600_mode() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp_dir =
+            std::env::temp_dir().join(format!("pdm_test_session_mode_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp_dir);
+        fs::create_dir_all(&temp_dir).unwrap();
+
+        // Unchanged session (no sensitive headers) must still be chmodded from 0644 -> 0600
+        let clean_path = temp_dir.join("clean-session.txt");
+        fs::write(
+            &clean_path,
+            "https://example.com/file.zip\n  out=file.zip\n",
+        )
+        .unwrap();
+        fs::set_permissions(&clean_path, fs::Permissions::from_mode(0o644)).unwrap();
+        scrub_session_auth_headers(&clean_path);
+        let clean_mode = fs::metadata(&clean_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(clean_mode, 0o600);
+
+        // Changed session (sensitive header stripped) must also end up at 0600
+        let dirty_path = temp_dir.join("dirty-session.txt");
+        fs::write(
+            &dirty_path,
+            "https://example.com/file.zip\n  header=Cookie: sid=secret\n  out=file.zip\n",
+        )
+        .unwrap();
+        fs::set_permissions(&dirty_path, fs::Permissions::from_mode(0o644)).unwrap();
+        scrub_session_auth_headers(&dirty_path);
+        let dirty_mode = fs::metadata(&dirty_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(dirty_mode, 0o600);
+        assert!(!fs::read_to_string(&dirty_path)
+            .unwrap()
+            .contains("sid=secret"));
+
+        // Lifecycle shutdown must re-enforce 0600 on the tracked session file
+        fs::set_permissions(&clean_path, fs::Permissions::from_mode(0o644)).unwrap();
+        let lifecycle = Aria2Lifecycle::default();
+        lifecycle.set_session_path(clean_path.clone());
+        lifecycle.shutdown_and_kill();
+        let after_shutdown_mode = fs::metadata(&clean_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(after_shutdown_mode, 0o600);
 
         let _ = fs::remove_dir_all(temp_dir);
     }

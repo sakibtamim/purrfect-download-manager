@@ -344,6 +344,16 @@ pub(crate) fn ensure_file_mode_0600(path: &std::path::Path) {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
+        let Ok(link_meta) = fs::symlink_metadata(path) else {
+            return;
+        };
+        if link_meta.file_type().is_symlink() || !link_meta.is_file() {
+            log::warn!(
+                "Refusing to enforce 0600 permissions on non-regular file or symlink '{}'",
+                path.display()
+            );
+            return;
+        }
         if let Err(err) = fs::set_permissions(path, fs::Permissions::from_mode(0o600)) {
             log::warn!(
                 "Failed to enforce 0600 permissions on '{}': {}",
