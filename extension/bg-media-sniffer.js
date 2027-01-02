@@ -760,8 +760,6 @@
     }
   }
 
-  hydrateTabBuckets();
-
   global.__pdmBg = Object.assign(global.__pdmBg || {}, {
     CONTENT_SCRIPT_FILES,
     TOP_FRAME_SCRIPT_FILES,

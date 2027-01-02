@@ -383,6 +383,7 @@ describe('MV3 session persistence for hash cache and iframe mute host', () => {
     sandbox.globalThis = sandbox;
     vm.runInNewContext(code, sandbox, { filename: 'bg-media-sniffer.js' });
     const sniffer = sandbox.__pdmBg as Record<string, (...args: unknown[]) => unknown>;
+    const pendingHydration = sniffer.hydrateTabBuckets();
 
     sniffer.processHeadersReceived({
       tabId: 7,
@@ -414,7 +415,7 @@ describe('MV3 session persistence for hash cache and iframe mute host', () => {
       }]],
     });
 
-    await sniffer.hydrateTabBuckets();
+    await pendingHydration;
     const streams = sniffer.getTabStreams(7) as Array<Record<string, unknown>>;
     expect(streams.map((s) => s.url)).toEqual(['https://cdn.example/page-b.mp4']);
   });

@@ -1,4 +1,4 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import fs from 'fs';
 import path from 'path';
 import vm from 'vm';
@@ -786,5 +786,63 @@ describe('Phase S1: Checksum anti-SSRF, hidden trap links, risky URLs, overlay &
     observerCb!([{ type: 'attributes', attributeName: 'style' }]);
     expect((host.getAttribute as (k: string) => string)('style')).toBe(origStyle);
     expect((chipWrap.classList as { contains: (c: string) => boolean }).contains('visible')).toBe(false);
+  });
+
+  it('caps scanPageForRawHashes via TreeWalker without touching document.body.textContent', () => {
+    const sent: Array<Record<string, unknown>> = [];
+    const textContentGetter = vi.fn(() => {
+      throw new Error('document.body.textContent should not be read when TreeWalker is available');
+    });
+    const sha256 = 'a'.repeat(64);
+    let visited = 0;
+
+    const makeRunner = (nodes: string[]) => {
+      visited = 0;
+      const body = {};
+      Object.defineProperty(body, 'textContent', { get: textContentGetter });
+      const win: Record<string, unknown> = {
+        location: { href: 'https://example.com/release', origin: 'https://example.com' },
+      };
+      win.top = win;
+      const doc = {
+        body,
+        createTreeWalker: () => {
+          let i = 0;
+          return {
+            nextNode: () => {
+              if (i >= nodes.length) return null;
+              visited += 1;
+              return { nodeValue: nodes[i++] };
+            },
+          };
+        },
+      };
+      const ctx: Record<string, unknown> = {
+        window: win,
+        document: doc,
+        NodeFilter: { SHOW_TEXT: 4 },
+        URL,
+        Set,
+        chrome: { runtime: { sendMessage: (msg: Record<string, unknown>) => sent.push(msg) } },
+      };
+      ctx.globalThis = ctx;
+      const src = fs.readFileSync(path.join(EXTENSION_DIR, 'content-checksums.js'), 'utf8');
+      vm.runInNewContext(src, ctx);
+      const mod = ctx.__pdmContent as { scanPageForRawHashes: () => void };
+      return mod;
+    };
+
+    // Stops early once accumulated length exceeds 100,000 chars
+    const bigNodes = ['x'.repeat(60000), 'y'.repeat(50000), sha256];
+    makeRunner(bigNodes).scanPageForRawHashes();
+    expect(textContentGetter).not.toHaveBeenCalled();
+    expect(visited).toBe(2);
+    expect(sent).toHaveLength(0);
+
+    // Still detects valid hash on normal pages
+    makeRunner([`SHA-256: ${sha256}`]).scanPageForRawHashes();
+    expect(textContentGetter).not.toHaveBeenCalled();
+    expect(sent).toHaveLength(1);
+    expect(sent[0].checksum).toMatchObject({ algorithm: 'sha256', digest: sha256 });
   });
 });

@@ -421,11 +421,39 @@
     }
   }
 
+  const MAX_RAW_HASH_SCAN_CHARS = 100000;
+
+  function readBodyTextCapped(root, maxChars) {
+    if (
+      typeof document !== "undefined" &&
+      typeof document.createTreeWalker === "function" &&
+      typeof NodeFilter !== "undefined"
+    ) {
+      const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+      const parts = [];
+      let totalChars = 0;
+      let node;
+      while ((node = walker.nextNode())) {
+        const value = node.nodeValue;
+        if (!value) continue;
+        totalChars += value.length;
+        if (totalChars > maxChars) {
+          return null;
+        }
+        parts.push(value);
+      }
+      return totalChars > 0 ? parts.join("") : "";
+    }
+    const text = root.textContent;
+    if (!text || text.length > maxChars) return null;
+    return text;
+  }
+
   function scanPageForRawHashes() {
     if (!isTopFrame()) return;
     if (!document.body) return;
-    const text = document.body.textContent;
-    if (!text || text.length > 100000) return;
+    const text = readBodyTextCapped(document.body, MAX_RAW_HASH_SCAN_CHARS);
+    if (!text) return;
 
     const allHashes = extractHashesFromText(text);
     if (allHashes.length === 0) return;
