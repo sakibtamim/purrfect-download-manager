@@ -331,7 +331,7 @@ pub(crate) fn validate_progress_gid(gid: &str) -> Result<String, String> {
     Ok(gid.to_ascii_lowercase())
 }
 
-const MAX_PROGRESS_WINDOWS: usize = 16;
+const MAX_PROGRESS_WINDOWS: usize = 4;
 
 #[tauri::command]
 pub fn open_progress_window(app: tauri::AppHandle, gid: String) -> Result<(), String> {

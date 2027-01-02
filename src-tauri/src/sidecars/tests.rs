@@ -1295,3 +1295,118 @@ fn test_parse_ytdlp_printed_filepath_validates_root_and_regular_file() {
 
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn test_ytdlp_builders_include_no_cache_dir_before_separator() {
+    let extract_args = build_ytdlp_extract_args_with_options(
+        "https://example.com/v",
+        false,
+        &YtdlpExtractOptions::default(),
+    );
+    let extract_nc = extract_args
+        .iter()
+        .position(|a| a == "--no-cache-dir")
+        .expect("extract missing --no-cache-dir");
+    assert!(extract_nc < extract_args.iter().position(|a| a == "--").unwrap());
+
+    let playlist_args = build_ytdlp_playlist_args_with_options(
+        "https://example.com/p",
+        Some(5),
+        false,
+        &YtdlpExtractOptions::default(),
+    )
+    .expect("playlist args");
+    let playlist_nc = playlist_args
+        .iter()
+        .position(|a| a == "--no-cache-dir")
+        .expect("playlist missing --no-cache-dir");
+    assert!(playlist_nc < playlist_args.iter().position(|a| a == "--").unwrap());
+
+    let dl_args = build_ytdlp_download_args_with_options(
+        "https://example.com/v.m3u8",
+        Path::new("/tmp"),
+        "v.mp4",
+        None,
+        false,
+        &YtdlpDownloadOptions::default(),
+    );
+    let dl_nc = dl_args
+        .iter()
+        .position(|a| a == "--no-cache-dir")
+        .expect("download missing --no-cache-dir");
+    assert!(dl_nc < dl_args.iter().position(|a| a == "--").unwrap());
+}
+
+#[test]
+fn test_progress_emit_throttle_caps_rate_and_flushes_transitions() {
+    let mut throttle = ProgressEmitThrottle::new(PROGRESS_EMIT_MIN_INTERVAL);
+    let mut emitted = Vec::new();
+    let t0 = Instant::now();
+
+    throttle.handle_line("PDM_PROGRESS:10|100|100|10|10%".to_string(), t0, |l| {
+        emitted.push(l)
+    });
+    throttle.handle_line(
+        "PDM_PROGRESS:20|100|100|10|20%".to_string(),
+        t0 + Duration::from_millis(20),
+        |l| emitted.push(l),
+    );
+    throttle.handle_line(
+        "PDM_PROGRESS:30|100|100|10|30%".to_string(),
+        t0 + Duration::from_millis(50),
+        |l| emitted.push(l),
+    );
+    assert_eq!(emitted, vec!["PDM_PROGRESS:10|100|100|10|10%"]);
+
+    // Once min interval elapses, next progress line emits immediately
+    throttle.handle_line(
+        "PDM_PROGRESS:40|100|100|10|40%".to_string(),
+        t0 + Duration::from_millis(105),
+        |l| emitted.push(l),
+    );
+    assert_eq!(
+        emitted,
+        vec![
+            "PDM_PROGRESS:10|100|100|10|10%",
+            "PDM_PROGRESS:40|100|100|10|40%",
+        ]
+    );
+
+    // Coalesced progress flushes ahead of a status transition line
+    throttle.handle_line(
+        "PDM_PROGRESS:50|100|100|10|50%".to_string(),
+        t0 + Duration::from_millis(120),
+        |l| emitted.push(l),
+    );
+    throttle.handle_line(
+        "[Merger] Merging formats into \"out.mp4\"".to_string(),
+        t0 + Duration::from_millis(130),
+        |l| emitted.push(l),
+    );
+    assert_eq!(
+        emitted,
+        vec![
+            "PDM_PROGRESS:10|100|100|10|10%",
+            "PDM_PROGRESS:40|100|100|10|40%",
+            "PDM_PROGRESS:50|100|100|10|50%",
+            "[Merger] Merging formats into \"out.mp4\"",
+        ]
+    );
+
+    // Trailing pending progress flushes on EOF/completion
+    throttle.handle_line(
+        "PDM_PROGRESS:90|100|100|10|90%".to_string(),
+        t0 + Duration::from_millis(140),
+        |l| emitted.push(l),
+    );
+    throttle.flush(|l| emitted.push(l));
+    assert_eq!(emitted.last().map(String::as_str), Some("PDM_PROGRESS:90|100|100|10|90%"));
+
+    // Final progress lines bypass throttle immediately
+    throttle.handle_line(
+        "PDM_PROGRESS:100|100|100|10|100%".to_string(),
+        t0 + Duration::from_millis(145),
+        |l| emitted.push(l),
+    );
+    assert_eq!(emitted.last().map(String::as_str), Some("PDM_PROGRESS:100|100|100|10|100%"));
+}
