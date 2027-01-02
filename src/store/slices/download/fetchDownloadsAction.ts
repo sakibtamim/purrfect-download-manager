@@ -14,9 +14,11 @@ import {
   STARTUP_ENGINE_ERROR_RE,
   activeYtdlpDownloads,
   cancelledCompanionAudioGids,
+  getCachedMetaEntry,
   getIsInitialFetch,
   getMetaStore,
   isBenignAria2TransitionError,
+  setCachedMetaEntry,
   setIsInitialFetch,
   type DownloadSliceContext,
 } from './runtimeState';
@@ -244,9 +246,15 @@ async function executeFetchDownloads(ctx: DownloadSliceContext, myGen: number): 
       if (metaByGid.has(gid)) {
         return metaByGid.get(gid) ?? null;
       }
+      const warm = getCachedMetaEntry(gid);
+      if (warm !== undefined) {
+        metaByGid.set(gid, warm);
+        return warm;
+      }
       const entry = await metaStore.get<CachedMeta>(gid);
       const cloned = entry ? { ...entry } : null;
       metaByGid.set(gid, cloned);
+      setCachedMetaEntry(gid, cloned);
       return cloned;
     };
     const setCachedMeta = async (gid: string, value: CachedMeta): Promise<void> => {
@@ -257,15 +265,26 @@ async function executeFetchDownloads(ctx: DownloadSliceContext, myGen: number): 
       }
     };
 
-    // Batch-read all known metadata for this poll cycle once.
-    await Promise.all(
-      allDownloads.map(async (dl) => {
-        if (!metaByGid.has(dl.gid)) {
+    // Hydrate only uncached metadata for live downloads in this poll cycle.
+    const uncachedLive = allDownloads.filter((dl) => {
+      if (metaByGid.has(dl.gid)) return false;
+      const warm = getCachedMetaEntry(dl.gid);
+      if (warm !== undefined) {
+        metaByGid.set(dl.gid, warm);
+        return false;
+      }
+      return true;
+    });
+    if (uncachedLive.length > 0) {
+      await Promise.all(
+        uncachedLive.map(async (dl) => {
           const entry = await metaStore.get<CachedMeta>(dl.gid);
-          metaByGid.set(dl.gid, entry ? { ...entry } : null);
-        }
-      })
-    );
+          const cloned = entry ? { ...entry } : null;
+          metaByGid.set(dl.gid, cloned);
+          setCachedMetaEntry(dl.gid, cloned);
+        })
+      );
+    }
 
     if (myGen !== getFetchGeneration()) {
       return;
