@@ -5,6 +5,7 @@ import os from 'os';
 import path from 'path';
 import {
   computeSha256,
+  mirrorSidecar,
   parseCliArgs,
   processTarget,
   resolveTargetTriple,
@@ -144,6 +145,55 @@ describe('setup-sidecars', () => {
           { destDir, force: true, expectedSha256: null, allowUnverified: false }
         )
       ).rejects.toThrow(/No verified SHA-256 digest configured/);
+    });
+  });
+
+  describe('mirrorSidecar', () => {
+    it('hardlinks sidecars by default, replaces existing targets, and preserves executable mode', () => {
+      const dir = makeTempDir();
+      const src = path.join(dir, 'pdm-aria2c-x86_64-unknown-linux-gnu');
+      const dest = path.join(dir, 'pdm-aria2c');
+      fs.writeFileSync(src, 'binary-v2', { mode: 0o644 });
+      fs.writeFileSync(dest, 'binary-v1', { mode: 0o755 });
+
+      const mode = mirrorSidecar(src, dest);
+      expect(mode).toBe('hardlink');
+      expect(fs.readFileSync(dest, 'utf8')).toBe('binary-v2');
+      expect(fs.statSync(dest).ino).toBe(fs.statSync(src).ino);
+      expect(fs.statSync(dest).mode & 0o111).toBe(0o111);
+    });
+
+    it('falls back to symlink on EXDEV and to copy when symlink also fails with EPERM', () => {
+      const dir = makeTempDir();
+      const src = path.join(dir, 'src-bin');
+      const destSym = path.join(dir, 'dest-sym');
+      const destCopy = path.join(dir, 'dest-copy');
+      fs.writeFileSync(src, 'payload', { mode: 0o755 });
+
+      const exdevFs = {
+        ...fs,
+        linkSync: () => {
+          const err = Object.assign(new Error('cross-device link'), { code: 'EXDEV' });
+          throw err;
+        },
+      };
+      expect(mirrorSidecar(src, destSym, exdevFs)).toBe('symlink');
+      expect(fs.lstatSync(destSym).isSymbolicLink()).toBe(true);
+      expect(fs.readlinkSync(destSym)).toBe(src);
+      expect(fs.readFileSync(destSym, 'utf8')).toBe('payload');
+
+      const copyOnlyFs = {
+        ...exdevFs,
+        symlinkSync: () => {
+          const err = Object.assign(new Error('not permitted'), { code: 'EPERM' });
+          throw err;
+        },
+      };
+      expect(mirrorSidecar(src, destCopy, copyOnlyFs)).toBe('copy');
+      expect(fs.lstatSync(destCopy).isSymbolicLink()).toBe(false);
+      expect(fs.statSync(destCopy).ino).not.toBe(fs.statSync(src).ino);
+      expect(fs.readFileSync(destCopy, 'utf8')).toBe('payload');
+      expect(fs.statSync(destCopy).mode & 0o111).toBe(0o111);
     });
   });
 });
